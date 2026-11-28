@@ -211,6 +211,7 @@ def require_repo_root() -> Path:
             fix=[
                 "git clone https://github.com/bernierllc/agents-environment-config.git",
                 "cd agents-environment-config && pip install -e .",
+                "or, for a pipx install: pipx install --force --editable <path-to-clone>",
             ],
         )
     return repo
