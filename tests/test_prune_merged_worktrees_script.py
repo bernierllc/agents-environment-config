@@ -12,6 +12,7 @@ SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "prune-merged-work
 
 FAKE_GH = """#!/bin/bash
 state=""
+[ "$1" = repo ] && { printf '%s' "${FAKE_GH_DEFAULT-main}"; exit 0; }
 while [ $# -gt 0 ]; do
   [ "$1" = "--state" ] && state="$2"
   shift
@@ -45,14 +46,15 @@ def make_branch(repo, name, extra_commit=False):
     return tip
 
 
-def run_script(root, tmp_path, merged, open_, dry_run="0"):
+def run_script(root, tmp_path, merged, open_, dry_run="0", default="main"):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     gh = bin_dir / "gh"
     gh.write_text(FAKE_GH)
     gh.chmod(0o755)
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PROJECTS_ROOT": str(root),
-           "DRY_RUN": dry_run, "FAKE_GH_MERGED": merged, "FAKE_GH_OPEN": open_}
+           "DRY_RUN": dry_run, "FAKE_GH_MERGED": merged, "FAKE_GH_OPEN": open_,
+           "FAKE_GH_DEFAULT": default}
     return subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, env=env, check=True).stdout
 
 
@@ -108,6 +110,24 @@ def test_long_lived_branch_named_by_a_merged_promotion_pr_is_never_deleted(tmp_p
     out = run_script(root, tmp_path, f"staging {tip}\n", "")
     assert "staging" in branches(repo)
     assert "removed branch staging" not in out
+
+
+def test_default_branch_with_a_nonstandard_name_is_never_deleted(tmp_path):
+    # no origin remote, so there is no local origin/HEAD to read; GitHub names the default branch
+    root, repo = setup_repo(tmp_path)
+    git(repo, "branch", "trunk")
+    tip = git(repo, "rev-parse", "trunk")
+    out = run_script(root, tmp_path, f"trunk {tip}\n", "", default="trunk")
+    assert "trunk" in branches(repo)
+    assert "removed branch trunk" not in out
+
+
+def test_branch_pass_fails_closed_when_the_default_branch_is_unknown(tmp_path):
+    root, repo = setup_repo(tmp_path)
+    tip = make_branch(repo, "feat/merged")
+    out = run_script(root, tmp_path, f"feat/merged {tip}\n", "", default="")
+    assert "feat/merged" in branches(repo)
+    assert "could not determine the default branch" in out
 
 
 def test_branch_held_by_a_worktree_is_left_to_the_worktree_pass(tmp_path):

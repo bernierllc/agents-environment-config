@@ -90,7 +90,12 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   # worktree-less pass: a branch whose worktree is already gone is deleted on the same proof as above
   # (merged PR, tip == merged head, no open PR with the name). A branch still checked out anywhere is
   # skipped: the loop above kept it for a reason, and git refuses to delete it anyway.
-  default_branch="$(git -C "$repo" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')"
+  # the default branch comes from GitHub, not from the optional local origin/HEAD (absent or stale in many clones);
+  # when it cannot be established this pass fails closed and deletes nothing
+  default_branch="$(cd "$repo" && gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null)"
+  if [ -z "$default_branch" ]; then
+    echo "skip    branches in $repo: could not determine the default branch"; continue
+  fi
   checked_out="$(git -C "$repo" worktree list --porcelain | sed -n 's|^branch refs/heads/||p')"
   git -C "$repo" for-each-ref --format='%(refname:short) %(objectname)' refs/heads \
     | while read -r branch tip; do
