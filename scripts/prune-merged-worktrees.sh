@@ -2,6 +2,7 @@
 # Removes linked git worktrees whose branch has a merged PR and whose HEAD is exactly the commit
 # GitHub merged, then deletes the local branch. Kept and reported: dirty worktrees, a HEAD past the
 # merged commit (unpushed work), a branch name with a newer open PR, ignored .env* files that differ from the primary checkout's.
+# A second pass deletes local branches that no worktree holds any more on the same proof (merged PR, tip == merged head, no open PR).
 # Scans $PROJECTS_ROOT (default ~/projects) one and two levels deep. DRY_RUN=1 only prints.
 # Idempotent; schedule it daily with cron or launchd.
 set -uo pipefail
@@ -51,7 +52,9 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   repo="${gitdir%/.git}"
   # only the main checkout: a linked worktree has its own git-dir but shares the common dir
   [ "$(git -C "$repo" rev-parse --git-dir)" = "$(git -C "$repo" rev-parse --git-common-dir)" ] || continue
-  [ "$(git -C "$repo" worktree list | wc -l)" -gt 1 ] || continue
+  # a repo with one checkout and one branch has nothing to prune; skip it without calling gh
+  [ "$(git -C "$repo" worktree list | wc -l)" -gt 1 ] \
+    || [ "$(git -C "$repo" for-each-ref --format=x refs/heads | wc -l)" -gt 1 ] || continue
   merged="$(pr_heads "$repo" merged)" || continue
   open="$(pr_heads "$repo" open)" || continue
 
@@ -83,5 +86,31 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
         fi
       done
   git -C "$repo" worktree prune
+
+  # worktree-less pass: a branch whose worktree is already gone is deleted on the same proof as above
+  # (merged PR, tip == merged head, no open PR with the name). A branch still checked out anywhere is
+  # skipped: the loop above kept it for a reason, and git refuses to delete it anyway.
+  default_branch="$(git -C "$repo" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||')"
+  checked_out="$(git -C "$repo" worktree list --porcelain | sed -n 's|^branch refs/heads/||p')"
+  git -C "$repo" for-each-ref --format='%(refname:short) %(objectname)' refs/heads \
+    | while read -r branch tip; do
+        grep -qxF -- "$branch" <<<"$checked_out" && continue
+        # promotion PRs (staging -> main) are merged PRs whose head is a long-lived branch: never delete those
+        case "$branch" in main|master|staging|develop|"$default_branch") continue ;; esac
+        sha="$(awk -v b="$branch" '$1==b{print $2; exit}' <<<"$merged")"
+        [ -n "$sha" ] || continue
+        if awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$open"; then
+          echo "keep    branch $branch  (name reused by an open PR)"; continue
+        fi
+        if [ "$tip" != "$sha" ]; then
+          echo "keep    branch $branch  (tip is not the merged commit, may hold unpushed commits)"; continue
+        fi
+        if [ "$DRY_RUN" = 1 ]; then echo "would   branch $branch  ($repo)"; continue; fi
+        if git -C "$repo" branch -D "$branch" >/dev/null; then
+          echo "removed branch $branch  ($repo)"
+        else
+          echo "FAILED  branch $branch  ($repo)"
+        fi
+      done
 done
 df -h "$HOME" | tail -1
