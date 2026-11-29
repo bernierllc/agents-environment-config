@@ -1,15 +1,55 @@
 #!/bin/bash
-# Removes linked git worktrees whose branch has a merged PR and whose HEAD is exactly the commit
-# GitHub merged, then deletes the local branch. Kept and reported: dirty worktrees, a HEAD past the
-# merged commit (unpushed work), a branch name with a newer open PR, ignored .env* files that differ from the primary checkout's.
-# A second pass deletes local branches that no worktree holds any more on the same proof (merged PR, tip == merged head, no open PR).
-# Scans $PROJECTS_ROOT (default ~/projects) one and two levels deep. DRY_RUN=1 only prints.
-# Idempotent; schedule it daily with cron or launchd.
+# Reclaims disk from linked git worktrees under $PROJECTS_ROOT (default ~/projects), one and two levels deep.
+#
+# Removes a worktree (and its local branch) when it is clean, holds no ignored .env* that differs
+# from the primary checkout's, and either:
+#   - merged: its branch has a merged PR and HEAD is exactly the commit GitHub merged, or
+#   - pushed: HEAD is the exact tip of a branch a remote advertises right now (ls-remote), no open PR uses the branch name, no process has
+#     its cwd inside it, and git has not touched it for PRUNE_IDLE_HOURS (default 24). This covers
+#     review/detached worktrees, closed PRs and branches that never got a PR.
+# Strips node_modules from any remaining worktree idle for STRIP_IDLE_DAYS (default 3) with no
+# process inside it; the next install (or an APFS clone from the primary checkout) restores it.
+#
+# Below LOW_DISK_GB free (default 30) it switches to aggressive thresholds (2h / 1 day) and posts a
+# notification on macOS. With LOW_DISK_CLEANUP=1 it also runs cleanup-hung-processes.sh from this
+# directory (kills hung processes and prunes Docker, including anonymous volumes), so that is opt-in.
+# Works on macOS and Linux. Needs gh to remove worktrees (without it, only node_modules is stripped)
+# and lsof or /proc to see busy worktrees (without either, nothing is touched).
+# Kept and reported: dirty worktrees, unpushed commits, open-PR branches, busy or recent worktrees.
+# A second pass deletes local branches that no worktree holds any more on the merged proof (merged PR, tip == merged head,
+# no open PR; never main, master, staging, develop or the default branch).
+# DRY_RUN=1 only prints. Idempotent; schedule it hourly with launchd or cron.
 set -uo pipefail
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
 DRY_RUN="${DRY_RUN:-0}"
-command -v gh >/dev/null || { echo "gh not found in PATH=$PATH"; exit 1; }
-echo "== $(date '+%F %T') prune-merged-worktrees (DRY_RUN=$DRY_RUN, ROOT=$ROOT)"
+PRUNE_IDLE_HOURS="${PRUNE_IDLE_HOURS:-24}"
+STRIP_IDLE_DAYS="${STRIP_IDLE_DAYS:-3}"
+LOW_DISK_GB="${LOW_DISK_GB:-30}"
+LOW_DISK_CLEANUP="${LOW_DISK_CLEANUP:-0}"
+REMOTE_TIMEOUT="${PRUNE_REMOTE_TIMEOUT:-30}"
+# git status must not rewrite the index: its mtime is how idleness is measured
+export GIT_OPTIONAL_LOCKS=0
+HAVE_GH=1
+command -v gh >/dev/null || { HAVE_GH=0; echo "gh not found in PATH=$PATH: no worktree is removed, idle node_modules are still stripped"; }
+
+free_gb() { df -Pk "$HOME" | awk 'NR==2 {print int($4/1048576)}'; }
+FREE_BEFORE="$(free_gb)"
+LOW=0
+if [ "$FREE_BEFORE" -lt "$LOW_DISK_GB" ]; then
+  LOW=1; PRUNE_IDLE_HOURS=2; STRIP_IDLE_DAYS=1
+fi
+echo "== $(date '+%F %T') prune-merged-worktrees (DRY_RUN=$DRY_RUN, ROOT=$ROOT, free=${FREE_BEFORE}G, low_disk=$LOW, idle=${PRUNE_IDLE_HOURS}h, strip=${STRIP_IDLE_DAYS}d)"
+
+# run_bounded SECONDS cmd...: runs cmd in its own process group and kills the group after SECONDS (exit 124);
+# a remote that accepts a connection and never answers would otherwise block every later repo.
+# Same shape as run_with_timeout in cleanup-hung-processes.sh (the two scripts stay standalone). No perl: fails closed.
+run_bounded() {
+  perl -e 'my $s = shift; my $p = fork; die "fork: $!" unless defined $p;
+    if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
+    setpgrp($p, $p);
+    $SIG{ALRM} = sub { kill "-KILL", $p; waitpid $p, 0; exit 124 };
+    alarm $s; waitpid $p, 0; exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);' -- "$@"
+}
 
 pr_heads() { # repo state -> "branch sha" lines; on failure prints why and returns 1
   local out
@@ -17,6 +57,41 @@ pr_heads() { # repo state -> "branch sha" lines; on failure prints why and retur
         -q '.[] | "\(.headRefName) \(.headRefOid)"' 2>&1)" \
     || { echo "skip $1: gh pr list --state $2 failed: $out"; return 1; }
   printf '%s\n' "$out"
+}
+
+# Every process cwd, once per run: a worktree with a shell, agent or dev server inside is in use.
+CAN_SEE_BUSY=1
+if command -v lsof >/dev/null; then
+  BUSY_CWDS="$(lsof -a -d cwd -u "$(id -u)" -Fn 2>/dev/null | sed -n 's/^n//p' | sort -u)"
+elif [ -d /proc/self ]; then
+  BUSY_CWDS="$(for c in /proc/[0-9]*/cwd; do readlink "$c"; done 2>/dev/null | sort -u)"
+else
+  BUSY_CWDS=""
+fi
+# this script's own process always has a cwd, so an empty list means collection failed
+if [ -z "$BUSY_CWDS" ]; then
+  CAN_SEE_BUSY=0; echo "could not list process cwds (lsof or /proc): cannot tell which worktrees are in use, leaving all of them alone"
+fi
+is_busy() { [ "$CAN_SEE_BUSY" = 1 ] || return 0; awk -v p="$1" '$0==p || index($0, p"/")==1 {f=1; exit} END{exit !f}' <<<"$BUSY_CWDS"; }
+
+# Hours since git last touched the worktree (checkout, commit, add, status with a refresh).
+idle_hours() {
+  local gd newest=0 f m
+  gd="$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null)" || { echo 0; return; }
+  for f in "$gd/index" "$gd/HEAD" "$gd/logs/HEAD"; do
+    [ -e "$f" ] || continue
+    # GNU stat first: on Linux `stat -f` means filesystem status and would not fail
+    m="$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f")"
+    [ "$m" -gt "$newest" ] && newest="$m"
+  done
+  echo $(( ($(date +%s) - newest) / 3600 ))
+}
+
+# Another worktree, clone or submodule inside this one: `git worktree remove` deletes ignored
+# content, which would take that nested checkout and its uncommitted work with it.
+holds_nested_checkout() {
+  # node_modules is searched too: a git dependency or linked checkout there can hold uncommitted work
+  find "$1" -mindepth 2 -name .git -print -quit 2>/dev/null | grep -q .
 }
 
 env_data_reason() { # worktree primary -> returns 0 and prints why when the tree must be kept, 1 when it holds no .env data
@@ -47,45 +122,109 @@ env_data_reason() { # worktree primary -> returns 0 and prints why when the tree
   return 1
 }
 
+tree_clean() { # fails closed: a failing git status (corrupt index, dubious ownership) keeps the tree
+  # --untracked-files=all overrides a user's status.showUntrackedFiles=no, which would hide new files
+  local out; out="$(git -C "$1" status --porcelain --untracked-files=all 2>/dev/null)" || return 1
+  [ -z "$out" ]
+}
+
+remove_worktree() { # repo path branch reason
+  local kb mb; kb="$(du -sk "$2" 2>/dev/null | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
+  if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
+  if git -C "$1" worktree remove "$2"; then
+    [ -n "$3" ] && git -C "$1" branch -D "$3" >/dev/null 2>&1
+    echo "removed $2  ($3, $4, ${mb}M)"
+  else
+    echo "FAILED  $2  ($3)"
+  fi
+}
+
+strip_node_modules() { # path label
+  local nm kb
+  while IFS= read -r nm; do
+    # only an ignored directory with nothing tracked inside it is regenerable
+    git -C "$1" check-ignore -q "$nm" 2>/dev/null || continue
+    [ -z "$(git -C "$1" ls-files -- "$nm" 2>/dev/null | head -n1)" ] || continue
+    # a repo cloned or linked inside (git dependency, local checkout) can hold uncommitted work or its own .env
+    if find "$nm" -name .git -print -quit 2>/dev/null | grep -q .; then echo "keep    $nm  ($2: holds a git checkout)"; continue; fi
+    kb="$(du -sk "$nm" 2>/dev/null | cut -f1)"
+    if [ "$DRY_RUN" = 1 ]; then echo "would strip $nm  ($2, $(( ${kb:-0} / 1024 ))M)"; continue; fi
+    rm -rf "$nm" && echo "stripped $nm  ($2, $(( ${kb:-0} / 1024 ))M)"
+  done < <(find "$1" -maxdepth 3 -name node_modules -type d -prune 2>/dev/null)
+}
+
 for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   [ -e "$gitdir" ] || continue
   repo="${gitdir%/.git}"
+  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "skip $repo: .git is not a valid repository"; continue; }
   # only the main checkout: a linked worktree has its own git-dir but shares the common dir
   [ "$(git -C "$repo" rev-parse --git-dir)" = "$(git -C "$repo" rev-parse --git-common-dir)" ] || continue
   # a repo with one checkout and one branch has nothing to prune; skip it without calling gh
   [ "$(git -C "$repo" worktree list | wc -l)" -gt 1 ] \
     || [ "$(git -C "$repo" for-each-ref --format=x refs/heads | wc -l)" -gt 1 ] || continue
-  merged="$(pr_heads "$repo" merged)" || continue
-  open="$(pr_heads "$repo" open)" || continue
+  # without PR state nothing is removed from this repo, but idle node_modules are still stripped
+  can_remove="$HAVE_GH"; merged=""; open=""
+  if [ "$HAVE_GH" = 1 ]; then
+    merged="$(pr_heads "$repo" merged)" || can_remove=0
+    open="$(pr_heads "$repo" open)" || can_remove=0
+  fi
+  # "pushed" is proven against what each remote advertises right now (`ls-remote`), never against local
+  # refs/remotes/*: those go stale when a remote branch is deleted or force-pushed, and no fetch or
+  # prune setting (skipFetchAll, a narrowed refspec) can be trusted to have refreshed them. The proof is
+  # the exact tip of a live remote branch; an unreachable remote proves nothing (merged proof is unaffected).
+  live_heads=""
+  if [ "$can_remove" = 1 ]; then
+    while IFS= read -r remote; do
+      [ -n "$remote" ] || continue
+      if out="$(GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git -C "$repo" ls-remote --heads -- "$remote" </dev/null 2>/dev/null)"; then
+        live_heads="$live_heads"$'\n'"$(cut -f1 <<<"$out")"
+      else
+        echo "keep    worktrees of $repo that rely on a pushed commit: could not read live refs of remote $remote"
+      fi
+    done < <(git -C "$repo" remote)
+  fi
 
+  # one "path<TAB>branch" line per linked worktree (the first record, the main checkout, is skipped:
+  # its path is the physical one and may not equal $repo when $ROOT is reached through a symlink); branch is empty when HEAD is detached
   git -C "$repo" worktree list --porcelain \
-    | awk '/^worktree /{w=substr($0,10)} /^branch /{b=substr($0,8); sub("^refs/heads/","",b); print w "\t" b}' \
+    | awk '/^worktree /{w=substr($0,10); b=""} /^branch /{b=substr($0,8); sub("^refs/heads/","",b)}
+           /^$/{if (w!="" && n++) print w "\t" b; w=""} END{if (w!="" && n) print w "\t" b}' \
     | while IFS=$'\t' read -r path branch; do
-        [ "$path" = "$repo" ] && continue
-        sha="$(awk -v b="$branch" '$1==b{print $2; exit}' <<<"$merged")"
-        [ -n "$sha" ] || continue
-        if awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$open"; then
-          echo "keep    $path  ($branch: name reused by an open PR)"; continue
+        [ -d "$path" ] || continue
+        label="${branch:-detached}"
+        if is_busy "$path"; then echo "keep    $path  ($label: a process is running inside it)"; continue; fi
+        idle="$(idle_hours "$path")"
+        removed=0
+        if [ "$can_remove" = 1 ] && tree_clean "$path"; then
+          head="$(git -C "$path" rev-parse HEAD)"
+          sha=""; [ -n "$branch" ] && sha="$(awk -v b="$branch" '$1==b{print $2; exit}' <<<"$merged")"
+          has_open=0; [ -n "$branch" ] && awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$open" && has_open=1
+          reason=""
+          if [ "$has_open" = 1 ]; then
+            :
+          elif [ -n "$sha" ] && [ "$head" = "$sha" ]; then
+            reason="merged"
+          elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && grep -qxF -- "$head" <<<"$live_heads"; then
+            reason="pushed, idle ${idle}h"
+          fi
+          if [ -n "$reason" ]; then
+            if why="$(env_data_reason "$path" "$repo")"; then
+              echo "keep    $path  ($label: $why)"
+            elif holds_nested_checkout "$path"; then
+              echo "keep    $path  ($label: holds a nested worktree, clone or submodule)"
+            else
+              remove_worktree "$repo" "$path" "$branch" "$reason"; removed=1
+            fi
+          fi
         fi
-        if [ -n "$(git -C "$path" status --porcelain 2>/dev/null)" ]; then
-          echo "keep    $path  ($branch: PR merged but worktree dirty)"; continue
-        fi
-        if [ "$(git -C "$path" rev-parse HEAD)" != "$sha" ]; then
-          echo "keep    $path  ($branch: HEAD is not the merged commit, may hold unpushed commits)"; continue
-        fi
-        if why="$(env_data_reason "$path" "$repo")"; then
-          echo "keep    $path  ($branch: $why)"; continue
-        fi
-        kb="$(du -sk "$path" 2>/dev/null | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
-        if [ "$DRY_RUN" = 1 ]; then echo "would   $path  ($branch, ${mb}M)"; continue; fi
-        if git -C "$repo" worktree remove "$path"; then
-          git -C "$repo" branch -D "$branch" >/dev/null 2>&1 || true
-          echo "removed $path  ($branch, ${mb}M)"
-        else
-          echo "FAILED  $path  ($branch)"
+        [ "$removed" = 1 ] && continue
+        if [ "$idle" -ge $(( STRIP_IDLE_DAYS * 24 )) ]; then
+          strip_node_modules "$path" "$label, idle ${idle}h"
         fi
       done
   git -C "$repo" worktree prune
+  # no PR state, no deletions: the branch pass below needs the merged and open lists
+  [ "$can_remove" = 1 ] || continue
 
   # worktree-less pass: a branch whose worktree is already gone is deleted on the same proof as above
   # (merged PR, tip == merged head, no open PR with the name). A branch still checked out anywhere is
@@ -111,11 +250,31 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
           echo "keep    branch $branch  (tip is not the merged commit, may hold unpushed commits)"; continue
         fi
         if [ "$DRY_RUN" = 1 ]; then echo "would   branch $branch  ($repo)"; continue; fi
-        if git -C "$repo" branch -D "$branch" >/dev/null; then
+        # re-read the tip: the snapshot above can be stale. `branch -D` stays the deleter because git owns
+        # checkout protection there. shortcut: a commit landing in the instant between this check and the
+        # delete is not caught (git has no compare-and-delete that also protects checked-out branches).
+        if [ "$(git -C "$repo" rev-parse --verify -q "refs/heads/$branch")" != "$tip" ]; then
+          echo "keep    branch $branch  (tip changed since it was checked)"; continue
+        fi
+        if git -C "$repo" branch -D "$branch" >/dev/null 2>&1; then
           echo "removed branch $branch  ($repo)"
         else
-          echo "FAILED  branch $branch  ($repo)"
+          echo "keep    branch $branch  (git refused to delete it, e.g. a worktree holds it)"
         fi
       done
 done
+
+rc=0
+if [ "$LOW" = 1 ] && [ "$DRY_RUN" != 1 ]; then
+  cleanup="$(dirname "$0")/cleanup-hung-processes.sh"
+  # AEC_RECLAIM_ACTIVE stops the mutual recursion: cleanup-hung-processes.sh can run this script again
+  # (CLEANUP_PRUNE_ON_LOW_DISK=1), so whichever starts first marks the nested call and each runs once
+  if [ "$LOW_DISK_CLEANUP" = 1 ] && [ -z "${AEC_RECLAIM_ACTIVE:-}" ] && [ -x "$cleanup" ]; then
+    echo "== low disk: running $cleanup"; AEC_RECLAIM_ACTIVE=1 "$cleanup" || { rc=$?; echo "cleanup failed (exit $rc)"; }
+  fi
+  msg="Free space was ${FREE_BEFORE}G (< ${LOW_DISK_GB}G); now $(free_gb)G after pruning worktrees"
+  command -v osascript >/dev/null && osascript -e "display notification \"$msg\" with title \"Low disk space\"" 2>/dev/null
+  echo "$msg"
+fi
 df -h "$HOME" | tail -1
+exit "$rc"

@@ -1,141 +1,454 @@
-"""scripts/prune-merged-worktrees.sh: the worktree-less pass deletes only proven-merged branches.
-
-Runs the real script against real git repos. `gh` is the one third-party boundary, so a stub
-on PATH answers `gh pr list --state merged|open` from environment variables.
+"""scripts/prune-merged-worktrees.sh against real git repos: which worktrees go,
+which stay, and when node_modules is stripped. `gh` is the only fake (third party).
 """
+
+from __future__ import annotations
 
 import os
 import subprocess
+import time
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "prune-merged-worktrees.sh"
+import pytest
 
-FAKE_GH = """#!/bin/bash
-state=""
-[ "$1" = repo ] && { printf '%s' "${FAKE_GH_DEFAULT-main}"; exit 0; }
-while [ $# -gt 0 ]; do
-  [ "$1" = "--state" ] && state="$2"
-  shift
-done
-if [ "$state" = merged ]; then printf '%s' "$FAKE_GH_MERGED"; else printf '%s' "$FAKE_GH_OPEN"; fi
-"""
-
-GIT_ENV = {
-    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
-    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
-}
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "prune-merged-worktrees.sh"
+OLD = time.time() - 10 * 86400  # 10 days ago: past both the remove and the strip thresholds
 
 
-def git(repo, *args):
-    out = subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
-                         text=True, env={**os.environ, **GIT_ENV})
-    return out.stdout.strip()
+def git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def make_branch(repo, name, extra_commit=False):
-    git(repo, "checkout", "-q", "-b", name, "main")
-    (repo / f"{name.replace('/', '_')}.txt").write_text(name)
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", name)
-    tip = git(repo, "rev-parse", "HEAD")
-    if extra_commit:
-        (repo / "more.txt").write_text(name)
-        git(repo, "add", "-A")
-        git(repo, "commit", "-q", "-m", f"{name} more")
-    git(repo, "checkout", "-q", "main")
-    return tip
+def age(worktree: Path) -> None:
+    """Make git's view of the worktree 10 days old (what idle_hours reads)."""
+    gd = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+    for f in (gd / "index", gd / "HEAD", gd / "logs" / "HEAD"):
+        if f.exists():
+            os.utime(f, (OLD, OLD))
 
 
-def run_script(root, tmp_path, merged, open_, dry_run="0", default="main"):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    gh = bin_dir / "gh"
-    gh.write_text(FAKE_GH)
-    gh.chmod(0o755)
-    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PROJECTS_ROOT": str(root),
-           "DRY_RUN": dry_run, "FAKE_GH_MERGED": merged, "FAKE_GH_OPEN": open_,
-           "FAKE_GH_DEFAULT": default}
-    return subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, env=env, check=True).stdout
-
-
-def setup_repo(tmp_path):
+@pytest.fixture
+def env(tmp_path: Path):
     root = tmp_path / "projects"
-    repo = root / "proj"
+    remote = tmp_path / "remote.git"
+    repo = root / "app"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
     repo.mkdir(parents=True)
     git(repo, "init", "-q", "-b", "main")
-    (repo / "README").write_text("x")
-    git(repo, "add", "-A")
-    git(repo, "commit", "-q", "-m", "init")
-    return root, repo
+    git(repo, "config", "user.email", "t@example.com")
+    git(repo, "config", "user.name", "t")
+    (repo / ".gitignore").write_text("node_modules/\n.env\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "init")
+    git(repo, "remote", "add", "origin", str(remote))
+    git(repo, "push", "-q", "origin", "main")
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "gh").write_text(
+        '#!/bin/bash\ncase "$*" in *"--state merged"*) cat "$FAKE_GH_MERGED";; *"--state open"*) cat "$FAKE_GH_OPEN";; esac\n'
+    )
+    (bindir / "gh").chmod(0o755)
+    merged, open_ = tmp_path / "merged.txt", tmp_path / "open.txt"
+    merged.write_text("")
+    open_.write_text("")
+    run_env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "PROJECTS_ROOT": str(root),
+        "FAKE_GH_MERGED": str(merged),
+        "FAKE_GH_OPEN": str(open_),
+        "LOW_DISK_GB": "0",  # never take the low-disk path (it would run cleanup and notify)
+    }
+    return {"repo": repo, "merged": merged, "open": open_, "env": run_env}
 
 
-def branches(repo):
-    return set(git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").split())
+def add_worktree(repo: Path, name: str, *, push: bool, commit: bool = True, detach: bool = False) -> Path:
+    wt = repo / ".worktrees" / name
+    git(repo, "worktree", "add", "-q", *(["--detach"] if detach else ["-b", name]), str(wt), "main")
+    if commit:
+        (wt / f"{name}.txt").write_text(name)
+        git(wt, "add", ".")
+        git(wt, "commit", "-qm", name)
+    if push:
+        git(wt, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
+        git(repo, "fetch", "-q", "origin")
+    (wt / "node_modules" / "pkg").mkdir(parents=True)
+    (wt / "node_modules" / "pkg" / "index.js").write_text("x")
+    return wt
 
 
-def test_worktreeless_pass_deletes_only_proven_merged_branches(tmp_path):
-    root, repo = setup_repo(tmp_path)
-    merged_tip = make_branch(repo, "feat/merged")
-    # the PR merged feat/moved at its first commit (what make_branch returns), so the local tip is
-    # past it: unpushed work
-    merged_moved_sha = make_branch(repo, "feat/moved", extra_commit=True)
-    assert git(repo, "rev-parse", "feat/moved") != merged_moved_sha
-    reused_tip = make_branch(repo, "feat/reused")
-    make_branch(repo, "feat/unmerged")
-
-    merged = (f"feat/merged {merged_tip}\nfeat/moved {merged_moved_sha}\n"
-              f"feat/reused {reused_tip}\n")
-    open_ = "feat/reused deadbeef\n"
-    out = run_script(root, tmp_path, merged, open_)
-
-    assert branches(repo) == {"main", "feat/moved", "feat/reused", "feat/unmerged"}
-    assert "removed branch feat/merged" in out
-    assert "keep    branch feat/moved" in out
-    assert "keep    branch feat/reused" in out
+def run(env: dict, **extra: str) -> str:
+    r = subprocess.run(["bash", str(SCRIPT)], env={**env["env"], **extra}, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    return r.stdout
 
 
-def test_worktreeless_pass_dry_run_deletes_nothing(tmp_path):
-    root, repo = setup_repo(tmp_path)
-    tip = make_branch(repo, "feat/merged")
-    out = run_script(root, tmp_path, f"feat/merged {tip}\n", "", dry_run="1")
-    assert "would   branch feat/merged" in out
-    assert "feat/merged" in branches(repo)
+def test_pushed_idle_clean_worktree_is_removed_with_its_branch(env):
+    wt = add_worktree(env["repo"], "review-x", push=True)
+    age(wt)
+    out = run(env)
+    assert not wt.exists(), out
+    assert "review-x" not in git(env["repo"], "branch", "--list", "review-x")
 
 
-def test_long_lived_branch_named_by_a_merged_promotion_pr_is_never_deleted(tmp_path):
-    root, repo = setup_repo(tmp_path)
-    # a staging -> main promotion PR is a merged PR whose head branch is "staging"
-    git(repo, "branch", "staging")
-    tip = git(repo, "rev-parse", "staging")
-    out = run_script(root, tmp_path, f"staging {tip}\n", "")
-    assert "staging" in branches(repo)
-    assert "removed branch staging" not in out
+def test_pushed_detached_worktree_is_removed(env):
+    wt = add_worktree(env["repo"], "det", push=True, detach=True)
+    age(wt)
+    run(env)
+    assert not wt.exists()
 
 
-def test_default_branch_with_a_nonstandard_name_is_never_deleted(tmp_path):
-    # no origin remote, so there is no local origin/HEAD to read; GitHub names the default branch
-    root, repo = setup_repo(tmp_path)
-    git(repo, "branch", "trunk")
-    tip = git(repo, "rev-parse", "trunk")
-    out = run_script(root, tmp_path, f"trunk {tip}\n", "", default="trunk")
-    assert "trunk" in branches(repo)
-    assert "removed branch trunk" not in out
+def test_recently_touched_pushed_worktree_is_kept(env):
+    wt = add_worktree(env["repo"], "fresh", push=True)
+    out = run(env)
+    assert wt.exists() and (wt / "node_modules").exists(), out
 
 
-def test_branch_pass_fails_closed_when_the_default_branch_is_unknown(tmp_path):
-    root, repo = setup_repo(tmp_path)
-    tip = make_branch(repo, "feat/merged")
-    out = run_script(root, tmp_path, f"feat/merged {tip}\n", "", default="")
-    assert "feat/merged" in branches(repo)
-    assert "could not determine the default branch" in out
+def test_unpushed_commits_keep_the_worktree_but_strip_node_modules(env):
+    wt = add_worktree(env["repo"], "local", push=False)
+    age(wt)
+    out = run(env)
+    assert wt.exists(), out
+    assert not (wt / "node_modules").exists()
+    assert "stripped" in out
 
 
-def test_branch_held_by_a_worktree_is_left_to_the_worktree_pass(tmp_path):
-    root, repo = setup_repo(tmp_path)
-    tip = make_branch(repo, "feat/held")
-    wt = tmp_path / "wt"
-    git(repo, "worktree", "add", "-q", str(wt), "feat/held")
-    (wt / "dirty.txt").write_text("uncommitted")
-    out = run_script(root, tmp_path, f"feat/held {tip}\n", "")
-    assert "feat/held" in branches(repo)
-    assert "worktree dirty" in out
+def test_open_pr_branch_is_kept_and_stripped(env):
+    wt = add_worktree(env["repo"], "feat-open", push=True)
+    env["open"].write_text(f"feat-open {git(wt, 'rev-parse', 'HEAD')}\n")
+    age(wt)
+    run(env)
+    assert wt.exists() and not (wt / "node_modules").exists()
+
+
+def test_dirty_worktree_is_kept(env):
+    wt = add_worktree(env["repo"], "dirty", push=True)
+    (wt / "dirty.txt").write_text("edited")
+    age(wt)
+    run(env)
+    assert (wt / "dirty.txt").read_text() == "edited"
+
+
+def test_own_env_file_keeps_the_worktree(env):
+    wt = add_worktree(env["repo"], "envy", push=True)
+    (wt / ".env").write_text("SECRET=1\n")
+    age(wt)
+    out = run(env)
+    assert wt.exists() and "holds ignored .env" in out
+
+
+def test_merged_exact_head_is_removed_even_when_recent(env):
+    wt = add_worktree(env["repo"], "done", push=True)
+    env["merged"].write_text(f"done {git(wt, 'rev-parse', 'HEAD')}\n")
+    run(env)
+    assert not wt.exists()
+
+
+def test_worktree_with_a_process_inside_is_left_alone(env):
+    wt = add_worktree(env["repo"], "busy", push=True)
+    age(wt)
+    proc = subprocess.Popen(["sleep", "30"], cwd=wt)
+    try:
+        out = run(env)
+    finally:
+        proc.kill()
+    assert wt.exists() and (wt / "node_modules").exists(), out
+    assert "a process is running inside it" in out
+
+
+def test_dry_run_changes_nothing(env):
+    wt = add_worktree(env["repo"], "dry", push=True)
+    age(wt)
+    out = run(env, DRY_RUN="1")
+    assert wt.exists() and (wt / "node_modules").exists()
+    assert "would" in out
+
+
+def test_status_check_does_not_reset_idleness(env):
+    """git status would rewrite the index and make every worktree look fresh."""
+    wt = add_worktree(env["repo"], "stale", push=False)
+    age(wt)
+    gd = Path(git(wt, "rev-parse", "--absolute-git-dir"))
+    run(env, STRIP_IDLE_DAYS="99")
+    assert (gd / "index").stat().st_mtime == pytest.approx(OLD, abs=2)
+
+
+# Tools the script needs; a PATH holding only these simulates a machine without gh, lsof or osascript.
+BASE_TOOLS = (
+    "bash git awk sed sort df date stat du cut find rm wc id grep cmp dirname readlink tail cat ls"
+).split()
+
+
+def minimal_path(tmp: Path, *extra: str) -> str:
+    import shutil
+
+    d = tmp / "minbin"
+    d.mkdir(exist_ok=True)
+    for tool in (*BASE_TOOLS, *extra):
+        src = shutil.which(tool)
+        if src and not (d / tool).exists():
+            (d / tool).symlink_to(src)
+    return str(d)
+
+
+def test_without_gh_nothing_is_removed_but_idle_node_modules_are_stripped(env, tmp_path):
+    wt = add_worktree(env["repo"], "nogh", push=True)
+    age(wt)
+    out = run(env, PATH=minimal_path(tmp_path, "lsof"))
+    assert wt.exists() and not (wt / "node_modules").exists(), out
+    assert "gh not found" in out
+
+
+@pytest.mark.skipif(Path("/proc/self").exists(), reason="/proc is the fallback when lsof is missing")
+def test_without_lsof_or_proc_nothing_is_touched(env, tmp_path):
+    wt = add_worktree(env["repo"], "blind", push=True)
+    age(wt)
+    out = run(env, PATH=f"{env['env']['PATH'].split(':')[0]}:{minimal_path(tmp_path)}")
+    assert wt.exists() and (wt / "node_modules").exists(), out
+    assert "cannot tell which worktrees are in use" in out
+
+
+def test_low_disk_runs_cleanup_only_when_opted_in(env, tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "prune-merged-worktrees.sh").write_text(SCRIPT.read_text())
+    marker = tmp_path / "cleanup-ran"
+    (scripts / "cleanup-hung-processes.sh").write_text(f"#!/bin/bash\n: > {marker}\n")
+    (scripts / "cleanup-hung-processes.sh").chmod(0o755)
+    path = f"{env['env']['PATH'].split(':')[0]}:{minimal_path(tmp_path, 'lsof')}"  # fake gh, no osascript
+    for opt_in, expect in (("0", False), ("1", True)):
+        r = subprocess.run(
+            ["bash", str(scripts / "prune-merged-worktrees.sh")],
+            env={**env["env"], "PATH": path, "LOW_DISK_GB": "999999999", "LOW_DISK_CLEANUP": opt_in},
+            capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, r.stderr
+        assert marker.exists() is expect, r.stdout
+    (scripts / "cleanup-hung-processes.sh").write_text("#!/bin/bash\nexit 3\n")
+    r = subprocess.run(
+        ["bash", str(scripts / "prune-merged-worktrees.sh")],
+        env={**env["env"], "PATH": path, "LOW_DISK_GB": "999999999", "LOW_DISK_CLEANUP": "1"},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 3, r.stdout
+
+
+def test_tracked_files_inside_node_modules_are_never_stripped(env):
+    wt = add_worktree(env["repo"], "vendored", push=False)
+    (wt / "node_modules" / "patched.js").write_text("ours")
+    git(wt, "add", "-f", "node_modules/patched.js")
+    git(wt, "commit", "-qm", "vendor a patched module")
+    (wt / "node_modules" / "patched.js").write_text("uncommitted edit")
+    age(wt)
+    out = run(env)
+    assert (wt / "node_modules" / "patched.js").read_text() == "uncommitted edit", out
+
+
+def test_worktree_holding_a_nested_checkout_is_kept(env):
+    outer = add_worktree(env["repo"], "outer", push=True)
+    git(env["repo"], "worktree", "add", "-q", "-b", "inner", str(outer / "nested"), "main")
+    (outer / "nested" / "wip.txt").write_text("uncommitted")
+    (outer / ".gitignore").write_text("node_modules/\n.env\nnested/\n")
+    git(outer, "add", ".gitignore")
+    git(outer, "commit", "-qm", "ignore nested")
+    git(outer, "push", "-q", "origin", "HEAD:refs/heads/outer")
+    git(env["repo"], "fetch", "-q", "origin")
+    age(outer)
+    out = run(env)
+    assert (outer / "nested" / "wip.txt").read_text() == "uncommitted", out
+    assert "nested worktree" in out
+
+
+def test_main_checkout_is_never_stripped_through_a_symlinked_root(env, tmp_path):
+    (env["repo"] / "node_modules" / "pkg").mkdir(parents=True)
+    wt = add_worktree(env["repo"], "linked", push=False)
+    age(wt)
+    gd = env["repo"] / ".git"
+    for f in (gd / "index", gd / "HEAD", gd / "logs" / "HEAD"):
+        if f.exists():
+            os.utime(f, (OLD, OLD))
+    link = tmp_path / "projects-link"
+    link.symlink_to(env["repo"].parent)
+    out = run(env, PROJECTS_ROOT=str(link))
+    assert (env["repo"] / "node_modules" / "pkg").exists(), out
+
+
+def test_failed_process_listing_touches_nothing(env, tmp_path):
+    wt = add_worktree(env["repo"], "unseen", push=True)
+    age(wt)
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    (bindir / "lsof").write_text("#!/bin/bash\nexit 1\n")
+    (bindir / "lsof").chmod(0o755)
+    out = run(env)
+    assert wt.exists() and (wt / "node_modules").exists(), out
+    assert "cannot tell which worktrees are in use" in out
+
+
+def test_node_modules_holding_a_git_checkout_is_not_stripped(env):
+    wt = add_worktree(env["repo"], "gitdep", push=False)
+    dep = wt / "node_modules" / "dep"
+    dep.mkdir()
+    git(dep, "init", "-q")
+    (dep / ".env").write_text("TOKEN=1\n")
+    age(wt)
+    out = run(env)
+    assert (dep / ".env").exists(), out
+    assert "holds a git checkout" in out
+
+
+def test_git_checkout_in_nested_node_modules_keeps_the_worktree(env):
+    wt = add_worktree(env["repo"], "mono", push=True)
+    dep = wt / "packages" / "foo" / "node_modules" / "dep"
+    dep.mkdir(parents=True)
+    git(dep, "init", "-q")
+    (dep / "wip.txt").write_text("uncommitted")
+    (wt / ".gitignore").write_text("node_modules/\n.env\n")
+    age(wt)
+    out = run(env)
+    assert (dep / "wip.txt").exists(), out
+
+
+def test_merged_worktree_with_untracked_files_is_kept_even_when_git_hides_them(env):
+    """status.showUntrackedFiles=no makes plain `git status --porcelain` read clean."""
+    wt = add_worktree(env["repo"], "untracked", push=True)
+    env["merged"].write_text(f"untracked {git(wt, 'rev-parse', 'HEAD')}\n")
+    git(wt, "config", "status.showUntrackedFiles", "no")
+    (wt / "new-work.txt").write_text("not committed")
+    out = run(env)
+    assert (wt / "new-work.txt").read_text() == "not committed", out
+
+
+def test_failing_git_status_keeps_the_worktree(env):
+    wt = add_worktree(env["repo"], "corrupt", push=True)
+    env["merged"].write_text(f"corrupt {git(wt, 'rev-parse', 'HEAD')}\n")
+    gd = Path(git(wt, "rev-parse", "--absolute-git-dir"))
+    (gd / "index").write_bytes(b"not an index")
+    out = run(env)
+    assert wt.exists(), out
+
+
+def test_pushed_proof_comes_from_live_remote_refs_so_a_deleted_remote_branch_is_not_trusted(env, tmp_path):
+    wt = add_worktree(env["repo"], "gone", push=True)
+    age(wt)
+    # the server-side branch disappears; origin/gone stays in the clone until a fetch --prune
+    subprocess.run(["git", "--git-dir", str(tmp_path / "remote.git"), "update-ref", "-d", "refs/heads/gone"], check=True)
+    assert "origin/gone" in git(env["repo"], "branch", "-r")
+    out = run(env)
+    assert wt.exists(), out
+
+
+def test_pushed_proof_ignores_stale_refs_when_the_remote_skips_fetch_all(env, tmp_path):
+    # `git fetch --all` exits 0 without touching a remote marked skipFetchAll, leaving its refs stale
+    wt = add_worktree(env["repo"], "skipped", push=True)
+    age(wt)
+    git(env["repo"], "config", "remote.origin.skipFetchAll", "true")
+    subprocess.run(["git", "--git-dir", str(tmp_path / "remote.git"), "update-ref", "-d", "refs/heads/skipped"], check=True)
+    assert "origin/skipped" in git(env["repo"], "branch", "-r")
+    out = run(env)
+    assert wt.exists(), out
+
+
+def test_pushed_proof_ignores_stale_refs_when_the_fetch_refspec_is_narrowed(env, tmp_path):
+    # a fetch of origin succeeds but never prunes the feature ref outside the narrowed refspec
+    wt = add_worktree(env["repo"], "narrow", push=True)
+    age(wt)
+    git(env["repo"], "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+    subprocess.run(["git", "--git-dir", str(tmp_path / "remote.git"), "update-ref", "-d", "refs/heads/narrow"], check=True)
+    assert "origin/narrow" in git(env["repo"], "branch", "-r")
+    out = run(env)
+    assert wt.exists(), out
+
+
+def test_pushed_proof_works_for_a_remote_named_like_an_option(env, tmp_path):
+    # a remote called --all must not turn into a flag; with the branch gone remotely nothing proves it pushed
+    wt = add_worktree(env["repo"], "optname", push=True)
+    age(wt)
+    sha = git(wt, "rev-parse", "HEAD")
+    git(env["repo"], "config", "remote.--all.url", str(tmp_path / "remote.git"))
+    git(env["repo"], "config", "remote.--all.skipFetchAll", "true")
+    git(env["repo"], "update-ref", "refs/remotes/--all/optname", sha)  # stale ref only this remote holds
+    subprocess.run(["git", "--git-dir", str(tmp_path / "remote.git"), "update-ref", "-d", "refs/heads/optname"], check=True)
+    out = run(env)
+    assert wt.exists(), out
+
+
+def test_a_remote_that_accepts_and_never_answers_does_not_block_the_run(env):
+    import socket
+    import threading
+
+    held = []  # accepted sockets stay open and silent until the test ends
+    stop = threading.Event()
+    srv = socket.socket()
+    thread = None
+
+    def accept_and_stay_silent():
+        while not stop.is_set():
+            try:
+                held.append(srv.accept()[0])
+            except socket.timeout:  # poll the stop flag; closing a listener from another thread does not wake accept()
+                continue
+
+    try:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(5)
+        srv.settimeout(0.2)
+        thread = threading.Thread(target=accept_and_stay_silent, daemon=True)
+        thread.start()
+        wt = add_worktree(env["repo"], "stalled", push=True)
+        age(wt)
+        git(env["repo"], "remote", "set-url", "origin", f"http://127.0.0.1:{srv.getsockname()[1]}/r.git")
+        start = time.time()
+        out = run(env, PRUNE_REMOTE_TIMEOUT="2")
+    finally:
+        stop.set()
+        if thread is not None:
+            thread.join(timeout=5)
+        for conn in held:
+            conn.close()
+        srv.close()
+    assert time.time() - start < 30
+    assert wt.exists(), out
+    assert "could not read live refs of remote origin" in out
+
+
+def test_a_remote_query_cannot_consume_the_remaining_remote_names(env, tmp_path):
+    # ls-remote (ssh in particular) reads stdin; the loop over `git remote` must not lose the next remote to it
+    import shutil
+
+    real = shutil.which("git")
+    wrapper = tmp_path / "bin" / "git"
+    wrapper.write_text(f'#!/bin/bash\ncase "$*" in *ls-remote*) cat >/dev/null; exit 1;; esac\nexec {real} "$@"\n')
+    wrapper.chmod(0o755)
+    git(env["repo"], "remote", "add", "backup", str(tmp_path / "remote.git"))
+    wt = add_worktree(env["repo"], "stdin", push=True)
+    age(wt)
+    out = run(env)
+    assert wt.exists(), out
+    assert "could not read live refs of remote origin" in out
+    assert "could not read live refs of remote backup" in out
+
+
+def test_pushed_proof_is_not_trusted_when_the_remote_cannot_be_refreshed(env, tmp_path):
+    wt = add_worktree(env["repo"], "offline", push=True)
+    age(wt)
+    (tmp_path / "remote.git").rename(tmp_path / "remote-moved.git")
+    out = run(env)
+    assert wt.exists(), out
+    assert "could not read live refs of remote origin" in out
+
+
+def test_low_disk_prune_does_not_run_cleanup_when_it_is_already_running_under_it(env, tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "prune-merged-worktrees.sh").write_text(SCRIPT.read_text())
+    marker = tmp_path / "cleanup-runs"
+    (scripts / "cleanup-hung-processes.sh").write_text(f'#!/bin/bash\necho "guard=$AEC_RECLAIM_ACTIVE" >> {marker}\n')
+    (scripts / "cleanup-hung-processes.sh").chmod(0o755)
+    base = {**env["env"], "PATH": f"{env['env']['PATH'].split(':')[0]}:{minimal_path(tmp_path, 'lsof')}",
+            "LOW_DISK_GB": "999999999", "LOW_DISK_CLEANUP": "1"}
+    for extra in ({}, {"AEC_RECLAIM_ACTIVE": "1"}):
+        r = subprocess.run(["bash", str(scripts / "prune-merged-worktrees.sh")], env={**base, **extra},
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+    assert marker.read_text() == "guard=1\n"  # run once (not under the guard), marked for the nested call
