@@ -94,31 +94,55 @@ holds_nested_checkout() {
   find "$1" -mindepth 2 -name .git -print -quit 2>/dev/null | grep -q .
 }
 
+independent_copy() { # worktree primary relpath -> 0 only when the primary holds its own byte-identical regular file
+  # cmp follows symlinks, so a primary file (or an ancestor directory of it) that links back into the worktree
+  # would compare the file with itself and let removal delete the only copy. Fail closed: the primary file must
+  # not be a link and no directory on its path may be one (its real directory must equal the plain path under the
+  # primary's real root: a link can lead into this worktree, a sibling worktree this run also removes, or outside
+  # the primary). A directory holding a `.git` entry between the primary's root and the file is another checkout
+  # (a worktree, a clone, a submodule): its files are not the primary's own and this run may prune it too.
+  local path="$1" repo="$2" f="$3" root wt dir rel expect d
+  [ -f "$repo/$f" ] && [ ! -L "$repo/$f" ] || return 1
+  root="$(cd -P "$repo" 2>/dev/null && pwd -P)" && wt="$(cd -P "$path" 2>/dev/null && pwd -P)" || return 1
+  rel="${f%/*}"; expect="$root"; [ "$rel" = "$f" ] || expect="$root/$rel"
+  dir="$repo/$f"; dir="$(cd -P "${dir%/*}" 2>/dev/null && pwd -P)" || return 1
+  [ "$dir" = "$expect" ] || return 1
+  case "$dir/" in "$wt"/*) return 1 ;; esac
+  d="$expect"
+  while [ "$d" != "$root" ]; do
+    [ -n "$d" ] && [ ! -e "$d/.git" ] && [ ! -L "$d/.git" ] || return 1
+    d="${d%/*}"
+  done
+  # Same file reached through any alias (a bind mount, a hard link) is not a second copy: -ef compares device and
+  # inode, which a path walk cannot see through a mount.
+  [ ! "$path/$f" -ef "$repo/$f" ] || return 1
+  cmp -s "$path/$f" "$repo/$f"
+}
+
 env_data_reason() { # worktree primary -> returns 0 and prints why when the tree must be kept, 1 when it holds no .env data
-  # Fails closed: anything that cannot be verified keeps the tree. A .env that is a byte-identical copy of the
-  # primary checkout's, a symlink out of the worktree, a symlink to a tracked file or a dangling symlink holds no
-  # data of its own; a symlink to an ignored file inside the worktree does (deleting the tree deletes the target).
-  # No `grep -q` at the end of a pipeline: under pipefail its early exit SIGPIPEs the writer and reads as "none".
-  local path="$1" repo="$2" ign rc wt f tgt
-  ign="$(git -C "$path" ls-files -o -i --exclude-standard)"; rc=$?
-  [ "$rc" -eq 0 ] || { echo "could not list ignored files (git ls-files exit $rc)"; return 0; }
-  wt="$(cd -P "$path" 2>/dev/null && pwd -P)" || { echo "could not resolve the worktree path"; return 0; }
-  while IFS= read -r f; do
-    case "/$f" in */.env*) ;; *) continue ;; esac
-    if [ -L "$path/$f" ]; then
-      [ -e "$path/$f" ] || continue
-      tgt="$(realpath "$path/$f" 2>/dev/null || readlink -f "$path/$f" 2>/dev/null)"
-      case "$tgt" in
-        "") echo "holds ignored .env files"; return 0 ;;
-        # exact tracked file only: --literal-pathspecs stops `only-copy[1]` globbing onto a tracked `only-copy1`,
-        # and [ -f ] stops a directory target counting as tracked because one file under it is
-        "$wt"/*) { [ -f "$tgt" ] && git --literal-pathspecs -C "$path" ls-files --error-unmatch -- "${tgt#"$wt"/}" >/dev/null 2>&1; } \
-                   || { echo "holds ignored .env files"; return 0; } ;;
-      esac
-    else
-      cmp -s "$path/$f" "$repo/$f" || { echo "holds ignored .env files"; return 0; }
-    fi
-  done <<<"$ign"
+  # Fails closed, and decides from the filesystem alone: a complete `find` walk (any unreadable directory fails
+  # it), never git's ignored-file inventory, which skips tracked links and exits 0 past unreadable directories.
+  # A `.env*` symlink of any kind keeps the tree: resolving where it points (tracked or not, relative, dangling,
+  # behind an unsearchable directory, a name ending in a newline) is what kept producing data-loss holes, and a
+  # false keep only costs disk. A regular `.env*` file holds no data of its own when its bytes equal the
+  # committed blob at HEAD (the merged head) or when it is a byte-identical copy of the primary checkout's.
+  # -print0 and `read -d ''` keep any name intact. A failed find appends two NULs: the first can only end a
+  # half-written name, the second is an empty record (no real path is empty) that makes the loop keep the tree.
+  # Relative to the worktree, so a `.env*` component in the worktree's own path never matches; any component
+  # counts, as before, so a file inside a `.env.d/` directory is covered too.
+  local path="$1" repo="$2" f want have
+  while IFS= read -r -d '' f; do
+    [ -n "$f" ] || { echo "could not scan for .env files"; return 0; }
+    f="${f#./}"
+    [ ! -L "$path/$f" ] || { echo "holds a .env symlink"; return 0; }
+    # Compare raw bytes with the committed blob itself: `git status` (tree_clean) trusts the index, and a tracked
+    # file flagged skip-worktree or assume-unchanged reads clean while holding unique contents. --no-filters:
+    # clean filters, ident and EOL conversion could otherwise make different bytes hash equal. A missing blob, an
+    # unreadable file or any difference falls through to the primary-copy comparison, then keeps.
+    want="$(git -C "$path" rev-parse --verify -q "HEAD:$f" 2>/dev/null)" \
+      && have="$(git -C "$path" hash-object --no-filters -- "$f" 2>/dev/null)" && [ "$want" = "$have" ] && continue
+    independent_copy "$path" "$repo" "$f" || { echo "holds ignored .env files"; return 0; }
+  done < <(cd "$path" 2>/dev/null && find . -path '*/.env*' ! -type d -print0 2>/dev/null || printf '\0\0')
   return 1
 }
 
@@ -139,12 +163,24 @@ remove_worktree() { # repo path branch reason
   fi
 }
 
+# Stripping deletes node_modules, so it keeps one that could hold .env data. Plain find, no git inventory: a
+# `.env*` entry of any kind inside it (file, directory, link, tracked or not, any name) keeps it, and so does a
+# `.env*` symlink anywhere in the worktree, live or not: it may point into a node_modules, and `test -e` is false
+# for a target behind a directory we cannot search, so "dangling" is not provable. A false keep only costs disk;
+# a false strip loses data. Any find failure keeps the directory.
 strip_node_modules() { # path label
-  local nm kb
+  local nm kb tracked inside links
+  links="$(find "$1" -name '.env*' -type l -print -quit 2>/dev/null)" \
+    || { echo "keep    node_modules of $1  ($2: could not scan for .env links)"; return 0; }
+  [ -z "$links" ] || { echo "keep    node_modules of $1  ($2: a .env link exists)"; return 0; }
   while IFS= read -r nm; do
     # only an ignored directory with nothing tracked inside it is regenerable
     git -C "$1" check-ignore -q "$nm" 2>/dev/null || continue
-    [ -z "$(git -C "$1" ls-files -- "$nm" 2>/dev/null | head -n1)" ] || continue
+    # a failed probe must not read as "nothing tracked": keep the directory and say why
+    tracked="$(git -C "$1" ls-files -- "$nm" 2>/dev/null)" || { echo "keep    $nm  ($2: could not list tracked files)"; continue; }
+    [ -z "$tracked" ] || continue
+    inside="$(find "$nm" -name '.env*' -print -quit 2>&1)" || { echo "keep    $nm  ($2: could not scan for .env files)"; continue; }
+    [ -z "$inside" ] || { echo "keep    $nm  ($2: holds a .env entry)"; continue; }
     # a repo cloned or linked inside (git dependency, local checkout) can hold uncommitted work or its own .env
     if find "$nm" -name .git -print -quit 2>/dev/null | grep -q .; then echo "keep    $nm  ($2: holds a git checkout)"; continue; fi
     kb="$(du -sk "$nm" 2>/dev/null | cut -f1)"

@@ -290,10 +290,10 @@ def test_node_modules_holding_a_git_checkout_is_not_stripped(env):
     dep = wt / "node_modules" / "dep"
     dep.mkdir()
     git(dep, "init", "-q")
-    (dep / ".env").write_text("TOKEN=1\n")
+    (dep / "wip.txt").write_text("uncommitted")
     age(wt)
     out = run(env)
-    assert (dep / ".env").exists(), out
+    assert (dep / "wip.txt").exists(), out
     assert "holds a git checkout" in out
 
 
@@ -452,3 +452,124 @@ def test_low_disk_prune_does_not_run_cleanup_when_it_is_already_running_under_it
                            capture_output=True, text=True, timeout=60)
         assert r.returncode == 0, r.stderr
     assert marker.read_text() == "guard=1\n"  # run once (not under the guard), marked for the nested call
+
+
+def test_env_file_inside_node_modules_is_not_stripped(env):
+    wt = add_worktree(env["repo"], "envdep", push=False)
+    (wt / "node_modules" / "pkg" / ".env").write_text("TOKEN=only-copy\n")
+    age(wt)
+    out = run(env)
+    assert (wt / "node_modules" / "pkg" / ".env").read_text() == "TOKEN=only-copy\n", out
+    assert "holds a .env entry" in out
+
+
+def test_env_file_with_a_newline_in_its_name_is_not_stripped(env):
+    wt = add_worktree(env["repo"], "envnl", push=False)
+    odd = wt / "node_modules" / "pkg" / ".env\nlocal"
+    odd.write_text("TOKEN=only-copy\n")
+    age(wt)
+    out = run(env)
+    assert odd.read_text() == "TOKEN=only-copy\n", out
+
+
+@pytest.mark.parametrize("target", ["node_modules/pkg/secrets.txt", "node_modules/pkg", "node_modules"])
+@pytest.mark.parametrize("git_state", ["ignored", "untracked", "tracked"])
+def test_env_symlink_into_node_modules_keeps_its_target(env, target, git_state):
+    """Whatever git thinks of the link (ignored, untracked, tracked) and however deep it points."""
+    wt = add_worktree(env["repo"], f"envlink-{git_state}-{target.replace('/', '_')}", push=False)
+    (wt / "node_modules" / "pkg" / "secrets.txt").write_text("TOKEN=only-copy\n")
+    (wt / ".env").symlink_to(wt / target)
+    if git_state != "ignored":  # the fixture's .gitignore lists .env; drop that rule so git sees the link
+        (wt / ".gitignore").write_text("node_modules/\n")
+    if git_state == "tracked":
+        git(wt, "add", ".env", ".gitignore")
+        git(wt, "commit", "-qm", "track the env link")
+    age(wt)
+    out = run(env)
+    assert (wt / "node_modules" / "pkg" / "secrets.txt").read_text() == "TOKEN=only-copy\n", out
+    assert "a .env link exists" in out
+
+
+def test_stripping_one_directory_does_not_unprotect_another(env):
+    """packages/a's link is the only reference to packages/b's data; neither may be deleted."""
+    wt = add_worktree(env["repo"], "siblings", push=False)
+    for name in ("a", "b"):
+        (wt / "packages" / name / "node_modules").mkdir(parents=True)
+    (wt / "packages" / "b" / "node_modules" / "data").write_text("TOKEN=only-copy\n")
+    (wt / "packages" / "a" / "node_modules" / ".env").symlink_to("../../b/node_modules/data")
+    age(wt)
+    out = run(env)
+    assert (wt / "packages" / "b" / "node_modules" / "data").read_text() == "TOKEN=only-copy\n", out
+
+
+def test_dangling_env_symlink_keeps_node_modules(env):
+    """`test -e` is false for a target behind an unsearchable directory, so dangling is not provable."""
+    wt = add_worktree(env["repo"], "envdangle", push=False)
+    (wt / ".env").symlink_to(wt / "nowhere")
+    age(wt)
+    out = run(env)
+    assert (wt / "node_modules" / "pkg" / "index.js").exists(), out
+    assert "a .env link exists" in out
+
+
+def test_env_link_through_an_unsearchable_directory_keeps_its_target(env, tmp_path):
+    wt = add_worktree(env["repo"], "envgate", push=False)
+    data = wt / "node_modules" / "pkg" / "data"
+    data.write_text("TOKEN=only-copy\n")
+    gate = tmp_path / "ext" / "gate"
+    gate.mkdir(parents=True)
+    (gate / "target").symlink_to(data)
+    (wt / ".env").symlink_to(gate / "target")
+    age(wt)
+    gate.chmod(0)
+    try:
+        out = run(env)
+    finally:
+        gate.chmod(0o755)
+    assert data.read_text() == "TOKEN=only-copy\n", out
+
+
+def test_any_env_link_keeps_every_node_modules(env):
+    """Links are not resolved: any one keeps node_modules even when it points elsewhere (a false keep costs disk)."""
+    wt = add_worktree(env["repo"], "envout", push=False)
+    (wt / "real.env").write_text("TOKEN=x\n")
+    (wt / ".env").symlink_to(wt / "real.env")
+    age(wt)
+    out = run(env)
+    assert (wt / "node_modules" / "pkg" / "index.js").exists() and (wt / "real.env").exists(), out
+    assert "a .env link exists" in out
+
+
+def failing_git(env: dict) -> None:
+    """Put a `git` first on PATH that exits 1 for every ls-files call."""
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    real = subprocess.run(["which", "git"], check=True, capture_output=True, text=True).stdout.strip()
+    (bindir / "git").write_text(
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = ls-files ] && exit 1; done\nexec {real} "$@"\n'
+    )
+    (bindir / "git").chmod(0o755)
+
+
+def test_a_failed_tracked_file_probe_never_authorizes_the_strip(env):
+    wt = add_worktree(env["repo"], "probe", push=False)
+    age(wt)
+    failing_git(env)
+    out = run(env)
+    assert (wt / "node_modules" / "pkg" / "index.js").exists(), out
+    assert "could not list tracked files" in out
+
+
+def test_failing_realpath_and_readlink_cannot_unprotect_a_live_env_link(env):
+    """The strip pass resolves nothing, so a broken resolver cannot read as "points elsewhere"."""
+    wt = add_worktree(env["repo"], "noresolve", push=False)
+    data = wt / "node_modules" / "pkg" / "data"
+    data.write_text("TOKEN=only-copy\n")
+    (wt / ".env").symlink_to(data)
+    age(wt)
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    for tool in ("realpath", "readlink"):
+        (bindir / tool).write_text("#!/bin/bash\nexit 1\n")
+        (bindir / tool).chmod(0o755)
+    out = run(env)
+    assert data.read_text() == "TOKEN=only-copy\n", out
+    assert "a .env link exists" in out

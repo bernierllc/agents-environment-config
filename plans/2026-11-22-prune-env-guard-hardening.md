@@ -1,6 +1,6 @@
 # prune-merged-worktrees: harden the ignored-.env guard (follow-up to #165)
 
-**Status:** planned. #165 landed with the three findings below waived by the maintainer in its review, and deferred here.
+**Status:** implemented in #202 (see "Landed in #202"); the sections below are the original findings. #165 landed with the three findings below waived by the maintainer in its review, and deferred here.
 **Priority:** P1, data loss. The script deletes worktrees; the data the guard misses is unrecoverable.
 
 ## Root cause
@@ -31,6 +31,24 @@ and the platform's path resolver. Three cases still read an unverifiable state a
   `only-copy1`. Fix: `git --literal-pathspecs`.
 - A symlink to a directory counted as tracked when any file under it was tracked. Fix: only a regular file
   target (`[ -f ]`) can be exempt.
+
+## Landed in #202 (supersedes the fixes above)
+
+The three deferred findings, and the rounds of review that followed them, were closed by simplifying the guard
+instead of patching it per case:
+
+- The scan is filesystem-only (`find` with NUL-delimited names); git's ignored-file inventory is not used.
+- Any `.env*` symlink keeps the worktree (and `node_modules`). Links are never resolved. A false keep only costs disk.
+- A regular `.env*` file holds no data when its raw bytes (`hash-object --no-filters`) equal the blob at `HEAD`, or
+  when the primary checkout holds an *independent* identical copy (`independent_copy`): a regular file, no symlink on
+  its path, not inside the worktree being removed, not inside any nested checkout (a directory with a `.git`
+  entry), and not the same device and inode as the worktree's file (`-ef`: hard links and bind mounts).
+- Any incomplete scan keeps the tree.
+
+**Residual, accepted:** a primary copy reached through a bind mount of a *different* pruned worktree's directory
+(same content, different inode) is not detected: shell path walks cannot see mounts. It needs a Linux mount table
+check (`/proc/self/mountinfo`) that macOS does not have, and no layout the script targets does this. If it ever
+matters, add the mount-boundary walk there with its own failing-first test; do not widen the path rules again.
 
 ## Surfaces
 
