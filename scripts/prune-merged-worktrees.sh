@@ -99,19 +99,22 @@ env_data_reason() { # worktree primary -> returns 0 and prints why when the tree
   # it), never git's ignored-file inventory, which skips tracked links and exits 0 past unreadable directories.
   # A `.env*` symlink of any kind keeps the tree: resolving where it points (tracked or not, relative, dangling,
   # behind an unsearchable directory, a name ending in a newline) is what kept producing data-loss holes, and a
-  # false keep only costs disk. A regular `.env*` file holds no data of its own when git tracks it (a change
-  # shows in tree_clean) or when it is a byte-identical copy of the primary checkout's.
+  # false keep only costs disk. A regular `.env*` file holds no data of its own when its bytes equal the
+  # committed blob at HEAD (the merged head) or when it is a byte-identical copy of the primary checkout's.
   # -print0 and `read -d ''` keep any name intact. A failed find appends two NULs: the first can only end a
   # half-written name, the second is an empty record (no real path is empty) that makes the loop keep the tree.
   # Relative to the worktree, so a `.env*` component in the worktree's own path never matches; any component
   # counts, as before, so a file inside a `.env.d/` directory is covered too.
-  local path="$1" repo="$2" f
+  local path="$1" repo="$2" f want have
   while IFS= read -r -d '' f; do
     [ -n "$f" ] || { echo "could not scan for .env files"; return 0; }
     f="${f#./}"
     [ ! -L "$path/$f" ] || { echo "holds a .env symlink"; return 0; }
-    # --literal-pathspecs: a name with glob characters must not match some other tracked file
-    git --literal-pathspecs -C "$path" ls-files --error-unmatch -- "$f" >/dev/null 2>&1 && continue
+    # Compare with the committed blob itself: `git status` (tree_clean) trusts the index, and a tracked file
+    # flagged skip-worktree or assume-unchanged reads clean while holding unique contents. A missing blob, an
+    # unreadable file or any difference falls through to the primary-copy comparison, then keeps.
+    want="$(git -C "$path" rev-parse --verify -q "HEAD:$f" 2>/dev/null)" \
+      && have="$(git -C "$path" hash-object -- "$f" 2>/dev/null)" && [ "$want" = "$have" ] && continue
     cmp -s "$path/$f" "$repo/$f" || { echo "holds ignored .env files"; return 0; }
   done < <(cd "$path" 2>/dev/null && find . -path '*/.env*' ! -type d -print0 2>/dev/null || printf '\0\0')
   return 1

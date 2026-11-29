@@ -226,6 +226,17 @@ def test_symlink_through_an_unsearchable_directory_back_into_the_worktree_keeps(
         gate.chmod(0o755)
 
 
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_tracked_env_with_hidden_changes_keeps_the_worktree(fx: Fixture, flag: str) -> None:
+    # these index flags make `git status` read clean although the file holds unique contents
+    (fx.wt / ".env.example").write_text("SECRET=only-copy\n")
+    _git(fx.wt, "update-index", flag, ".env.example")
+    assert _git(fx.wt, "status", "--porcelain") == ""
+    assert fx.verdict() == "keep"
+    assert fx.verdict(dry=False) == "keep"
+    assert (fx.wt / ".env.example").read_text() == "SECRET=only-copy\n"
+
+
 def _failing_env_scan(fx: Fixture, printed: str) -> None:
     """A `find` first on PATH that prints `printed` and exits 1 for the guard's -print0 scan only."""
     real_find = shutil.which("find")
