@@ -18,3 +18,31 @@ def test_description_with_quotes_round_trips():
     # A JSON string literal is a valid YAML double-quoted scalar.
     assert json.loads(lines[1].removeprefix("name: ")) == "x"
     assert json.loads(lines[2].removeprefix("description: ")) == desc
+
+
+def test_existing_mirror_description_is_refreshed_from_source(tmp_path):
+    """A revendored skill must not keep stale description text in its mirror."""
+    source = tmp_path / "SKILL.md"
+    source.write_text(
+        '---\nname: demo\ndescription: Use when installing on a repo, say "hi" twice\n---\n\nBody.\n',
+        encoding="utf-8",
+    )
+    target = tmp_path / "demo.md"
+    target.write_text(
+        '---\nname: "demo"\ndescription: "Use when installing on nevar* repos"\n'
+        'tags: ["skill"]\n---\n\nOld body.\n',
+        encoding="utf-8",
+    )
+
+    assert sync.generate_cursor_command(source, target, "skill")
+
+    text = target.read_text(encoding="utf-8")
+    assert "nevar*" not in text
+    frontmatter_lines = text.split("---")[1].strip().splitlines()
+    assert json.loads(frontmatter_lines[1].removeprefix("description: ")) == (
+        'Use when installing on a repo, say "hi" twice'
+    )
+    # name and tags are still preserved from the existing mirror.
+    assert frontmatter_lines[0] == 'name: "demo"'
+    assert frontmatter_lines[2] == 'tags: ["skill"]'
+    assert "Body." in text and "Old body." not in text

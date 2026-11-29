@@ -1,6 +1,6 @@
 ---
 name: "Gslides"
-description: "Comprehensive capabilities for creating, editing, and enhancing Google Slides presentations programmatically. Includes foundation operations, creation basics, visual design, data visualization, intelligent AI-powered content, and quality/polish features."
+description: "Google Slides skill for creating, editing, and enhancing Google Slides presentations programmatically."
 tags: "["skill", "gslides", "document-skills"]"
 ---
 
