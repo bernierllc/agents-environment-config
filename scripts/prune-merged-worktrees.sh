@@ -110,11 +110,12 @@ env_data_reason() { # worktree primary -> returns 0 and prints why when the tree
     [ -n "$f" ] || { echo "could not scan for .env files"; return 0; }
     f="${f#./}"
     [ ! -L "$path/$f" ] || { echo "holds a .env symlink"; return 0; }
-    # Compare with the committed blob itself: `git status` (tree_clean) trusts the index, and a tracked file
-    # flagged skip-worktree or assume-unchanged reads clean while holding unique contents. A missing blob, an
+    # Compare raw bytes with the committed blob itself: `git status` (tree_clean) trusts the index, and a tracked
+    # file flagged skip-worktree or assume-unchanged reads clean while holding unique contents. --no-filters:
+    # clean filters, ident and EOL conversion could otherwise make different bytes hash equal. A missing blob, an
     # unreadable file or any difference falls through to the primary-copy comparison, then keeps.
     want="$(git -C "$path" rev-parse --verify -q "HEAD:$f" 2>/dev/null)" \
-      && have="$(git -C "$path" hash-object -- "$f" 2>/dev/null)" && [ "$want" = "$have" ] && continue
+      && have="$(git -C "$path" hash-object --no-filters -- "$f" 2>/dev/null)" && [ "$want" = "$have" ] && continue
     cmp -s "$path/$f" "$repo/$f" || { echo "holds ignored .env files"; return 0; }
   done < <(cd "$path" 2>/dev/null && find . -path '*/.env*' ! -type d -print0 2>/dev/null || printf '\0\0')
   return 1

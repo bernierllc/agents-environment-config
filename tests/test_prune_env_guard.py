@@ -237,6 +237,32 @@ def test_tracked_env_with_hidden_changes_keeps_the_worktree(fx: Fixture, flag: s
     assert (fx.wt / ".env.example").read_text() == "SECRET=only-copy\n"
 
 
+def _attributes(fx: Fixture, line: str) -> None:
+    # info/attributes is shared by the worktrees and leaves the tracked tree (and its clean status) alone
+    with (fx.repo / ".git" / "info" / "attributes").open("a") as f:
+        f.write(line + "\n")
+
+
+def test_clean_filter_cannot_make_different_bytes_look_committed(fx: Fixture) -> None:
+    # hash-object applies clean filters: this one drops the SECRET line, so the filtered hash equals HEAD's blob
+    _git(fx.repo, "config", "filter.redact.clean", "sed '/^SECRET=/d'")
+    _attributes(fx, ".env.example filter=redact")
+    (fx.wt / ".env.example").write_text("EXAMPLE=1\nSECRET=unique-local-only\n")
+    _git(fx.wt, "update-index", "--skip-worktree", ".env.example")  # status trusts the index: reads clean
+    assert _git(fx.wt, "status", "--porcelain") == ""
+    assert fx.verdict() == "keep"
+    assert fx.verdict(dry=False) == "keep"
+    assert "SECRET=unique-local-only" in (fx.wt / ".env.example").read_text()
+
+
+def test_eol_conversion_cannot_make_different_bytes_look_committed(fx: Fixture) -> None:
+    _attributes(fx, ".env.example text")
+    (fx.wt / ".env.example").write_bytes(b"EXAMPLE=1\r\n")  # normalizes to the committed LF blob
+    _git(fx.wt, "update-index", "--skip-worktree", ".env.example")  # status trusts the index: reads clean
+    assert _git(fx.wt, "status", "--porcelain") == ""
+    assert fx.verdict() == "keep"
+
+
 def _failing_env_scan(fx: Fixture, printed: str) -> None:
     """A `find` first on PATH that prints `printed` and exits 1 for the guard's -print0 scan only."""
     real_find = shutil.which("find")
