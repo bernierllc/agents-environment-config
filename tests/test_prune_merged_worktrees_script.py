@@ -536,3 +536,19 @@ def test_a_failed_tracked_file_probe_never_authorizes_the_strip(env):
     out = run(env)
     assert (wt / "node_modules" / "pkg" / "index.js").exists(), out
     assert "could not list tracked files" in out
+
+
+def test_a_live_env_link_the_resolvers_cannot_resolve_keeps_everything(env):
+    """A resolver failure is not proof of a dangling link: the target data must survive."""
+    wt = add_worktree(env["repo"], "noresolve", push=False)
+    data = wt / "node_modules" / "pkg" / "data"
+    data.write_text("TOKEN=only-copy\n")
+    (wt / ".env").symlink_to(data)
+    age(wt)
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    for tool in ("realpath", "readlink"):
+        (bindir / tool).write_text("#!/bin/bash\nexit 1\n")
+        (bindir / tool).chmod(0o755)
+    out = run(env)
+    assert data.read_text() == "TOKEN=only-copy\n", out
+    assert "could not resolve a .env link" in out

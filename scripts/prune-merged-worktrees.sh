@@ -146,8 +146,12 @@ remove_worktree() { # repo path branch reason
 # A false keep only costs disk; a false strip loses data. Any find failure keeps the directory.
 strip_node_modules() { # path label
   local nm kb tracked inside targets nmreal
-  targets="$(find "$1" -name '.env*' -type l -exec sh -c 'for l; do realpath "$l" 2>/dev/null || readlink -f "$l" 2>/dev/null; done; exit 0' _ {} + 2>/dev/null)" \
+  targets="$(find "$1" -name '.env*' -type l -exec sh -c 'for l; do [ -e "$l" ] || continue; realpath "$l" 2>/dev/null || readlink -f "$l" 2>/dev/null || echo "?unresolved"; done; exit 0' _ {} + 2>/dev/null)" \
     || { echo "keep    node_modules of $1  ($2: could not scan for .env links)"; return 0; }
+  # a dangling link holds no data; a live link the resolvers cannot resolve is unknown, so nothing is stripped
+  case $'\n'"$targets"$'\n' in
+    *$'\n?unresolved\n'*) echo "keep    node_modules of $1  ($2: could not resolve a .env link)"; return 0 ;;
+  esac
   while IFS= read -r nm; do
     # only an ignored directory with nothing tracked inside it is regenerable
     git -C "$1" check-ignore -q "$nm" 2>/dev/null || continue
