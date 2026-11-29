@@ -5,6 +5,7 @@ on PATH answers `gh pr list --state merged|open` from environment variables.
 """
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -141,3 +142,29 @@ def test_branch_held_by_a_worktree_is_left_to_the_worktree_pass(tmp_path):
     # the worktree pass keeps the dirty tree (and so its branch); the branch pass must not touch it
     assert (wt / "dirty.txt").read_text() == "uncommitted"
     assert "removed branch feat/held" not in out
+
+
+def test_branch_whose_tip_moves_after_the_check_is_not_deleted(tmp_path):
+    # another process lands a commit on the branch between the tip check and the delete
+    root, repo = setup_repo(tmp_path)
+    tip = make_branch(repo, "feat/merged")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    wrapper = bin_dir / "git"
+    wrapper.write_text(f"""#!/bin/bash
+REAL={shutil.which("git")}
+for a in "$@"; do [ "$a" = update-ref ] && adv=1; done
+if [ -n "$adv" ] && [ ! -e "{tmp_path}/advanced" ]; then
+  touch "{tmp_path}/advanced"
+  export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+  new=$($REAL -C "{repo}" commit-tree -p {tip} -m late "{tip}^{{tree}}")
+  $REAL -C "{repo}" update-ref refs/heads/feat/merged "$new"
+fi
+exec $REAL "$@"
+""")
+    wrapper.chmod(0o755)
+    out = run_script(root, tmp_path, f"feat/merged {tip}\n", "")
+    assert (tmp_path / "advanced").exists()
+    assert "feat/merged" in branches(repo)
+    assert git(repo, "rev-parse", "feat/merged") != tip
+    assert "removed branch feat/merged" not in out

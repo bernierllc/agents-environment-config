@@ -338,6 +338,17 @@ def test_pushed_proof_is_refreshed_so_a_deleted_remote_branch_is_not_trusted(env
     assert wt.exists(), out
 
 
+def test_pushed_proof_is_refreshed_even_when_the_remote_skips_fetch_all(env, tmp_path):
+    # `git fetch --all` exits 0 without touching a remote marked skipFetchAll, leaving its refs stale
+    wt = add_worktree(env["repo"], "skipped", push=True)
+    age(wt)
+    git(env["repo"], "config", "remote.origin.skipFetchAll", "true")
+    subprocess.run(["git", "--git-dir", str(tmp_path / "remote.git"), "update-ref", "-d", "refs/heads/skipped"], check=True)
+    assert "origin/skipped" in git(env["repo"], "branch", "-r")
+    out = run(env)
+    assert wt.exists(), out
+
+
 def test_pushed_proof_is_not_trusted_when_the_remote_cannot_be_refreshed(env, tmp_path):
     wt = add_worktree(env["repo"], "offline", push=True)
     age(wt)

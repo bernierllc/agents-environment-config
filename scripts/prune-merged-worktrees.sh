@@ -158,10 +158,15 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   fi
   # "pushed" trusts refs/remotes/*, which go stale when a remote branch is deleted or force-pushed: refresh
   # and prune them first, and without a fresh view never count a worktree as pushed (merged proof is unaffected)
+  # each remote is fetched by name: `fetch --all` silently skips remotes with remote.<name>.skipFetchAll=true
+  # yet exits 0, which would leave their stale refs trusted
   remotes_fresh=0
   if [ "$can_remove" = 1 ]; then
-    if GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch --all --prune --quiet 2>/dev/null; then remotes_fresh=1
-    else echo "keep    worktrees of $repo that rely on a pushed commit: could not refresh remote refs"; fi
+    remotes_fresh=1
+    for remote in $(git -C "$repo" remote); do
+      GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch --prune --quiet "$remote" 2>/dev/null || remotes_fresh=0
+    done
+    [ "$remotes_fresh" = 1 ] || echo "keep    worktrees of $repo that rely on a pushed commit: could not refresh remote refs"
   fi
 
   # one "path<TAB>branch" line per linked worktree (the first record, the main checkout, is skipped:
@@ -230,10 +235,17 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
           echo "keep    branch $branch  (tip is not the merged commit, may hold unpushed commits)"; continue
         fi
         if [ "$DRY_RUN" = 1 ]; then echo "would   branch $branch  ($repo)"; continue; fi
-        if git -C "$repo" branch -D "$branch" >/dev/null; then
+        # delete only if the ref still points at the tip checked above: `branch -D` would drop commits a
+        # concurrent process added after the snapshot. A branch a worktree picked up meanwhile is skipped.
+        if git -C "$repo" worktree list --porcelain | grep -qxF "branch refs/heads/$branch"; then
+          echo "keep    branch $branch  (a worktree now holds it)"; continue
+        fi
+        if git -C "$repo" update-ref -d "refs/heads/$branch" "$tip" >/dev/null 2>&1; then
+          # best-effort: update-ref leaves branch.<name>.* config behind; a missing section is fine
+          git -C "$repo" config --remove-section "branch.$branch" >/dev/null 2>&1 || true
           echo "removed branch $branch  ($repo)"
         else
-          echo "FAILED  branch $branch  ($repo)"
+          echo "keep    branch $branch  (tip changed or ref gone since it was checked)"
         fi
       done
 done
