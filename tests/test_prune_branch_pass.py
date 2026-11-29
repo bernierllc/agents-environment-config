@@ -145,7 +145,8 @@ def test_branch_held_by_a_worktree_is_left_to_the_worktree_pass(tmp_path):
 
 
 def test_branch_whose_tip_moves_after_the_check_is_not_deleted(tmp_path):
-    # another process lands a commit on the branch between the tip check and the delete
+    # another process lands a commit on the branch after the tip snapshot was taken; the re-read before the
+    # delete must see it (the wrapper advances the ref when the script re-reads it)
     root, repo = setup_repo(tmp_path)
     tip = make_branch(repo, "feat/merged")
     bin_dir = tmp_path / "bin"
@@ -153,7 +154,7 @@ def test_branch_whose_tip_moves_after_the_check_is_not_deleted(tmp_path):
     wrapper = bin_dir / "git"
     wrapper.write_text(f"""#!/bin/bash
 REAL={shutil.which("git")}
-for a in "$@"; do [ "$a" = update-ref ] && adv=1; done
+for a in "$@"; do [ "$a" = --verify ] && adv=1; done
 if [ -n "$adv" ] && [ ! -e "{tmp_path}/advanced" ]; then
   touch "{tmp_path}/advanced"
   export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com

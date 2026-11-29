@@ -328,7 +328,7 @@ def test_failing_git_status_keeps_the_worktree(env):
     assert wt.exists(), out
 
 
-def test_pushed_proof_is_refreshed_so_a_deleted_remote_branch_is_not_trusted(env, tmp_path):
+def test_pushed_proof_comes_from_live_remote_refs_so_a_deleted_remote_branch_is_not_trusted(env, tmp_path):
     wt = add_worktree(env["repo"], "gone", push=True)
     age(wt)
     # the server-side branch disappears; origin/gone stays in the clone until a fetch --prune
@@ -338,7 +338,7 @@ def test_pushed_proof_is_refreshed_so_a_deleted_remote_branch_is_not_trusted(env
     assert wt.exists(), out
 
 
-def test_pushed_proof_is_refreshed_even_when_the_remote_skips_fetch_all(env, tmp_path):
+def test_pushed_proof_ignores_stale_refs_when_the_remote_skips_fetch_all(env, tmp_path):
     # `git fetch --all` exits 0 without touching a remote marked skipFetchAll, leaving its refs stale
     wt = add_worktree(env["repo"], "skipped", push=True)
     age(wt)
@@ -349,13 +349,37 @@ def test_pushed_proof_is_refreshed_even_when_the_remote_skips_fetch_all(env, tmp
     assert wt.exists(), out
 
 
+def test_pushed_proof_ignores_stale_refs_when_the_fetch_refspec_is_narrowed(env, tmp_path):
+    # a fetch of origin succeeds but never prunes the feature ref outside the narrowed refspec
+    wt = add_worktree(env["repo"], "narrow", push=True)
+    age(wt)
+    git(env["repo"], "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+    subprocess.run(["git", "--git-dir", str(tmp_path / "remote.git"), "update-ref", "-d", "refs/heads/narrow"], check=True)
+    assert "origin/narrow" in git(env["repo"], "branch", "-r")
+    out = run(env)
+    assert wt.exists(), out
+
+
+def test_pushed_proof_works_for_a_remote_named_like_an_option(env, tmp_path):
+    # a remote called --all must not turn into a flag; with the branch gone remotely nothing proves it pushed
+    wt = add_worktree(env["repo"], "optname", push=True)
+    age(wt)
+    sha = git(wt, "rev-parse", "HEAD")
+    git(env["repo"], "config", "remote.--all.url", str(tmp_path / "remote.git"))
+    git(env["repo"], "config", "remote.--all.skipFetchAll", "true")
+    git(env["repo"], "update-ref", "refs/remotes/--all/optname", sha)  # stale ref only this remote holds
+    subprocess.run(["git", "--git-dir", str(tmp_path / "remote.git"), "update-ref", "-d", "refs/heads/optname"], check=True)
+    out = run(env)
+    assert wt.exists(), out
+
+
 def test_pushed_proof_is_not_trusted_when_the_remote_cannot_be_refreshed(env, tmp_path):
     wt = add_worktree(env["repo"], "offline", push=True)
     age(wt)
     (tmp_path / "remote.git").rename(tmp_path / "remote-moved.git")
     out = run(env)
     assert wt.exists(), out
-    assert "could not refresh remote refs" in out
+    assert "could not read live refs of remote origin" in out
 
 
 def test_low_disk_prune_does_not_run_cleanup_when_it_is_already_running_under_it(env, tmp_path):

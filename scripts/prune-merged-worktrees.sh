@@ -4,7 +4,7 @@
 # Removes a worktree (and its local branch) when it is clean, holds no ignored .env* that differs
 # from the primary checkout's, and either:
 #   - merged: its branch has a merged PR and HEAD is exactly the commit GitHub merged, or
-#   - pushed: HEAD is already on a remote branch, no open PR uses the branch name, no process has
+#   - pushed: HEAD is the exact tip of a branch a remote advertises right now (ls-remote), no open PR uses the branch name, no process has
 #     its cwd inside it, and git has not touched it for PRUNE_IDLE_HOURS (default 24). This covers
 #     review/detached worktrees, closed PRs and branches that never got a PR.
 # Strips node_modules from any remaining worktree idle for STRIP_IDLE_DAYS (default 3) with no
@@ -156,17 +156,20 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
     merged="$(pr_heads "$repo" merged)" || can_remove=0
     open="$(pr_heads "$repo" open)" || can_remove=0
   fi
-  # "pushed" trusts refs/remotes/*, which go stale when a remote branch is deleted or force-pushed: refresh
-  # and prune them first, and without a fresh view never count a worktree as pushed (merged proof is unaffected)
-  # each remote is fetched by name: `fetch --all` silently skips remotes with remote.<name>.skipFetchAll=true
-  # yet exits 0, which would leave their stale refs trusted
-  remotes_fresh=0
+  # "pushed" is proven against what each remote advertises right now (`ls-remote`), never against local
+  # refs/remotes/*: those go stale when a remote branch is deleted or force-pushed, and no fetch or
+  # prune setting (skipFetchAll, a narrowed refspec) can be trusted to have refreshed them. The proof is
+  # the exact tip of a live remote branch; an unreachable remote proves nothing (merged proof is unaffected).
+  live_heads=""
   if [ "$can_remove" = 1 ]; then
-    remotes_fresh=1
-    for remote in $(git -C "$repo" remote); do
-      GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch --prune --quiet "$remote" 2>/dev/null || remotes_fresh=0
-    done
-    [ "$remotes_fresh" = 1 ] || echo "keep    worktrees of $repo that rely on a pushed commit: could not refresh remote refs"
+    while IFS= read -r remote; do
+      [ -n "$remote" ] || continue
+      if out="$(GIT_TERMINAL_PROMPT=0 git -C "$repo" ls-remote --heads -- "$remote" 2>/dev/null)"; then
+        live_heads="$live_heads"$'\n'"$(cut -f1 <<<"$out")"
+      else
+        echo "keep    worktrees of $repo that rely on a pushed commit: could not read live refs of remote $remote"
+      fi
+    done < <(git -C "$repo" remote)
   fi
 
   # one "path<TAB>branch" line per linked worktree (the first record, the main checkout, is skipped:
@@ -189,7 +192,7 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
             :
           elif [ -n "$sha" ] && [ "$head" = "$sha" ]; then
             reason="merged"
-          elif [ "$remotes_fresh" = 1 ] && [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && [ -n "$(git -C "$path" branch -r --contains "$head" 2>/dev/null)" ]; then
+          elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && grep -qxF -- "$head" <<<"$live_heads"; then
             reason="pushed, idle ${idle}h"
           fi
           if [ -n "$reason" ]; then
@@ -235,17 +238,16 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
           echo "keep    branch $branch  (tip is not the merged commit, may hold unpushed commits)"; continue
         fi
         if [ "$DRY_RUN" = 1 ]; then echo "would   branch $branch  ($repo)"; continue; fi
-        # delete only if the ref still points at the tip checked above: `branch -D` would drop commits a
-        # concurrent process added after the snapshot. A branch a worktree picked up meanwhile is skipped.
-        if git -C "$repo" worktree list --porcelain | grep -qxF "branch refs/heads/$branch"; then
-          echo "keep    branch $branch  (a worktree now holds it)"; continue
+        # re-read the tip: the snapshot above can be stale. `branch -D` stays the deleter because git owns
+        # checkout protection there. shortcut: a commit landing in the instant between this check and the
+        # delete is not caught (git has no compare-and-delete that also protects checked-out branches).
+        if [ "$(git -C "$repo" rev-parse --verify -q "refs/heads/$branch")" != "$tip" ]; then
+          echo "keep    branch $branch  (tip changed since it was checked)"; continue
         fi
-        if git -C "$repo" update-ref -d "refs/heads/$branch" "$tip" >/dev/null 2>&1; then
-          # best-effort: update-ref leaves branch.<name>.* config behind; a missing section is fine
-          git -C "$repo" config --remove-section "branch.$branch" >/dev/null 2>&1 || true
+        if git -C "$repo" branch -D "$branch" >/dev/null 2>&1; then
           echo "removed branch $branch  ($repo)"
         else
-          echo "keep    branch $branch  (tip changed or ref gone since it was checked)"
+          echo "keep    branch $branch  (git refused to delete it, e.g. a worktree holds it)"
         fi
       done
 done
