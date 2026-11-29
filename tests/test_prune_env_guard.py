@@ -114,6 +114,48 @@ def test_env_identical_to_primary_copy_is_removable(fx: Fixture) -> None:
     assert fx.verdict() == "would"
 
 
+def test_primary_env_linking_back_into_the_worktree_is_not_an_independent_copy(fx: Fixture) -> None:
+    # cmp follows the link and compares the file with itself: removal would delete the only copy
+    (fx.wt / ".env").write_text("PRECIOUS=1\n")
+    (fx.repo / ".env").symlink_to(fx.wt / ".env")
+    assert fx.verdict() == "keep"
+    assert fx.verdict(dry=False) == "keep"
+    assert (fx.wt / ".env").read_text() == "PRECIOUS=1\n"
+
+
+def test_primary_directory_linking_back_into_the_worktree_is_not_an_independent_copy(fx: Fixture) -> None:
+    (fx.wt / "sub").mkdir()
+    (fx.wt / "sub" / ".env").write_text("PRECIOUS=1\n")
+    (fx.repo / "sub").symlink_to(fx.wt / "sub")
+    assert fx.verdict() == "keep"
+    assert fx.verdict(dry=False) == "keep"
+    assert (fx.wt / "sub" / ".env").read_text() == "PRECIOUS=1\n"
+
+
+def test_primary_directory_linking_outside_the_primary_is_not_an_independent_copy(fx: Fixture) -> None:
+    other = fx.root.parent / "elsewhere"
+    (other / "sub").mkdir(parents=True)
+    (other / "sub" / ".env").write_text("SAME=1\n")
+    (fx.repo / "sub").symlink_to(other / "sub")
+    (fx.wt / "sub").mkdir()
+    (fx.wt / "sub" / ".env").write_text("SAME=1\n")
+    assert fx.verdict() == "keep"
+
+
+def test_identical_primary_copy_still_counts_when_the_worktree_sits_inside_the_primary(fx: Fixture) -> None:
+    inner = fx.repo / ".worktrees" / "inner"
+    _git(fx.repo, "worktree", "add", "-q", "-b", "inner-branch", str(inner))
+    (fx.repo / ".env").write_text("SAME=1\n")
+    (inner / ".env").write_text("SAME=1\n")
+    env = {"GH_MERGED": f"inner-branch {_git(inner, 'rev-parse', 'HEAD')}"}
+    out = subprocess.run(
+        ["/bin/bash", str(SCRIPT)], capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PATH": f"{fx.bindir}{os.pathsep}{os.environ['PATH']}",
+             "PROJECTS_ROOT": str(fx.root), "DRY_RUN": "1", **env},
+    ).stdout
+    assert any(str(inner) in line and line.startswith("would") for line in out.splitlines()), out
+
+
 def test_one_differing_env_among_identical_ones_keeps(fx: Fixture) -> None:
     (fx.repo / ".env").write_text("SAME=1\n")
     (fx.wt / ".env").write_text("SAME=1\n")
