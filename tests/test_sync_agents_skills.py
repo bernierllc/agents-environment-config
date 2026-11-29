@@ -46,3 +46,21 @@ def test_existing_mirror_description_is_refreshed_from_source(tmp_path):
     assert frontmatter_lines[0] == 'name: "demo"'
     assert frontmatter_lines[2] == 'tags: ["skill"]'
     assert "Body." in text and "Old body." not in text
+
+
+def test_preserved_description_survives_repeated_generation(tmp_path):
+    """No source description: the preserved one must not gain escapes per run."""
+    source = tmp_path / "agent.md"
+    source.write_text("---\nname: demo\n---\n\nBody.\n", encoding="utf-8")
+    target = tmp_path / "demo.md"
+    desc = 'say "hi" and \\ back, "quoted"'
+    target.write_text(
+        f"---\nname: \"demo\"\ndescription: {json.dumps(desc)}\ntags: [\"agent\"]\n---\n\nOld.\n",
+        encoding="utf-8",
+    )
+
+    for _ in range(3):
+        assert sync.generate_cursor_command(source, target, "agent")
+
+    parsed, _ = sync.parse_frontmatter(target.read_text(encoding="utf-8"))
+    assert parsed["description"] == desc

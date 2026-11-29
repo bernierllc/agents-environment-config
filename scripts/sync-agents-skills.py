@@ -160,6 +160,11 @@ def _parse_frontmatter_value(raw: str):
             if part:
                 items.append(part)
         return items
+    if len(raw) >= 2 and raw.startswith('"') and raw.endswith('"'):
+        try:
+            return json.loads(raw)  # we emit JSON string literals; decode the escapes
+        except ValueError:
+            pass  # legacy hand-written or unescaped value: fall through to plain stripping
     return raw.strip('"').strip("'")
 
 
