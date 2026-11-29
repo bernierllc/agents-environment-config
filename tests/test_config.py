@@ -89,3 +89,17 @@ class TestGetGithubOrgs:
         result = get_github_orgs()
         # Should return default orgs
         assert isinstance(result, list)
+
+
+class TestRequireRepoRoot:
+    """require_repo_root explains how to fix a non-editable install."""
+
+    def test_missing_checkout_names_pipx_editable_fix(self, monkeypatch):
+        from aec.lib import config
+        from aec.lib.errors import AecError
+
+        monkeypatch.setattr(config, "get_repo_root", lambda: None)
+        with pytest.raises(AecError) as exc:
+            config.require_repo_root()
+        assert any("pipx install --force --editable" in step for step in exc.value.fix)
+        assert any("pip install -e ." in step for step in exc.value.fix)
