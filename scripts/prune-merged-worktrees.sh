@@ -16,6 +16,8 @@
 # Works on macOS and Linux. Needs gh to remove worktrees (without it, only node_modules is stripped)
 # and lsof or /proc to see busy worktrees (without either, nothing is touched).
 # Kept and reported: dirty worktrees, unpushed commits, open-PR branches, busy or recent worktrees.
+# A second pass deletes local branches that no worktree holds any more on the merged proof (merged PR, tip == merged head,
+# no open PR; never main, master, staging, develop or the default branch).
 # DRY_RUN=1 only prints. Idempotent; schedule it hourly with launchd or cron.
 set -uo pipefail
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
@@ -139,7 +141,9 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "skip $repo: .git is not a valid repository"; continue; }
   # only the main checkout: a linked worktree has its own git-dir but shares the common dir
   [ "$(git -C "$repo" rev-parse --git-dir)" = "$(git -C "$repo" rev-parse --git-common-dir)" ] || continue
-  [ "$(git -C "$repo" worktree list | wc -l)" -gt 1 ] || continue
+  # a repo with one checkout and one branch has nothing to prune; skip it without calling gh
+  [ "$(git -C "$repo" worktree list | wc -l)" -gt 1 ] \
+    || [ "$(git -C "$repo" for-each-ref --format=x refs/heads | wc -l)" -gt 1 ] || continue
   # without PR state nothing is removed from this repo, but idle node_modules are still stripped
   can_remove="$HAVE_GH"; merged=""; open=""
   if [ "$HAVE_GH" = 1 ]; then
@@ -186,6 +190,39 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
         fi
       done
   git -C "$repo" worktree prune
+  # no PR state, no deletions: the branch pass below needs the merged and open lists
+  [ "$can_remove" = 1 ] || continue
+
+  # worktree-less pass: a branch whose worktree is already gone is deleted on the same proof as above
+  # (merged PR, tip == merged head, no open PR with the name). A branch still checked out anywhere is
+  # skipped: the loop above kept it for a reason, and git refuses to delete it anyway.
+  # the default branch comes from GitHub, not from the optional local origin/HEAD (absent or stale in many clones);
+  # when it cannot be established this pass fails closed and deletes nothing
+  default_branch="$(cd "$repo" && gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null)"
+  if [ -z "$default_branch" ]; then
+    echo "skip    branches in $repo: could not determine the default branch"; continue
+  fi
+  checked_out="$(git -C "$repo" worktree list --porcelain | sed -n 's|^branch refs/heads/||p')"
+  git -C "$repo" for-each-ref --format='%(refname:short) %(objectname)' refs/heads \
+    | while read -r branch tip; do
+        grep -qxF -- "$branch" <<<"$checked_out" && continue
+        # promotion PRs (staging -> main) are merged PRs whose head is a long-lived branch: never delete those
+        case "$branch" in main|master|staging|develop|"$default_branch") continue ;; esac
+        sha="$(awk -v b="$branch" '$1==b{print $2; exit}' <<<"$merged")"
+        [ -n "$sha" ] || continue
+        if awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$open"; then
+          echo "keep    branch $branch  (name reused by an open PR)"; continue
+        fi
+        if [ "$tip" != "$sha" ]; then
+          echo "keep    branch $branch  (tip is not the merged commit, may hold unpushed commits)"; continue
+        fi
+        if [ "$DRY_RUN" = 1 ]; then echo "would   branch $branch  ($repo)"; continue; fi
+        if git -C "$repo" branch -D "$branch" >/dev/null; then
+          echo "removed branch $branch  ($repo)"
+        else
+          echo "FAILED  branch $branch  ($repo)"
+        fi
+      done
 done
 
 rc=0
