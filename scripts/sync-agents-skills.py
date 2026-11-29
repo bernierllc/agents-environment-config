@@ -164,11 +164,7 @@ def _parse_frontmatter_value(raw: str):
         try:
             return json.loads(raw)  # we emit JSON string literals; decode the escapes
         except ValueError:
-            # Not a JSON literal. Only the malformed `tags: "["skill"]"` that older runs wrote is
-            # repaired to a list; valid `"[x]"` strings decoded above, and single-quoted or other
-            # scalars are never reinterpreted.
-            if raw.startswith('"[') and raw.endswith(']"'):
-                return _parse_frontmatter_value(raw[1:-1])
+            pass  # legacy hand-written or unescaped value: fall through to plain stripping
     return raw.strip('"').strip("'")
 
 
@@ -190,7 +186,13 @@ def parse_frontmatter(content: str) -> Tuple[Optional[Dict], str]:
         for line in parts[1].strip().split("\n"):
             if ":" in line:
                 key, value = line.split(":", 1)
-                frontmatter[key.strip()] = _parse_frontmatter_value(value)
+                key = key.strip()
+                parsed = _parse_frontmatter_value(value)
+                # Older runs wrote `tags: "["skill"]"`, a string; tags are always a list, so
+                # repair it here, where the key is known. No other field is reinterpreted.
+                if key == "tags" and isinstance(parsed, str) and parsed.startswith("[") and parsed.endswith("]"):
+                    parsed = _parse_frontmatter_value(parsed)
+                frontmatter[key] = parsed
 
         return frontmatter, parts[2]
     except Exception as e:
