@@ -95,35 +95,25 @@ holds_nested_checkout() {
 }
 
 env_data_reason() { # worktree primary -> returns 0 and prints why when the tree must be kept, 1 when it holds no .env data
-  # Fails closed: anything that cannot be verified keeps the tree. A .env that is a byte-identical copy of the
-  # primary checkout's, a symlink out of the worktree, a symlink to a tracked file or a dangling symlink holds no
-  # data of its own; a symlink to an ignored file inside the worktree does (deleting the tree deletes the target).
-  # No `grep -q` at the end of a pipeline: under pipefail its early exit SIGPIPEs the writer and reads as "none".
-  local path="$1" repo="$2" wt f tgt
-  wt="$(cd -P "$path" 2>/dev/null && pwd -P)" || { echo "could not resolve the worktree path"; return 0; }
-  # -z: without it git C-quotes non-ASCII names ("\303\251"), which then name no file. A failed git appends two
-  # NULs: the first can only end a half-written name, the second is an empty record (no real path is empty)
-  # that the loop sees and keeps the tree on.
+  # Fails closed, and decides from the filesystem alone: a complete `find` walk (any unreadable directory fails
+  # it), never git's ignored-file inventory, which skips tracked links and exits 0 past unreadable directories.
+  # A `.env*` symlink of any kind keeps the tree: resolving where it points (tracked or not, relative, dangling,
+  # behind an unsearchable directory, a name ending in a newline) is what kept producing data-loss holes, and a
+  # false keep only costs disk. A regular `.env*` file holds no data of its own when git tracks it (a change
+  # shows in tree_clean) or when it is a byte-identical copy of the primary checkout's.
+  # -print0 and `read -d ''` keep any name intact. A failed find appends two NULs: the first can only end a
+  # half-written name, the second is an empty record (no real path is empty) that makes the loop keep the tree.
+  # Relative to the worktree, so a `.env*` component in the worktree's own path never matches; any component
+  # counts, as before, so a file inside a `.env.d/` directory is covered too.
+  local path="$1" repo="$2" f
   while IFS= read -r -d '' f; do
-    [ -n "$f" ] || { echo "could not list ignored files (git ls-files failed)"; return 0; }
-    case "/$f" in */.env*) ;; *) continue ;; esac
-    if [ -L "$path/$f" ]; then
-      # a target behind a directory we cannot search also tests "missing" (and realpath then returns a path that
-      # looks outside the worktree), so a link that does not fully resolve is unknown and keeps the tree; a
-      # truly dangling one costs disk, nothing more
-      [ -e "$path/$f" ] || { echo "holds ignored .env files"; return 0; }
-      tgt="$(realpath "$path/$f" 2>/dev/null || readlink -f "$path/$f" 2>/dev/null)"
-      case "$tgt" in
-        "") echo "holds ignored .env files"; return 0 ;;
-        # exact tracked file only: --literal-pathspecs stops `only-copy[1]` globbing onto a tracked `only-copy1`,
-        # and [ -f ] stops a directory target counting as tracked because one file under it is
-        "$wt"/*) { [ -f "$tgt" ] && git --literal-pathspecs -C "$path" ls-files --error-unmatch -- "${tgt#"$wt"/}" >/dev/null 2>&1; } \
-                   || { echo "holds ignored .env files"; return 0; } ;;
-      esac
-    else
-      cmp -s "$path/$f" "$repo/$f" || { echo "holds ignored .env files"; return 0; }
-    fi
-  done < <(git -C "$path" ls-files -z -o -i --exclude-standard 2>/dev/null || printf '\0\0')
+    [ -n "$f" ] || { echo "could not scan for .env files"; return 0; }
+    f="${f#./}"
+    [ ! -L "$path/$f" ] || { echo "holds a .env symlink"; return 0; }
+    # --literal-pathspecs: a name with glob characters must not match some other tracked file
+    git --literal-pathspecs -C "$path" ls-files --error-unmatch -- "$f" >/dev/null 2>&1 && continue
+    cmp -s "$path/$f" "$repo/$f" || { echo "holds ignored .env files"; return 0; }
+  done < <(cd "$path" 2>/dev/null && find . -path '*/.env*' ! -type d -print0 2>/dev/null || printf '\0\0')
   return 1
 }
 

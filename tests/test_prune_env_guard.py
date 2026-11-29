@@ -129,9 +129,11 @@ def test_symlink_to_ignored_file_in_worktree_keeps_and_survives_a_real_run(fx: F
     assert (fx.wt / "only-copy").read_text() == "PRECIOUS=1\n"
 
 
-def test_symlink_to_tracked_file_in_worktree_is_removable(fx: Fixture) -> None:
+def test_symlink_to_tracked_file_in_worktree_keeps(fx: Fixture) -> None:
+    # links are never resolved (resolving them kept producing data-loss holes); a false keep only costs disk
     (fx.wt / ".env").symlink_to(".env.example")
-    assert fx.verdict() == "would"
+    assert fx.verdict() == "keep"
+    assert "holds a .env symlink" in fx.run()
 
 
 def _commit_in_wt(fx: Fixture, *paths: str) -> None:
@@ -165,11 +167,44 @@ def test_symlink_to_directory_holding_ignored_files_keeps(fx: Fixture) -> None:
     assert fx.verdict() == "keep"
 
 
-def test_symlink_to_target_outside_worktree_is_removable(fx: Fixture) -> None:
+def test_symlink_to_target_outside_worktree_keeps(fx: Fixture) -> None:
     outside = fx.repo / ".env"
     outside.write_text("PRIMARY=1\n")
     (fx.wt / ".env").symlink_to(outside)
-    assert fx.verdict() == "would"
+    assert fx.verdict() == "keep"
+
+
+def test_tracked_env_symlink_to_an_ignored_target_keeps(fx: Fixture) -> None:
+    # git's ignored-file inventory never lists a tracked link, so an inventory-based guard skipped it and its target
+    (fx.wt / "only-copy").write_text("PRECIOUS=1\n")
+    (fx.wt / ".env").symlink_to("only-copy")
+    _commit_in_wt(fx, ".env")
+    assert fx.verdict() == "keep"
+
+
+def test_symlink_target_ending_in_a_newline_keeps(fx: Fixture) -> None:
+    # command substitution strips a trailing newline, so a resolved target could name a different (tracked) file
+    _exclude(fx, "safe?")
+    (fx.wt / "safe").write_text("tracked\n")
+    _commit_in_wt(fx, "safe")
+    (fx.wt / "safe\n").write_text("PRECIOUS=1\n")
+    (fx.wt / ".env").symlink_to("safe\n")
+    assert fx.verdict() == "keep"
+
+
+def test_unreadable_ignored_directory_keeps_the_worktree(fx: Fixture) -> None:
+    # git ls-files exits 0 past a directory it cannot read; find does not
+    _exclude(fx, "zzhidden/", "data-dir/")
+    (fx.wt / "data-dir").mkdir()
+    (fx.wt / "data-dir" / "data").write_text("PRECIOUS=1\n")
+    hidden = fx.wt / "zzhidden"
+    hidden.mkdir()
+    (hidden / ".env").symlink_to("../data-dir/data")
+    hidden.chmod(0)
+    try:
+        assert fx.verdict() == "keep"
+    finally:
+        hidden.chmod(0o755)
 
 
 def test_dangling_symlink_keeps_the_worktree(fx: Fixture) -> None:
@@ -191,32 +226,31 @@ def test_symlink_through_an_unsearchable_directory_back_into_the_worktree_keeps(
         gate.chmod(0o755)
 
 
-def test_git_ls_files_failure_after_a_half_written_name_keeps_the_worktree(fx: Fixture) -> None:
+def _failing_env_scan(fx: Fixture, printed: str) -> None:
+    """A `find` first on PATH that prints `printed` and exits 1 for the guard's -print0 scan only."""
+    real_find = shutil.which("find")
+    assert real_find
+    shim = fx.bindir / "find"
+    shim.write_text(
+        "#!/bin/bash\n"
+        f'for a in "$@"; do [ "$a" = -print0 ] && {{ printf "{printed}"; exit 1; }}; done\n'
+        f'exec "{real_find}" "$@"\n'
+    )
+    shim.chmod(0o755)
+
+
+def test_env_scan_failure_after_a_half_written_name_keeps_the_worktree(fx: Fixture) -> None:
     """The failure sentinel must not be swallowed as the end of an unfinished name."""
-    real_git = shutil.which("git")
-    assert real_git
-    shim = fx.bindir / "git"
-    shim.write_text(
-        "#!/bin/bash\n"
-        'for a in "$@"; do [ "$a" = ls-files ] && { printf "unrelated"; exit 128; }; done\n'
-        f'exec "{real_git}" "$@"\n'
-    )
-    shim.chmod(0o755)
-    _unique_envs(fx.wt, 1)
-    assert fx.verdict() == "keep"
-
-
-def test_git_ls_files_failure_keeps_the_worktree(fx: Fixture) -> None:
-    real_git = shutil.which("git")
-    assert real_git
-    shim = fx.bindir / "git"
-    shim.write_text(
-        "#!/bin/bash\n"
-        'for a in "$@"; do [ "$a" = ls-files ] && { echo "fatal: injected ls-files failure" >&2; exit 128; }; done\n'
-        f'exec "{real_git}" "$@"\n'
-    )
-    shim.chmod(0o755)
+    _failing_env_scan(fx, "./.env.example")  # tracked, so only the sentinel can keep the tree
     out = fx.run()
     line = next(ln for ln in out.splitlines() if str(fx.wt) in ln)
     assert line.startswith("keep"), out
-    assert "ls-files" in line, line
+    assert "could not scan for .env files" in line, line
+
+
+def test_env_scan_failure_with_no_output_keeps_the_worktree(fx: Fixture) -> None:
+    _failing_env_scan(fx, "")
+    out = fx.run()
+    line = next(ln for ln in out.splitlines() if str(fx.wt) in ln)
+    assert line.startswith("keep"), out
+    assert "could not scan for .env files" in line, line
