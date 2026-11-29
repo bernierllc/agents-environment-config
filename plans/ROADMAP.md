@@ -66,6 +66,10 @@ unit of impact lives — not a contract.
   re-vendoring from a stale source ships old checkers. Exit-code contract (14 = work remains), `run-script` and `doctor`
   warnings, re-vendor refusal in claude-skills. Extends the vendored-copies plan below. Scheduling pending.
 
+- [Hook default timeout](2026-11-28-hook-default-timeout.md): an explicit `timeout_ms: 5000` equals the schema default,
+  so the translator omits it and the agent uses its own 60 s default. Make `timeout_ms` optional (`None` = unset) and emit
+  every explicit value. Found in the #203 review (Gemini ms fix). Scheduling pending.
+
 - [`aec upgrade` detects vendored skill copies](2026-11-16-upgrade-detects-vendored-skills.md): "(up to date)"
   is computed from the manifest only, so stale vendored skill copies in a repo are never reported or upgraded.
   Scheduling pending.

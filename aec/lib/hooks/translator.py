@@ -59,7 +59,9 @@ def _translate_generic(
             payload["matcher"] = matcher
         hook_entry: dict = {"type": "command", "command": cmd}
         if h.timeout_ms and h.timeout_ms != 5000:
-            hook_entry["timeout"] = int(h.timeout_ms / 1000)
+            # Claude Code reads `timeout` in seconds; Gemini CLI documents it in
+            # milliseconds ("Execution timeout in milliseconds (default: 60000)").
+            hook_entry["timeout"] = h.timeout_ms if agent == "gemini" else int(h.timeout_ms / 1000)
         payload["hooks"] = [hook_entry]
     elif agent == "cursor":
         # Cursor's hook format — single command per entry with event
