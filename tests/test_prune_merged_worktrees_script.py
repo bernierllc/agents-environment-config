@@ -377,30 +377,56 @@ def test_a_remote_that_accepts_and_never_answers_does_not_block_the_run(env):
     import socket
     import threading
 
+    held = []  # accepted sockets stay open and silent until the test ends
+    stop = threading.Event()
     srv = socket.socket()
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(5)
-    held = []  # accepted sockets stay open and silent
+    thread = None
 
     def accept_and_stay_silent():
-        try:
-            while True:
-                held.append(srv.accept())
-        except OSError:  # the test closed the listener; that is how this thread is meant to end
-            return
+        while not stop.is_set():
+            try:
+                held.append(srv.accept()[0])
+            except socket.timeout:  # poll the stop flag; closing a listener from another thread does not wake accept()
+                continue
 
-    threading.Thread(target=accept_and_stay_silent, daemon=True).start()
-    wt = add_worktree(env["repo"], "stalled", push=True)
-    age(wt)
-    git(env["repo"], "remote", "set-url", "origin", f"http://127.0.0.1:{srv.getsockname()[1]}/r.git")
-    start = time.time()
     try:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(5)
+        srv.settimeout(0.2)
+        thread = threading.Thread(target=accept_and_stay_silent, daemon=True)
+        thread.start()
+        wt = add_worktree(env["repo"], "stalled", push=True)
+        age(wt)
+        git(env["repo"], "remote", "set-url", "origin", f"http://127.0.0.1:{srv.getsockname()[1]}/r.git")
+        start = time.time()
         out = run(env, PRUNE_REMOTE_TIMEOUT="2")
     finally:
+        stop.set()
+        if thread is not None:
+            thread.join(timeout=5)
+        for conn in held:
+            conn.close()
         srv.close()
     assert time.time() - start < 30
     assert wt.exists(), out
     assert "could not read live refs of remote origin" in out
+
+
+def test_a_remote_query_cannot_consume_the_remaining_remote_names(env, tmp_path):
+    # ls-remote (ssh in particular) reads stdin; the loop over `git remote` must not lose the next remote to it
+    import shutil
+
+    real = shutil.which("git")
+    wrapper = tmp_path / "bin" / "git"
+    wrapper.write_text(f'#!/bin/bash\ncase "$*" in *ls-remote*) cat >/dev/null; exit 1;; esac\nexec {real} "$@"\n')
+    wrapper.chmod(0o755)
+    git(env["repo"], "remote", "add", "backup", str(tmp_path / "remote.git"))
+    wt = add_worktree(env["repo"], "stdin", push=True)
+    age(wt)
+    out = run(env)
+    assert wt.exists(), out
+    assert "could not read live refs of remote origin" in out
+    assert "could not read live refs of remote backup" in out
 
 
 def test_pushed_proof_is_not_trusted_when_the_remote_cannot_be_refreshed(env, tmp_path):

@@ -176,7 +176,7 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   if [ "$can_remove" = 1 ]; then
     while IFS= read -r remote; do
       [ -n "$remote" ] || continue
-      if out="$(GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git -C "$repo" ls-remote --heads -- "$remote" 2>/dev/null)"; then
+      if out="$(GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git -C "$repo" ls-remote --heads -- "$remote" </dev/null 2>/dev/null)"; then
         live_heads="$live_heads"$'\n'"$(cut -f1 <<<"$out")"
       else
         echo "keep    worktrees of $repo that rely on a pushed commit: could not read live refs of remote $remote"
