@@ -96,6 +96,29 @@ class TestTranslateGemini:
         assert entries[0]["event_key"] == "SessionStart"
 
 
+class TestHookTimeoutUnit:
+    """Claude reads `timeout` in seconds, Gemini in milliseconds."""
+
+    @staticmethod
+    def _timeout(agent: str, timeout_ms: int):
+        from aec.lib.hooks.translator import translate_to_agent
+        h = GenericHook(id="t", event="pre_tool_use", command="c", description="d",
+                        timeout_ms=timeout_ms)
+        hf = HooksFile(version="1.0.0", hooks=[h])
+        entry = translate_to_agent(hf, agent, resolved_commands={"t": "c"})[0]
+        return entry["payload"]["hooks"][0].get("timeout")
+
+    def test_claude_gets_seconds(self):
+        assert self._timeout("claude", 25000) == 25
+
+    def test_gemini_keeps_milliseconds(self):
+        assert self._timeout("gemini", 25000) == 25000
+
+    @pytest.mark.parametrize("agent", ["claude", "gemini"])
+    def test_default_timeout_is_omitted(self, agent):
+        assert self._timeout(agent, 5000) is None
+
+
 class TestTranslateCursor:
     def test_on_file_edit_maps_to_afterFileEdit(self):
         from aec.lib.hooks.translator import translate_to_agent
