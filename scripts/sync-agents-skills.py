@@ -164,11 +164,12 @@ def _parse_frontmatter_value(raw: str):
         try:
             return json.loads(raw)  # we emit JSON string literals; decode the escapes
         except ValueError:
-            pass  # legacy hand-written or unescaped value: fall through to plain stripping
-    plain = raw.strip('"').strip("'")
-    if plain.startswith("[") and plain.endswith("]"):
-        return _parse_frontmatter_value(plain)  # legacy `tags: "["skill"]"`: repair to a list
-    return plain
+            # Not a JSON literal. Only the malformed `tags: "["skill"]"` that older runs wrote is
+            # repaired to a list; valid `"[x]"` strings decoded above, and single-quoted or other
+            # scalars are never reinterpreted.
+            if raw.startswith('"[') and raw.endswith(']"'):
+                return _parse_frontmatter_value(raw[1:-1])
+    return raw.strip('"').strip("'")
 
 
 def parse_frontmatter(content: str) -> Tuple[Optional[Dict], str]:

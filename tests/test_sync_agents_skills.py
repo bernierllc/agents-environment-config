@@ -115,3 +115,10 @@ def test_legacy_quoted_list_tags_are_repaired_to_a_list(tmp_path):
     parsed, _ = sync.parse_frontmatter(target.read_text(encoding="utf-8"))
     assert parsed["tags"] == ["skill", "demo"]
     assert 'tags: ["skill", "demo"]' in target.read_text(encoding="utf-8")
+
+
+def test_bracketed_quoted_scalars_are_not_reinterpreted_as_lists():
+    """Only the malformed legacy tags string is repaired; real `[x]` strings stay strings."""
+    assert sync._parse_frontmatter_value('"[demo]"') == "[demo]"
+    assert sync._parse_frontmatter_value("'[demo]'") == "[demo]"
+    assert sync._parse_frontmatter_value('"["a", "b"]"') == ["a", "b"]
