@@ -4,7 +4,6 @@ description: "Security review of a code change or repository that proves each fi
 tags: ["skill"]
 ---
 
-
 # Nevar security review
 
 Find the vulnerabilities an attacker could actually use, prove each one from the code, and
