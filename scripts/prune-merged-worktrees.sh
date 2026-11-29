@@ -26,6 +26,7 @@ PRUNE_IDLE_HOURS="${PRUNE_IDLE_HOURS:-24}"
 STRIP_IDLE_DAYS="${STRIP_IDLE_DAYS:-3}"
 LOW_DISK_GB="${LOW_DISK_GB:-30}"
 LOW_DISK_CLEANUP="${LOW_DISK_CLEANUP:-0}"
+REMOTE_TIMEOUT="${PRUNE_REMOTE_TIMEOUT:-30}"
 # git status must not rewrite the index: its mtime is how idleness is measured
 export GIT_OPTIONAL_LOCKS=0
 HAVE_GH=1
@@ -38,6 +39,17 @@ if [ "$FREE_BEFORE" -lt "$LOW_DISK_GB" ]; then
   LOW=1; PRUNE_IDLE_HOURS=2; STRIP_IDLE_DAYS=1
 fi
 echo "== $(date '+%F %T') prune-merged-worktrees (DRY_RUN=$DRY_RUN, ROOT=$ROOT, free=${FREE_BEFORE}G, low_disk=$LOW, idle=${PRUNE_IDLE_HOURS}h, strip=${STRIP_IDLE_DAYS}d)"
+
+# run_bounded SECONDS cmd...: runs cmd in its own process group and kills the group after SECONDS (exit 124);
+# a remote that accepts a connection and never answers would otherwise block every later repo.
+# Same shape as run_with_timeout in cleanup-hung-processes.sh (the two scripts stay standalone). No perl: fails closed.
+run_bounded() {
+  perl -e 'my $s = shift; my $p = fork; die "fork: $!" unless defined $p;
+    if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
+    setpgrp($p, $p);
+    $SIG{ALRM} = sub { kill "-KILL", $p; waitpid $p, 0; exit 124 };
+    alarm $s; waitpid $p, 0; exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);' -- "$@"
+}
 
 pr_heads() { # repo state -> "branch sha" lines; on failure prints why and returns 1
   local out
@@ -164,7 +176,7 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   if [ "$can_remove" = 1 ]; then
     while IFS= read -r remote; do
       [ -n "$remote" ] || continue
-      if out="$(GIT_TERMINAL_PROMPT=0 git -C "$repo" ls-remote --heads -- "$remote" 2>/dev/null)"; then
+      if out="$(GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git -C "$repo" ls-remote --heads -- "$remote" 2>/dev/null)"; then
         live_heads="$live_heads"$'\n'"$(cut -f1 <<<"$out")"
       else
         echo "keep    worktrees of $repo that rely on a pushed commit: could not read live refs of remote $remote"
