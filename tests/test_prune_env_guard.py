@@ -142,6 +142,32 @@ def test_primary_directory_linking_outside_the_primary_is_not_an_independent_cop
     assert fx.verdict() == "keep"
 
 
+def test_primary_copy_inside_a_sibling_worktree_is_not_an_independent_copy(fx: Fixture) -> None:
+    # two merged worktrees under primary/.worktrees; a's copy "lives" in b via a primary link, and b is pruned too
+    (fx.repo / ".gitignore").write_text(".env*\nonly-copy\n.worktrees/\n")
+    shas = {}
+    for name in ("a", "b"):
+        wt = fx.repo / ".worktrees" / name
+        _git(fx.repo, "worktree", "add", "-q", "-b", f"br-{name}", str(wt))
+        shas[name] = _git(wt, "rev-parse", "HEAD")
+    a, b = fx.repo / ".worktrees" / "a", fx.repo / ".worktrees" / "b"
+    (a / ".env.d").mkdir()
+    (a / ".env.d" / "config").write_text("SAME=1\n")
+    (b / "only-copy").mkdir()
+    (b / "only-copy" / "config").write_text("SAME=1\n")
+    (fx.repo / ".env.d").symlink_to(b / "only-copy")
+    merged = "\\n".join(f"br-{n} {s}" for n, s in shas.items())
+    env = {
+        **os.environ,
+        "PATH": f"{fx.bindir}{os.pathsep}{os.environ['PATH']}",
+        "PROJECTS_ROOT": str(fx.root),
+        "DRY_RUN": "0",
+        "GH_MERGED": merged.replace("\\n", "\n"),
+    }
+    subprocess.run(["/bin/bash", str(SCRIPT)], capture_output=True, text=True, env=env, timeout=120, check=True)
+    assert (a / ".env.d" / "config").read_text() == "SAME=1\n"  # a survives: its only other copy was in b
+
+
 def test_identical_primary_copy_still_counts_when_the_worktree_sits_inside_the_primary(fx: Fixture) -> None:
     inner = fx.repo / ".worktrees" / "inner"
     _git(fx.repo, "worktree", "add", "-q", "-b", "inner-branch", str(inner))

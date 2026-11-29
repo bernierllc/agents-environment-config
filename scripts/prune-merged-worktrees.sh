@@ -97,13 +97,17 @@ holds_nested_checkout() {
 independent_copy() { # worktree primary relpath -> 0 only when the primary holds its own byte-identical regular file
   # cmp follows symlinks, so a primary file (or an ancestor directory of it) that links back into the worktree
   # would compare the file with itself and let removal delete the only copy. Fail closed: the primary file must
-  # not be a link, and its real directory must sit inside the primary's real root and outside the worktree's.
-  local path="$1" repo="$2" f="$3" root wt dir
+  # not be a link and no directory on its path may be one (its real directory must equal the plain path under the
+  # primary's real root: a link can lead into this worktree, a sibling worktree this run also removes, or outside
+  # the primary). A path under a `.worktrees/` directory is another checkout's file, never the primary's own.
+  local path="$1" repo="$2" f="$3" root wt dir rel expect
+  case "$f" in .worktrees/* | */.worktrees/*) return 1 ;; esac
   [ -f "$repo/$f" ] && [ ! -L "$repo/$f" ] || return 1
   root="$(cd -P "$repo" 2>/dev/null && pwd -P)" && wt="$(cd -P "$path" 2>/dev/null && pwd -P)" || return 1
+  rel="${f%/*}"; expect="$root"; [ "$rel" = "$f" ] || expect="$root/$rel"
   dir="$repo/$f"; dir="$(cd -P "${dir%/*}" 2>/dev/null && pwd -P)" || return 1
+  [ "$dir" = "$expect" ] || return 1
   case "$dir/" in "$wt"/*) return 1 ;; esac
-  case "$dir/" in "$root"/*) ;; *) return 1 ;; esac
   cmp -s "$path/$f" "$repo/$f"
 }
 
