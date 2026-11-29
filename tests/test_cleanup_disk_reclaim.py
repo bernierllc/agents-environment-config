@@ -77,3 +77,26 @@ def test_updater_staging_is_left_alone_when_lsof_cannot_list_files(tmp_path):
     out = _call(f'PATH="{bindir}:$PATH"; prune_updater_staging "{staging}"')
     assert old.exists(), out
     assert "cannot list open files" in out
+
+
+def _reclaim_guard_run(tmp_path: Path, guard: str | None) -> tuple[subprocess.CompletedProcess, Path]:
+    from tests.test_cleanup_hung_processes_script import _fake_df, _run_low_disk_check
+
+    marker = tmp_path / "prune-env"
+    prune = tmp_path / "fake-prune.sh"
+    prune.write_text(f'#!/bin/bash\necho "guard=${{AEC_RECLAIM_ACTIVE:-unset}}" >> "{marker}"\n')
+    prune.chmod(0o755)
+    extra = {"CLEANUP_PRUNE_ON_LOW_DISK": "1", "CLEANUP_PRUNE_SCRIPT": str(prune)}
+    if guard:
+        extra["AEC_RECLAIM_ACTIVE"] = guard
+    return _run_low_disk_check(_fake_df(tmp_path, used_kb=900, avail_kb=100), extra), marker
+
+
+def test_low_disk_check_marks_the_nested_prune_so_it_cannot_run_cleanup_again(tmp_path):
+    result, marker = _reclaim_guard_run(tmp_path, guard=None)
+    assert marker.read_text() == "guard=1\n", result.stdout
+
+
+def test_low_disk_check_does_not_prune_when_it_runs_under_the_prune(tmp_path):
+    result, marker = _reclaim_guard_run(tmp_path, guard="1")
+    assert not marker.exists(), result.stdout

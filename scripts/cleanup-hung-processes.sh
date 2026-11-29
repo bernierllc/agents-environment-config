@@ -160,10 +160,12 @@ low_disk_check() {
     min=$((10#$min))
     pct=$(free_percent) || { echo "LOW DISK check failed: could not read free space on the volume holding $HOME." >&2; return 1; }
     [ "$pct" -ge "$min" ] && return 0
-    if [ "${CLEANUP_PRUNE_ON_LOW_DISK:-0}" = 1 ]; then
+    # AEC_RECLAIM_ACTIVE: prune-merged-worktrees.sh can run this script (LOW_DISK_CLEANUP=1), so whichever
+    # starts first marks the nested call; a nested call skips the prune and each script runs once
+    if [ "${CLEANUP_PRUNE_ON_LOW_DISK:-0}" = 1 ] && [ -z "${AEC_RECLAIM_ACTIVE:-}" ]; then
         if [ -x "$prune" ]; then
             echo "  Free space is ${pct}%, under ${min}%: running $prune"
-            "$prune" || echo "  (prune exited non-zero: $prune)"
+            AEC_RECLAIM_ACTIVE=1 "$prune" || echo "  (prune exited non-zero: $prune)"
             pct=$(free_percent) || { echo "LOW DISK check failed: could not re-read free space after the prune." >&2; return 1; }
             [ "$pct" -ge "$min" ] && return 0
         else

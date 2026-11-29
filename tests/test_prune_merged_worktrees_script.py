@@ -307,3 +307,57 @@ def test_git_checkout_in_nested_node_modules_keeps_the_worktree(env):
     age(wt)
     out = run(env)
     assert (dep / "wip.txt").exists(), out
+
+
+def test_merged_worktree_with_untracked_files_is_kept_even_when_git_hides_them(env):
+    """status.showUntrackedFiles=no makes plain `git status --porcelain` read clean."""
+    wt = add_worktree(env["repo"], "untracked", push=True)
+    env["merged"].write_text(f"untracked {git(wt, 'rev-parse', 'HEAD')}\n")
+    git(wt, "config", "status.showUntrackedFiles", "no")
+    (wt / "new-work.txt").write_text("not committed")
+    out = run(env)
+    assert (wt / "new-work.txt").read_text() == "not committed", out
+
+
+def test_failing_git_status_keeps_the_worktree(env):
+    wt = add_worktree(env["repo"], "corrupt", push=True)
+    env["merged"].write_text(f"corrupt {git(wt, 'rev-parse', 'HEAD')}\n")
+    gd = Path(git(wt, "rev-parse", "--absolute-git-dir"))
+    (gd / "index").write_bytes(b"not an index")
+    out = run(env)
+    assert wt.exists(), out
+
+
+def test_pushed_proof_is_refreshed_so_a_deleted_remote_branch_is_not_trusted(env, tmp_path):
+    wt = add_worktree(env["repo"], "gone", push=True)
+    age(wt)
+    # the server-side branch disappears; origin/gone stays in the clone until a fetch --prune
+    subprocess.run(["git", "--git-dir", str(tmp_path / "remote.git"), "update-ref", "-d", "refs/heads/gone"], check=True)
+    assert "origin/gone" in git(env["repo"], "branch", "-r")
+    out = run(env)
+    assert wt.exists(), out
+
+
+def test_pushed_proof_is_not_trusted_when_the_remote_cannot_be_refreshed(env, tmp_path):
+    wt = add_worktree(env["repo"], "offline", push=True)
+    age(wt)
+    (tmp_path / "remote.git").rename(tmp_path / "remote-moved.git")
+    out = run(env)
+    assert wt.exists(), out
+    assert "could not refresh remote refs" in out
+
+
+def test_low_disk_prune_does_not_run_cleanup_when_it_is_already_running_under_it(env, tmp_path):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    (scripts / "prune-merged-worktrees.sh").write_text(SCRIPT.read_text())
+    marker = tmp_path / "cleanup-runs"
+    (scripts / "cleanup-hung-processes.sh").write_text(f'#!/bin/bash\necho "guard=$AEC_RECLAIM_ACTIVE" >> {marker}\n')
+    (scripts / "cleanup-hung-processes.sh").chmod(0o755)
+    base = {**env["env"], "PATH": f"{env['env']['PATH'].split(':')[0]}:{minimal_path(tmp_path, 'lsof')}",
+            "LOW_DISK_GB": "999999999", "LOW_DISK_CLEANUP": "1"}
+    for extra in ({}, {"AEC_RECLAIM_ACTIVE": "1"}):
+        r = subprocess.run(["bash", str(scripts / "prune-merged-worktrees.sh")], env={**base, **extra},
+                           capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+    assert marker.read_text() == "guard=1\n"  # run once (not under the guard), marked for the nested call

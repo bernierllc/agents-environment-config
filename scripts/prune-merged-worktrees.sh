@@ -110,6 +110,12 @@ env_data_reason() { # worktree primary -> returns 0 and prints why when the tree
   return 1
 }
 
+tree_clean() { # fails closed: a failing git status (corrupt index, dubious ownership) keeps the tree
+  # --untracked-files=all overrides a user's status.showUntrackedFiles=no, which would hide new files
+  local out; out="$(git -C "$1" status --porcelain --untracked-files=all 2>/dev/null)" || return 1
+  [ -z "$out" ]
+}
+
 remove_worktree() { # repo path branch reason
   local kb mb; kb="$(du -sk "$2" 2>/dev/null | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
   if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
@@ -150,6 +156,13 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
     merged="$(pr_heads "$repo" merged)" || can_remove=0
     open="$(pr_heads "$repo" open)" || can_remove=0
   fi
+  # "pushed" trusts refs/remotes/*, which go stale when a remote branch is deleted or force-pushed: refresh
+  # and prune them first, and without a fresh view never count a worktree as pushed (merged proof is unaffected)
+  remotes_fresh=0
+  if [ "$can_remove" = 1 ]; then
+    if GIT_TERMINAL_PROMPT=0 git -C "$repo" fetch --all --prune --quiet 2>/dev/null; then remotes_fresh=1
+    else echo "keep    worktrees of $repo that rely on a pushed commit: could not refresh remote refs"; fi
+  fi
 
   # one "path<TAB>branch" line per linked worktree (the first record, the main checkout, is skipped:
   # its path is the physical one and may not equal $repo when $ROOT is reached through a symlink); branch is empty when HEAD is detached
@@ -162,7 +175,7 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
         if is_busy "$path"; then echo "keep    $path  ($label: a process is running inside it)"; continue; fi
         idle="$(idle_hours "$path")"
         removed=0
-        if [ "$can_remove" = 1 ] && [ -z "$(git -C "$path" status --porcelain 2>/dev/null)" ]; then
+        if [ "$can_remove" = 1 ] && tree_clean "$path"; then
           head="$(git -C "$path" rev-parse HEAD)"
           sha=""; [ -n "$branch" ] && sha="$(awk -v b="$branch" '$1==b{print $2; exit}' <<<"$merged")"
           has_open=0; [ -n "$branch" ] && awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$open" && has_open=1
@@ -171,7 +184,7 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
             :
           elif [ -n "$sha" ] && [ "$head" = "$sha" ]; then
             reason="merged"
-          elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && [ -n "$(git -C "$path" branch -r --contains "$head" 2>/dev/null)" ]; then
+          elif [ "$remotes_fresh" = 1 ] && [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && [ -n "$(git -C "$path" branch -r --contains "$head" 2>/dev/null)" ]; then
             reason="pushed, idle ${idle}h"
           fi
           if [ -n "$reason" ]; then
@@ -228,7 +241,11 @@ done
 rc=0
 if [ "$LOW" = 1 ] && [ "$DRY_RUN" != 1 ]; then
   cleanup="$(dirname "$0")/cleanup-hung-processes.sh"
-  if [ "$LOW_DISK_CLEANUP" = 1 ] && [ -x "$cleanup" ]; then echo "== low disk: running $cleanup"; "$cleanup" || { rc=$?; echo "cleanup failed (exit $rc)"; }; fi
+  # AEC_RECLAIM_ACTIVE stops the mutual recursion: cleanup-hung-processes.sh can run this script again
+  # (CLEANUP_PRUNE_ON_LOW_DISK=1), so whichever starts first marks the nested call and each runs once
+  if [ "$LOW_DISK_CLEANUP" = 1 ] && [ -z "${AEC_RECLAIM_ACTIVE:-}" ] && [ -x "$cleanup" ]; then
+    echo "== low disk: running $cleanup"; AEC_RECLAIM_ACTIVE=1 "$cleanup" || { rc=$?; echo "cleanup failed (exit $rc)"; }
+  fi
   msg="Free space was ${FREE_BEFORE}G (< ${LOW_DISK_GB}G); now $(free_gb)G after pruning worktrees"
   command -v osascript >/dev/null && osascript -e "display notification \"$msg\" with title \"Low disk space\"" 2>/dev/null
   echo "$msg"
