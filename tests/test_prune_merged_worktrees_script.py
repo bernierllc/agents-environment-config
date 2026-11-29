@@ -481,6 +481,32 @@ def test_dangling_env_symlink_does_not_block_the_strip(env):
     assert not (wt / "node_modules").exists(), out
 
 
+def test_env_file_with_a_newline_in_its_name_is_not_stripped(env):
+    """git C-quotes such a name in non-NUL output, which used to hide it from the containment check."""
+    wt = add_worktree(env["repo"], "envnl", push=False)
+    odd = wt / "node_modules" / "pkg" / ".env\nlocal"
+    odd.write_text("TOKEN=only-copy\n")
+    age(wt)
+    out = run(env)
+    assert odd.read_text() == "TOKEN=only-copy\n", out
+
+
+def test_env_symlink_pointing_at_node_modules_itself_keeps_it(env):
+    wt = add_worktree(env["repo"], "envroot", push=False)
+    (wt / ".env").symlink_to(wt / "node_modules")
+    age(wt)
+    out = run(env)
+    assert (wt / "node_modules" / "pkg" / "index.js").exists(), out
+
+
+def test_dangling_env_symlink_inside_node_modules_does_not_block_the_strip(env):
+    wt = add_worktree(env["repo"], "envdangle-in", push=False)
+    (wt / "node_modules" / "pkg" / ".env").symlink_to(wt / "nowhere")
+    age(wt)
+    out = run(env)
+    assert not (wt / "node_modules").exists(), out
+
+
 def failing_git(env: dict, *, when: str) -> None:
     """Put a `git` first on PATH that exits 1 for ls-files calls matching `when` ('tracked' or 'ignored')."""
     bindir = Path(env["env"]["PATH"].split(":")[0])

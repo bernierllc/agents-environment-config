@@ -139,38 +139,46 @@ remove_worktree() { # repo path branch reason
   fi
 }
 
-env_inside_dir() { # path nm ign: 0 when stripping nm would delete an ignored .env file or the target of a .env symlink
-  local path="$1" nm="$2" ign="$3" f tgt nmreal
+env_inside_dir() { # path nm ignfile: 0 when stripping nm would delete an ignored .env file or the target of a .env symlink
+  # ignfile holds `git ls-files -z` output: NUL-delimited, so a name with a newline or quote is never C-quoted
+  local path="$1" nm="$2" ignfile="$3" f tgt nmreal
   nmreal="$(cd -P "$nm" 2>/dev/null && pwd -P)" || return 0
-  while IFS= read -r f; do
+  while IFS= read -r -d '' f; do
     case "/$f" in */.env*) ;; *) continue ;; esac
-    case "$path/$f" in "$nm"/*) return 0 ;; esac
     if [ -L "$path/$f" ]; then
-      [ -e "$path/$f" ] || continue # dangling: holds no data
+      # a link holds no data of its own: only its target matters, and only when that target is inside nm
+      [ -e "$path/$f" ] || continue
       tgt="$(realpath "$path/$f" 2>/dev/null || readlink -f "$path/$f" 2>/dev/null)"
-      case "$tgt" in "") return 0 ;; "$nmreal"/*) return 0 ;; esac
+      case "$tgt" in "") return 0 ;; "$nmreal"|"$nmreal"/*) return 0 ;; esac
+    else
+      case "$path/$f" in "$nm"/*) return 0 ;; esac
     fi
-  done <<<"$ign"
+  done <"$ignfile"
   return 1
 }
 
 strip_node_modules() { # path label
-  local nm kb tracked ign
+  local nm kb tracked ignfile
+  # the list lives in the worktree's own git dir (bash cannot hold NUL bytes in a variable)
+  ignfile="$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null)/prune-ignored.$$" || { echo "keep    node_modules of $1  ($2: could not resolve its git dir)"; return 0; }
   # fails closed: if the ignored files cannot be listed, nothing is stripped
-  ign="$(git -C "$1" ls-files -o -i --exclude-standard)" || { echo "keep    node_modules of $1  ($2: could not list ignored files)"; return 0; }
+  if ! git -C "$1" ls-files -o -i --exclude-standard -z >"$ignfile"; then
+    rm -f "$ignfile"; echo "keep    node_modules of $1  ($2: could not list ignored files)"; return 0
+  fi
   while IFS= read -r nm; do
     # only an ignored directory with nothing tracked inside it is regenerable
     git -C "$1" check-ignore -q "$nm" 2>/dev/null || continue
     # a failed probe must not read as "nothing tracked": keep the directory and say why
     tracked="$(git -C "$1" ls-files -- "$nm" 2>/dev/null)" || { echo "keep    $nm  ($2: could not list tracked files)"; continue; }
     [ -z "$tracked" ] || continue
-    if env_inside_dir "$1" "$nm" "$ign"; then echo "keep    $nm  ($2: holds ignored .env files or the target of a .env link)"; continue; fi
+    if env_inside_dir "$1" "$nm" "$ignfile"; then echo "keep    $nm  ($2: holds ignored .env files or the target of a .env link)"; continue; fi
     # a repo cloned or linked inside (git dependency, local checkout) can hold uncommitted work or its own .env
     if find "$nm" -name .git -print -quit 2>/dev/null | grep -q .; then echo "keep    $nm  ($2: holds a git checkout)"; continue; fi
     kb="$(du -sk "$nm" 2>/dev/null | cut -f1)"
     if [ "$DRY_RUN" = 1 ]; then echo "would strip $nm  ($2, $(( ${kb:-0} / 1024 ))M)"; continue; fi
     rm -rf "$nm" && echo "stripped $nm  ($2, $(( ${kb:-0} / 1024 ))M)"
   done < <(find "$1" -maxdepth 3 -name node_modules -type d -prune 2>/dev/null)
+  rm -f "$ignfile"
 }
 
 for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
