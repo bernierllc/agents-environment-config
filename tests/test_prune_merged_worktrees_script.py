@@ -290,10 +290,10 @@ def test_node_modules_holding_a_git_checkout_is_not_stripped(env):
     dep = wt / "node_modules" / "dep"
     dep.mkdir()
     git(dep, "init", "-q")
-    (dep / ".env").write_text("TOKEN=1\n")
+    (dep / "wip.txt").write_text("uncommitted")
     age(wt)
     out = run(env)
-    assert (dep / ".env").exists(), out
+    assert (dep / "wip.txt").exists(), out
     assert "holds a git checkout" in out
 
 
@@ -454,35 +454,16 @@ def test_low_disk_prune_does_not_run_cleanup_when_it_is_already_running_under_it
     assert marker.read_text() == "guard=1\n"  # run once (not under the guard), marked for the nested call
 
 
-def test_ignored_env_file_inside_node_modules_is_not_stripped(env):
+def test_env_file_inside_node_modules_is_not_stripped(env):
     wt = add_worktree(env["repo"], "envdep", push=False)
     (wt / "node_modules" / "pkg" / ".env").write_text("TOKEN=only-copy\n")
     age(wt)
     out = run(env)
     assert (wt / "node_modules" / "pkg" / ".env").read_text() == "TOKEN=only-copy\n", out
-    assert "holds ignored .env files" in out
-
-
-def test_env_symlink_pointing_into_node_modules_keeps_its_target(env):
-    wt = add_worktree(env["repo"], "envlink", push=False)
-    (wt / "node_modules" / "pkg" / "secrets.txt").write_text("TOKEN=only-copy\n")
-    (wt / ".env").symlink_to(wt / "node_modules" / "pkg" / "secrets.txt")
-    age(wt)
-    out = run(env)
-    assert (wt / "node_modules" / "pkg" / "secrets.txt").read_text() == "TOKEN=only-copy\n", out
-    assert "holds ignored .env files" in out
-
-
-def test_dangling_env_symlink_does_not_block_the_strip(env):
-    wt = add_worktree(env["repo"], "envdangle", push=False)
-    (wt / ".env").symlink_to(wt / "nowhere")
-    age(wt)
-    out = run(env)
-    assert not (wt / "node_modules").exists(), out
+    assert "holds a .env entry" in out
 
 
 def test_env_file_with_a_newline_in_its_name_is_not_stripped(env):
-    """git C-quotes such a name in non-NUL output, which used to hide it from the containment check."""
     wt = add_worktree(env["repo"], "envnl", push=False)
     odd = wt / "node_modules" / "pkg" / ".env\nlocal"
     odd.write_text("TOKEN=only-copy\n")
@@ -491,39 +472,67 @@ def test_env_file_with_a_newline_in_its_name_is_not_stripped(env):
     assert odd.read_text() == "TOKEN=only-copy\n", out
 
 
-def test_env_symlink_pointing_at_node_modules_itself_keeps_it(env):
-    wt = add_worktree(env["repo"], "envroot", push=False)
-    (wt / ".env").symlink_to(wt / "node_modules")
+@pytest.mark.parametrize("target", ["node_modules/pkg/secrets.txt", "node_modules/pkg", "node_modules"])
+@pytest.mark.parametrize("git_state", ["ignored", "untracked", "tracked"])
+def test_env_symlink_into_node_modules_keeps_its_target(env, target, git_state):
+    """Whatever git thinks of the link (ignored, untracked, tracked) and however deep it points."""
+    wt = add_worktree(env["repo"], f"envlink-{git_state}-{target.replace('/', '_')}", push=False)
+    (wt / "node_modules" / "pkg" / "secrets.txt").write_text("TOKEN=only-copy\n")
+    (wt / ".env").symlink_to(wt / target)
+    if git_state != "ignored":  # the fixture's .gitignore lists .env; drop that rule so git sees the link
+        (wt / ".gitignore").write_text("node_modules/\n")
+    if git_state == "tracked":
+        git(wt, "add", ".env", ".gitignore")
+        git(wt, "commit", "-qm", "track the env link")
     age(wt)
     out = run(env)
-    assert (wt / "node_modules" / "pkg" / "index.js").exists(), out
+    assert (wt / "node_modules" / "pkg" / "secrets.txt").read_text() == "TOKEN=only-copy\n", out
+    assert "a .env link points into it" in out
 
 
-def test_dangling_env_symlink_inside_node_modules_does_not_block_the_strip(env):
-    wt = add_worktree(env["repo"], "envdangle-in", push=False)
-    (wt / "node_modules" / "pkg" / ".env").symlink_to(wt / "nowhere")
+def test_stripping_one_directory_does_not_unprotect_another(env):
+    """packages/a's link is the only reference to packages/b's data; neither may be deleted."""
+    wt = add_worktree(env["repo"], "siblings", push=False)
+    for name in ("a", "b"):
+        (wt / "packages" / name / "node_modules").mkdir(parents=True)
+    (wt / "packages" / "b" / "node_modules" / "data").write_text("TOKEN=only-copy\n")
+    (wt / "packages" / "a" / "node_modules" / ".env").symlink_to("../../b/node_modules/data")
+    age(wt)
+    out = run(env)
+    assert (wt / "packages" / "b" / "node_modules" / "data").read_text() == "TOKEN=only-copy\n", out
+
+
+def test_dangling_env_symlink_outside_node_modules_does_not_block_the_strip(env):
+    wt = add_worktree(env["repo"], "envdangle", push=False)
+    (wt / ".env").symlink_to(wt / "nowhere")
     age(wt)
     out = run(env)
     assert not (wt / "node_modules").exists(), out
 
 
-def failing_git(env: dict, *, when: str) -> None:
-    """Put a `git` first on PATH that exits 1 for ls-files calls matching `when` ('tracked' or 'ignored')."""
+def test_env_link_to_a_file_outside_node_modules_does_not_block_the_strip(env):
+    wt = add_worktree(env["repo"], "envout", push=False)
+    (wt / "real.env").write_text("TOKEN=x\n")
+    (wt / ".env").symlink_to(wt / "real.env")
+    age(wt)
+    out = run(env)
+    assert not (wt / "node_modules").exists() and (wt / "real.env").exists(), out
+
+
+def failing_git(env: dict) -> None:
+    """Put a `git` first on PATH that exits 1 for every ls-files call."""
     bindir = Path(env["env"]["PATH"].split(":")[0])
     real = subprocess.run(["which", "git"], check=True, capture_output=True, text=True).stdout.strip()
-    test = '[ "$has_o" = 0 ]' if when == "tracked" else '[ "$has_o" = 1 ]'
     (bindir / "git").write_text(
-        f'#!/bin/bash\nls=0; has_o=0\nfor a in "$@"; do [ "$a" = ls-files ] && ls=1; [ "$a" = -o ] && has_o=1; done\n'
-        f'if [ "$ls" = 1 ] && {test}; then exit 1; fi\nexec {real} "$@"\n'
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = ls-files ] && exit 1; done\nexec {real} "$@"\n'
     )
     (bindir / "git").chmod(0o755)
 
 
-@pytest.mark.parametrize("when,why", [("tracked", "could not list tracked files"), ("ignored", "could not list ignored files")])
-def test_a_failed_git_probe_never_authorizes_the_strip(env, when, why):
-    wt = add_worktree(env["repo"], f"probe-{when}", push=False)
+def test_a_failed_tracked_file_probe_never_authorizes_the_strip(env):
+    wt = add_worktree(env["repo"], "probe", push=False)
     age(wt)
-    failing_git(env, when=when)
+    failing_git(env)
     out = run(env)
     assert (wt / "node_modules" / "pkg" / "index.js").exists(), out
-    assert why in out
+    assert "could not list tracked files" in out
