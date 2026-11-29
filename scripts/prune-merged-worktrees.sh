@@ -99,15 +99,20 @@ independent_copy() { # worktree primary relpath -> 0 only when the primary holds
   # would compare the file with itself and let removal delete the only copy. Fail closed: the primary file must
   # not be a link and no directory on its path may be one (its real directory must equal the plain path under the
   # primary's real root: a link can lead into this worktree, a sibling worktree this run also removes, or outside
-  # the primary). A path under a `.worktrees/` directory is another checkout's file, never the primary's own.
-  local path="$1" repo="$2" f="$3" root wt dir rel expect
-  case "$f" in .worktrees/* | */.worktrees/*) return 1 ;; esac
+  # the primary). A directory holding a `.git` entry between the primary's root and the file is another checkout
+  # (a worktree, a clone, a submodule): its files are not the primary's own and this run may prune it too.
+  local path="$1" repo="$2" f="$3" root wt dir rel expect d
   [ -f "$repo/$f" ] && [ ! -L "$repo/$f" ] || return 1
   root="$(cd -P "$repo" 2>/dev/null && pwd -P)" && wt="$(cd -P "$path" 2>/dev/null && pwd -P)" || return 1
   rel="${f%/*}"; expect="$root"; [ "$rel" = "$f" ] || expect="$root/$rel"
   dir="$repo/$f"; dir="$(cd -P "${dir%/*}" 2>/dev/null && pwd -P)" || return 1
   [ "$dir" = "$expect" ] || return 1
   case "$dir/" in "$wt"/*) return 1 ;; esac
+  d="$expect"
+  while [ "$d" != "$root" ]; do
+    [ -n "$d" ] && [ ! -e "$d/.git" ] && [ ! -L "$d/.git" ] || return 1
+    d="${d%/*}"
+  done
   cmp -s "$path/$f" "$repo/$f"
 }
 

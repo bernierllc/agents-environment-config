@@ -168,6 +168,27 @@ def test_primary_copy_inside_a_sibling_worktree_is_not_an_independent_copy(fx: F
     assert (a / ".env.d" / "config").read_text() == "SAME=1\n"  # a survives: its only other copy was in b
 
 
+def test_primary_copy_inside_a_plain_nested_checkout_is_not_an_independent_copy(fx: Fixture) -> None:
+    # no links at all: worktree b lives at primary/.env.d/wt, so a's "primary copy" is b's file, and b is pruned too
+    shas = {}
+    paths = {"a": fx.repo / ".aaa", "b": fx.repo / ".env.d" / "wt"}
+    for name, wt in paths.items():
+        _git(fx.repo, "worktree", "add", "-q", "-b", f"br-{name}", str(wt))
+        shas[name] = _git(wt, "rev-parse", "HEAD")
+    (paths["a"] / ".env.d" / "wt").mkdir(parents=True)
+    (paths["a"] / ".env.d" / "wt" / "only-copy").write_text("SAME=1\n")
+    (paths["b"] / "only-copy").write_text("SAME=1\n")
+    env = {
+        **os.environ,
+        "PATH": f"{fx.bindir}{os.pathsep}{os.environ['PATH']}",
+        "PROJECTS_ROOT": str(fx.root),
+        "DRY_RUN": "0",
+        "GH_MERGED": "\n".join(f"br-{n} {s}" for n, s in shas.items()),
+    }
+    subprocess.run(["/bin/bash", str(SCRIPT)], capture_output=True, text=True, env=env, timeout=120, check=True)
+    assert (paths["a"] / ".env.d" / "wt" / "only-copy").read_text() == "SAME=1\n"
+
+
 def test_identical_primary_copy_still_counts_when_the_worktree_sits_inside_the_primary(fx: Fixture) -> None:
     inner = fx.repo / ".worktrees" / "inner"
     _git(fx.repo, "worktree", "add", "-q", "-b", "inner-branch", str(inner))
