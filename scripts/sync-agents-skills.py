@@ -160,6 +160,11 @@ def _parse_frontmatter_value(raw: str):
             if part:
                 items.append(part)
         return items
+    if len(raw) >= 2 and raw.startswith('"') and raw.endswith('"'):
+        try:
+            return json.loads(raw)  # we emit JSON string literals; decode the escapes
+        except ValueError:
+            pass  # legacy hand-written or unescaped value: fall through to plain stripping
     return raw.strip('"').strip("'")
 
 
@@ -227,11 +232,18 @@ def generate_cursor_command(source_path: Path, target_path: Path, content_type: 
         
         # Generate new content
         if existing_frontmatter:
-            # Preserve existing frontmatter
+            # Preserve existing frontmatter (name, tags), but the description
+            # always follows the source so a revendored skill cannot keep stale
+            # (e.g. removed maintainer-specific) applicability text.
+            source_frontmatter, _ = parse_frontmatter(source_content)
+            if source_frontmatter and source_frontmatter.get("description"):
+                existing_frontmatter["description"] = source_frontmatter["description"]
             frontmatter_lines = ["---"]
             for key, value in existing_frontmatter.items():
                 if isinstance(value, list):
                     frontmatter_lines.append(f'{key}: {json.dumps(value)}')
+                elif key == "description":
+                    frontmatter_lines.append(f'{key}: {json.dumps(value, ensure_ascii=False)}')
                 else:
                     frontmatter_lines.append(f'{key}: "{value}"')
             frontmatter_lines.append("---\n")

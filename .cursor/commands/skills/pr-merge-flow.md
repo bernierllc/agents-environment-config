@@ -1,6 +1,6 @@
 ---
 name: "pr-merge-flow"
-description: "Use after opening or pushing to a pull request, while waiting on CI, or before merging the base branch (staging/main) into a feature branch. Keeps parallel PRs from restarting each other's CI and review — hand the merge to GitHub auto-merge, wait on checks in the background, and sync the base only on a real conflict. Ships a PreToolUse guard that enforces it."
+description: "Use after opening or pushing to a pull request, while waiting on CI, or before merging the base branch (staging/main) into a feature branch. Keeps parallel PRs from restarting each other's CI and review — hand the merge to the repo's traffic cop (`gh pr merge <n> --squash --match-head-commit <sha>`, never `--auto`), wait on checks in the background, and sync the base only on a real conflict. Ships a PreToolUse guard that enforces it."
 tags: ["skill"]
 ---
 
@@ -109,6 +109,18 @@ hooks dormant). It blocks:
   fails closed, workaround: drop the `env`. Out of scope: `bash -c 'cd …'`. A value consumed by `--body`/`-b` or another value flag is never read as a flag, an
   attached value (`-b<text>`) is scanned like a separate one, and short-flag clusters parse as gh's pflag does (`-iF body=@f`, `-iXPOST`). The mention is
   the at-sign plus `codex` as its own word, so an email address such as `bob@codex.io` does not count.
+  Repo selectors (1.6.4): the status lookup runs in the hook's own environment, so a command with `gh` and `merge` in it
+  blocks when it spells a selector variable (`GH_REPO`, `GH_HOST`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`,
+  `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`, `BASH_ENV`, `SHELLOPTS`, `BASHOPTS`, or `HOME` as a plain word, in any quoting or position),
+  `set -a`/`-k`/`-o allexport`/`-o keyword`, a builtin that sets a variable by a name it need not spell or changes what `gh`
+  runs (`export`, `declare`, `typeset`, `readonly`, `local`, `eval`, `source`/`.`, `read`, `mapfile`, `getopts`, `let`, `unset`,
+  `alias`, `unalias`, `function`, `shopt`, `enable`, `printf -v`), a function definition (`gh() { … }`), a nested shell
+  (`bash`/`sh`/`zsh`/… as a command or wrapper argument; an argument of `grep`, `cd`, `ls`, `echo` and the like is data, as is one after a `git`/`gh` subcommand that never runs it; `git submodule foreach`, `rebase --exec` and `gh extension exec` do), or `env` next to an expansion or next to a selector the hook inherited. A literal value of
+  `--subject`/`-t`/`--body`/`-b` is text and is not scanned. Pass the target as `-R owner/repo` (or `-R host/owner/repo`) and
+  drop the rest. Leading redirections (`>/dev/null gh pr merge …`, `2>&1 gh …`) are skipped when finding the command word.
+  Threat model: the guard stops an agent's mistake, not a hostile shell. A text rule cannot close every way a shell can
+  rewrite a command at run time (a name built from pieces, `GH_$x`; a selector exported before the hook runs and not
+  visible to `env`); the enforcement that holds against those is the server-side ruleset and review-gate's merge-guard.
   Known limits, not checked: a body built by command substitution (`--body "$(cat f)"`) or a variable;
   a file written by an earlier command; stdin piped from another command; `gh` not run as a bare word
   (an absolute path, `bash -c`); `gh pr create`/`edit` and `gh issue create`

@@ -1,6 +1,6 @@
 ---
 name: "review-gate"
-description: "Enforce adversarial review before merge via a trusted pull_request_target gate and PreToolUse merge guard. Use when installing review gates on nevar* repos, when merge must wait for unresolved threads or unanswered P2s, or when doctoring whether a repo's ruleset and review-gate.yml are configured. Companion to adversarial-review and pr-merge-flow."
+description: "Enforce adversarial review before merge via a trusted pull_request_target gate and PreToolUse merge guard. Use when installing review gates on a repo, when merge must wait for unresolved threads or unanswered P2s, or when doctoring whether a repo's ruleset and review-gate.yml are configured. Companion to adversarial-review and pr-merge-flow."
 tags: ["skill"]
 ---
 
@@ -65,6 +65,20 @@ aec run-script skill:review-gate reply-close.py -- -R my-org/my-app --pr 12 --th
 Name exactly one disposition: `--fixed` (writes `fixed in <head>`), `--tracked <Notion URL>` (only when the fix is a separate planned unit that already has a plan file; otherwise fix the P2 now) or `--not-a-finding <reason>`. Nothing is inferred, and fixed is never the default. `--head` must equal the PR's live head, or the helper refuses, so a reply cannot vouch for a head nobody reviewed. It refuses a thread from another PR and a `--thread` that is not a `PRRT_` id, and warns when your repo permission is below write, since the gate then counts the reply only if GitHub lists you as an owner, member or collaborator. `--dry-run` runs every check and prints the reply without posting it. Exit 0 = posted (or the dry run passed), 1 = a check failed and nothing was posted, 2 = usage or API error. It never resolves the thread and never changes labels, the body or checks: it prints the command that re-fires the gate, for you to run.
 
 3.4.0 adds `scripts/reply-close.py` (above) and `tests/test_reply_close.py`. Authors run it through `aec run-script`; it is not vendored into repos, and the workflow, checker and detector bytes are unchanged, so there is nothing to re-vendor.
+
+Upgrading to 3.9.6 (Security Refresh, neutral secret names): the Security Refresh template's App secrets are now `GATE_REFRESH_APP_ID` and `GATE_REFRESH_APP_PRIVATE_KEY`; 3.9.0-3.9.5 read names carrying one organization's prefix, and the comments named that organization's App and secret store. Bring your own GitHub App with `pull-requests: write`, installed on the repo, and set both secrets. Behavior is otherwise unchanged: without both secrets the mint step is skipped and `check-security-scan.py --refresh` warns on a push, exactly as before. A repo with Security Refresh installed re-runs `install-workflow.py --force` to re-copy the template (the doctor reports a differing copy until then), and a repo that had set the old names sets the new ones. No workflow, checker or detector script changed.
+
+Upgrading to 3.9.5 (installer, non-directory ancestor): `scripts/install-workflow.py` refused a symlink or a directory where a file must go before it wrote anything, but not a regular file where a directory must go (a file named `scripts`, `.github` or `.github/workflows`). The workflow landed, then the `mkdir` for the next destination crashed with a traceback and left a partial install. The same preflight (`_dest_problem`) now refuses an existing non-directory ancestor of every path the installer writes, before the first write, with `refusing to write <path>: <ancestor> exists and is not a directory`. Only the installer changed; the workflow, checker, detector and lane bytes are unchanged, so there is nothing to re-vendor in a repo that already installed cleanly. Re-vendor `.claude/skills/review-gate` (`aec install skill review-gate`) to get the installer.
+
+Upgrading to 3.9.4 (default branch names with a slash): the security lane (`scripts/check-security-scan.py`) and the doctor (`scripts/doctor-review-gate.py`) read `repos/<repo>/branches/<name>` with the branch name unencoded, which GitHub answers with a 404 when the name holds a slash (`release/v1`). On such a repo the lane failed closed on a dispatched Security Refresh re-scan, and the doctor reported the default branch unreadable. Both now percent-encode the whole name (`release%2Fv1`), as the Contents API reads already did (claude-skills#169). A default branch without a slash behaves as before. The workflow and detector bytes are unchanged; the lane script changed. Re-vendor `.claude/skills/review-gate` (`aec install skill review-gate`) and then run `aec run-script skill:review-gate install-workflow.py -- --force`: the workflow loads the lane from the repo's root `scripts/check-security-scan.py` on the default branch, so commit `scripts/` and merge it to the default branch, or a dispatched re-scan keeps the old 404.
+
+Upgrading to 3.9.3 (merge guard, appends fail closed): a command with `gh pr merge` that appends (`+=`) to `GH_REPO`, `GH_HOST`, `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`, `HOME`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` is now blocked in every form: bare prefix (`GH_HOST+=x gh pr merge …`), `export`/`declare -x`/`typeset`/`local`/`readonly`, `env NAME+=x`, an indexed `NAME[0]+=x`, and a nested `bash -c '…'` string. The append adds to a value inherited from the environment, which a static parse cannot know, and shells disagree on the form (Bash 5 and zsh append for a bare prefix and for `export`; macOS Bash 3.2 runs a bare prefix with only the suffix; `env` sets a variable literally named `NAME+`), so the guard no longer emulates any of them. 3.9.1 and 3.9.2 did, and each needed review rounds (`export TOKEN+=x; gh pr merge … -R ghe.example/o/r` and macOS Bash 3.2 `TOKEN+=x gh …` made the lookup authenticate differently from the merge). The block message says to assign the whole value with `=` on the merge command itself. A plain `NAME=value`, an append onto any other name, and an append with no merge in the command are unchanged. Only the merge guard changed; the workflow, checker and detector bytes are unchanged. Re-vendor `.claude/skills/review-gate` (`aec install skill review-gate`).
+
+Upgrading to 3.9.2 (merge guard, enterprise-token append; superseded by 3.9.3, which blocks the append instead): a bare `GH_ENTERPRISE_TOKEN+=suffix gh pr merge …` (and `GITHUB_ENTERPRISE_TOKEN`) runs gh with the inherited token plus the suffix, but 3.9.1 kept the inherited token alone for the gate's lookup, so the lookup authenticated differently from the merge and could block a valid enterprise merge (it failed safe; it never approved a wrong one). The lookup now gets exactly the token the merge will run with: the inherited value plus the suffix, an earlier assignment in the same command plus the suffix, and a dynamic suffix (`+=$T`) keeps the inherited token as `TOKEN=$T` does. `env NAME+=suffix` sets a literal variable `NAME+` and still leaves the token alone. A suffix with a tilde after a colon (`+=a:~`) is dynamic like a leading one, and text that spells `${TOKEN}` inside quotes is a literal, not an append. Only the merge guard changed; the workflow, checker and detector bytes are unchanged. Re-vendor `.claude/skills/review-gate` (`aec install skill review-gate`).
+
+Upgrading to 3.9.1 (merge guard, `NAME+=value` selectors): bash appends `NAME+=value` to the inherited value, and the guard read it as `value` alone. With `GH_REPO=danger-` inherited, `GH_REPO+=owner/repo gh pr merge 5` was gated as `owner/repo` while Bash 5 and zsh merged `danger-owner/repo`, so the gate could approve a merge into a different repository; `GH_HOST`, `GH_CONFIG_DIR`, `XDG_CONFIG_HOME` and `HOME` appends and the `env NAME+=value` form had the same flaw, and an appended `GH_ENTERPRISE_TOKEN` / `GITHUB_ENTERPRISE_TOKEN` reached the gate's lookup as the fragment alone. An append onto one of those names with no earlier assignment in the same command is now dynamic: the merge is blocked with the existing "dynamic `-R`/`--repo`/GH_REPO operand" or "dynamic GH_CONFIG_DIR/XDG_CONFIG_HOME/HOME/GH_HOST" message, so pass a literal value. An append onto an assignment in the same command (`GH_REPO=owner/ GH_REPO+=red`) still resolves exactly, and a token append is no longer copied into the lookup (the inherited token is kept). pr-merge-flow's `pr-guard.py` was checked: it blocks any mention of these names beside `gh pr merge`, so it needed no change (a regression now pins it). Re-vendor `.claude/skills/review-gate` (`aec install skill review-gate`); the workflow, checker and detector bytes are unchanged.
+
+Upgrading to 3.9.0 (Security Refresh nudge): the Security Refresh template mints a short-lived installation token of a GitHub App you create with `pull-requests: write`, installed on the repo (`actions/create-github-app-token`, pinned by sha, `pull-requests: write`, this repository only) on a push to the default branch and toggles the `review:refresh` label on each open non-draft PR with it, so every PR gets a fresh Review Gate run on the new `review-gate.yml` (check h) without a person pushing or reopening it. Events from the App's token start workflows; `GITHUB_TOKEN`'s do not, which is why the job's own token cannot do this. The step needs two Actions secrets, `GATE_REFRESH_APP_ID` (the App's id) and `GATE_REFRESH_APP_PRIVATE_KEY` (its private key), set at the repository or organization level (Actions rejects names that start with `GITHUB_`; 3.9.6 renamed them, see above). Without them the step is skipped and `check-security-scan.py --refresh` prints a warning on a push: behavior is exactly 3.8.3's. No secret reaches a PR's code: the token goes to the script by environment on push events only (default-branch code, nothing from a PR is checked out). Re-vendor with `install-workflow.py --force` and commit `scripts/` and the whole `.claude/skills/review-gate` directory; a repo with Security Refresh installed also re-copies the template. UNPROVEN until a live run on a repo that holds the secrets (a canary repo): that the App's label events start the gate and that the label add and removal are allowed with `pull-requests: write` alone; a refusal fails the refresh run and names the PR.
 
 Upgrading to 3.8.2: the merge guard (`merge-guard.py`) takes the directory a command runs in from `tool_input.workdir` (Codex `exec_command`) as well as `tool_input.dir_path` (Gemini), ahead of the session `cwd`. Before, a `gh pr merge` with no `-R` that Codex ran in another checkout was gate-checked against the session's repo. Re-vendor the skill (`aec install skill review-gate`) to pick it up; no workflow change.
 
@@ -143,7 +157,7 @@ gh api -X PUT "repos/<owner>/<repo>/rulesets/<id>" --input - <<'EOF'
 EOF
 ```
 
-Email_demo and Prevost already have `required_review_thread_resolution: true` (2026-10-17/18). Add **`Review Gate`** (the job display name / Checks API context — not the workflow file name alone) as a **required check** on those rulesets beside CI.
+Then add **`Review Gate`** (the job display name / Checks API context — not the workflow file name alone) as a **required check** on those rulesets beside CI.
 
 Doctor:
 
@@ -212,8 +226,8 @@ Loads `scripts/check-review-gate.py` from the repository **default branch** only
    local lane differs from the default branch's `scripts/check-security-scan.py`, its block says to re-vendor review-gate.
    Residuals: GitHub can delay or drop the daily run (36 h leaves 12 h of margin); after a default-branch change to
    `review-gate.yml`, every open PR's gate fails (h) until a person pushes, closes and reopens it, or toggles a label, because
-   Security Refresh can only re-run it (events from `GITHUB_TOKEN` start no workflow, and a dispatched gate's check lands on
-   the default-branch commit, not the PR head); a PR retargeted to another base waits for the daily refresh; a merge through the web UI skips the hook; a pass claim worded outside `## Review` and the labelled lines is not detected
+   Security Refresh's `GITHUB_TOKEN` can only re-run it (its events start no workflow, and a dispatched gate's check lands on
+   the default-branch commit, not the PR head); since 3.9.0 a repo holding the App secrets gets a label-toggle nudge on a push, and only a repo without them waits for a person; a PR retargeted to another base waits for the daily refresh; a merge through the web UI skips the hook; a pass claim worded outside `## Review` and the labelled lines is not detected
    (and is still not evidence); a default branch that moves after the scan changes the digest, which fails with
    "re-run Security Scan"; every job of `review-gate-security-scan.yml` counts as a scanner job, so the template keeps a single job;
    finding runs by `head_sha` assumes the `pull_request_target` run records the PR head, as provenance already does, and
@@ -245,7 +259,7 @@ The `pull_request_target` job's check run is on the PR **head**, in its run's ow
 
 Unresolved threads are **not** checked here — that is GitHub's `required_review_thread_resolution` on the ruleset (free, instant on resolve).
 
-Judgment/Jev triage is **out of scope** for v1 (still piloted in NevarMail per the 2026-10-16 enforcement plan).
+Judging whether a finding is valid is **out of scope** for v1: the gate checks that findings are answered, not whether they are right.
 
 ## Promotion guard order (main-via-staging)
 
@@ -260,9 +274,9 @@ untrusted code.
 
 ## Merge guard
 
-PreToolUse blocks `gh pr merge` (including `--auto`) when `check-review-gate.py` fails for that PR. **Required form for any compound shell command** (`&&`, `||`, `;`, newlines, subshells, `export`, …): `gh -R owner/repo pr merge <n>` (literal repo). The guard does **not** model cwd/`cd`/`export GH_REPO`/subshell interactions across segments — pass `-R` instead. A single-segment `gh pr merge <n>` in the tool cwd is still allowed. Override with `# review-gate-ok: <reason>` in the command only for Matt-approved escapes.
+PreToolUse blocks `gh pr merge` (including `--auto`) when `check-review-gate.py` fails for that PR. **Required form for any compound shell command** (`&&`, `||`, `;`, newlines, subshells, `export`, …): `gh -R owner/repo pr merge <n>` (literal repo). The guard does **not** model cwd/`cd`/`export GH_REPO`/subshell interactions across segments — pass `-R` instead. A selector on the merge itself (`GH_REPO=… gh pr merge`, `env GH_REPO=… gh …`, `GH_HOST=…`) is read into the lookup, and a literal `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN` overlay reaches the gate's `gh` calls too (3.8.3). A single-segment `gh pr merge <n>` in the tool cwd is still allowed. Override with `# review-gate-ok: <reason>` in the command only for escapes the repo owner approved.
 
-## Apply across nevar*
+## Apply across your repos
 
 1. `aec install skill review-gate` + `install-workflow.py` in each repo (or a small apply PR series).
 2. Doctor in CI or a weekly scheduled task; warn (do not hard-fail) until the first month of data.
@@ -270,9 +284,8 @@ PreToolUse blocks `gh pr merge` (including `--auto`) when `check-review-gate.py`
 
 ## Related
 
-- Loop behavior: skill `adversarial-review` / `~/.claude/references/pr-review-loop.md`
+- Loop behavior: skill `adversarial-review`
 - Base-sync discipline: skill `pr-merge-flow`
-- Plan of record: `email_demo/plans/2026-10-16-dev-environment-enforcement-plan.md` §6
 
 <!-- feedback-loop:begin -->
 ## Feedback

@@ -1,6 +1,6 @@
 ---
 name: "UI Audit"
-description: "Automated UI audit system for discovering routes, creating exploration tasks, and generating Playwright tests with Vibe-Kanban integration."
+description: "Automated UI audit system for discovering routes, creating exploration tasks, and generating Playwright tests. Supports multiple user types, auth detection, and ticket-driven workflow with Vibe-Kanban integration."
 tags: "["skill", "ui-audit", "testing", "playwright"]"
 ---
 
