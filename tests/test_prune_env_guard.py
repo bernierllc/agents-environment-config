@@ -101,6 +101,13 @@ def test_unique_ignored_envs_keep_the_worktree(fx: Fixture, n: int) -> None:
     assert "holds ignored .env files" in fx.run()
 
 
+def test_non_ascii_env_name_is_not_c_quoted_away(fx: Fixture) -> None:
+    # without ls-files -z git prints ".env.\303\251" in quotes, which names no file, so the guard saw nothing to keep
+    (fx.wt / ".env.é").write_text("SECRET=only-copy\n")
+    assert fx.verdict() == "keep"
+    assert "holds ignored .env files" in fx.run()
+
+
 def test_env_identical_to_primary_copy_is_removable(fx: Fixture) -> None:
     (fx.repo / ".env").write_text("SAME=1\n")
     (fx.wt / ".env").write_text("SAME=1\n")

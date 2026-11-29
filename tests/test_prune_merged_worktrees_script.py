@@ -487,7 +487,7 @@ def test_env_symlink_into_node_modules_keeps_its_target(env, target, git_state):
     age(wt)
     out = run(env)
     assert (wt / "node_modules" / "pkg" / "secrets.txt").read_text() == "TOKEN=only-copy\n", out
-    assert "a .env link points into it" in out
+    assert "a live .env link exists" in out
 
 
 def test_stripping_one_directory_does_not_unprotect_another(env):
@@ -510,13 +510,15 @@ def test_dangling_env_symlink_outside_node_modules_does_not_block_the_strip(env)
     assert not (wt / "node_modules").exists(), out
 
 
-def test_env_link_to_a_file_outside_node_modules_does_not_block_the_strip(env):
+def test_any_live_env_link_keeps_every_node_modules(env):
+    """Links are not resolved: a live one keeps node_modules even when it points elsewhere (a false keep costs disk)."""
     wt = add_worktree(env["repo"], "envout", push=False)
     (wt / "real.env").write_text("TOKEN=x\n")
     (wt / ".env").symlink_to(wt / "real.env")
     age(wt)
     out = run(env)
-    assert not (wt / "node_modules").exists() and (wt / "real.env").exists(), out
+    assert (wt / "node_modules" / "pkg" / "index.js").exists() and (wt / "real.env").exists(), out
+    assert "a live .env link exists" in out
 
 
 def failing_git(env: dict) -> None:
@@ -538,8 +540,8 @@ def test_a_failed_tracked_file_probe_never_authorizes_the_strip(env):
     assert "could not list tracked files" in out
 
 
-def test_a_live_env_link_the_resolvers_cannot_resolve_keeps_everything(env):
-    """A resolver failure is not proof of a dangling link: the target data must survive."""
+def test_failing_realpath_and_readlink_cannot_unprotect_a_live_env_link(env):
+    """The strip pass resolves nothing, so a broken resolver cannot read as "points elsewhere"."""
     wt = add_worktree(env["repo"], "noresolve", push=False)
     data = wt / "node_modules" / "pkg" / "data"
     data.write_text("TOKEN=only-copy\n")
@@ -551,4 +553,4 @@ def test_a_live_env_link_the_resolvers_cannot_resolve_keeps_everything(env):
         (bindir / tool).chmod(0o755)
     out = run(env)
     assert data.read_text() == "TOKEN=only-copy\n", out
-    assert "could not resolve a .env link" in out
+    assert "a live .env link exists" in out

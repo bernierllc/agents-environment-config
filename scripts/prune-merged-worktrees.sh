@@ -99,11 +99,12 @@ env_data_reason() { # worktree primary -> returns 0 and prints why when the tree
   # primary checkout's, a symlink out of the worktree, a symlink to a tracked file or a dangling symlink holds no
   # data of its own; a symlink to an ignored file inside the worktree does (deleting the tree deletes the target).
   # No `grep -q` at the end of a pipeline: under pipefail its early exit SIGPIPEs the writer and reads as "none".
-  local path="$1" repo="$2" ign rc wt f tgt
-  ign="$(git -C "$path" ls-files -o -i --exclude-standard)"; rc=$?
-  [ "$rc" -eq 0 ] || { echo "could not list ignored files (git ls-files exit $rc)"; return 0; }
+  local path="$1" repo="$2" wt f tgt
   wt="$(cd -P "$path" 2>/dev/null && pwd -P)" || { echo "could not resolve the worktree path"; return 0; }
-  while IFS= read -r f; do
+  # -z: without it git C-quotes non-ASCII names ("\303\251"), which then name no file. A failed git leaves one
+  # empty record (no real path is empty), so the loop sees it and keeps the tree.
+  while IFS= read -r -d '' f; do
+    [ -n "$f" ] || { echo "could not list ignored files (git ls-files failed)"; return 0; }
     case "/$f" in */.env*) ;; *) continue ;; esac
     if [ -L "$path/$f" ]; then
       [ -e "$path/$f" ] || continue
@@ -118,7 +119,7 @@ env_data_reason() { # worktree primary -> returns 0 and prints why when the tree
     else
       cmp -s "$path/$f" "$repo/$f" || { echo "holds ignored .env files"; return 0; }
     fi
-  done <<<"$ign"
+  done < <(git -C "$path" ls-files -z -o -i --exclude-standard 2>/dev/null || printf '\0')
   return 1
 }
 
@@ -141,17 +142,14 @@ remove_worktree() { # repo path branch reason
 
 # Stripping deletes node_modules, so it keeps one that could hold .env data. Plain find, no git inventory: a
 # `.env*` entry of any kind inside it (file, directory, link, tracked or not, any name) keeps it, and so does a
-# `.env*` symlink anywhere in the worktree that resolves to it or under it. The links are resolved once, before
-# anything is deleted, so stripping one directory cannot unprotect another. Unresolvable links hold no data.
-# A false keep only costs disk; a false strip loses data. Any find failure keeps the directory.
+# live `.env*` symlink anywhere in the worktree: the link may point into a node_modules, and not resolving it
+# means a failed resolver can never read as "points elsewhere". A dangling link holds no data. A false keep only
+# costs disk; a false strip loses data. Any find failure keeps the directory.
 strip_node_modules() { # path label
-  local nm kb tracked inside targets nmreal
-  targets="$(find "$1" -name '.env*' -type l -exec sh -c 'for l; do [ -e "$l" ] || continue; realpath "$l" 2>/dev/null || readlink -f "$l" 2>/dev/null || echo "?unresolved"; done; exit 0' _ {} + 2>/dev/null)" \
+  local nm kb tracked inside links
+  links="$(find "$1" -name '.env*' -type l -exec test -e {} \; -print -quit 2>/dev/null)" \
     || { echo "keep    node_modules of $1  ($2: could not scan for .env links)"; return 0; }
-  # a dangling link holds no data; a live link the resolvers cannot resolve is unknown, so nothing is stripped
-  case $'\n'"$targets"$'\n' in
-    *$'\n?unresolved\n'*) echo "keep    node_modules of $1  ($2: could not resolve a .env link)"; return 0 ;;
-  esac
+  [ -z "$links" ] || { echo "keep    node_modules of $1  ($2: a live .env link exists)"; return 0; }
   while IFS= read -r nm; do
     # only an ignored directory with nothing tracked inside it is regenerable
     git -C "$1" check-ignore -q "$nm" 2>/dev/null || continue
@@ -160,10 +158,6 @@ strip_node_modules() { # path label
     [ -z "$tracked" ] || continue
     inside="$(find "$nm" -name '.env*' -print -quit 2>&1)" || { echo "keep    $nm  ($2: could not scan for .env files)"; continue; }
     [ -z "$inside" ] || { echo "keep    $nm  ($2: holds a .env entry)"; continue; }
-    nmreal="$(cd -P "$nm" 2>/dev/null && pwd -P)" || { echo "keep    $nm  ($2: could not resolve its path)"; continue; }
-    case $'\n'"$targets"$'\n' in
-      *$'\n'"$nmreal"$'\n'*|*$'\n'"$nmreal"/*) echo "keep    $nm  ($2: a .env link points into it)"; continue ;;
-    esac
     # a repo cloned or linked inside (git dependency, local checkout) can hold uncommitted work or its own .env
     if find "$nm" -name .git -print -quit 2>/dev/null | grep -q .; then echo "keep    $nm  ($2: holds a git checkout)"; continue; fi
     kb="$(du -sk "$nm" 2>/dev/null | cut -f1)"
