@@ -452,3 +452,52 @@ def test_low_disk_prune_does_not_run_cleanup_when_it_is_already_running_under_it
                            capture_output=True, text=True, timeout=60)
         assert r.returncode == 0, r.stderr
     assert marker.read_text() == "guard=1\n"  # run once (not under the guard), marked for the nested call
+
+
+def test_ignored_env_file_inside_node_modules_is_not_stripped(env):
+    wt = add_worktree(env["repo"], "envdep", push=False)
+    (wt / "node_modules" / "pkg" / ".env").write_text("TOKEN=only-copy\n")
+    age(wt)
+    out = run(env)
+    assert (wt / "node_modules" / "pkg" / ".env").read_text() == "TOKEN=only-copy\n", out
+    assert "holds ignored .env files" in out
+
+
+def test_env_symlink_pointing_into_node_modules_keeps_its_target(env):
+    wt = add_worktree(env["repo"], "envlink", push=False)
+    (wt / "node_modules" / "pkg" / "secrets.txt").write_text("TOKEN=only-copy\n")
+    (wt / ".env").symlink_to(wt / "node_modules" / "pkg" / "secrets.txt")
+    age(wt)
+    out = run(env)
+    assert (wt / "node_modules" / "pkg" / "secrets.txt").read_text() == "TOKEN=only-copy\n", out
+    assert "holds ignored .env files" in out
+
+
+def test_dangling_env_symlink_does_not_block_the_strip(env):
+    wt = add_worktree(env["repo"], "envdangle", push=False)
+    (wt / ".env").symlink_to(wt / "nowhere")
+    age(wt)
+    out = run(env)
+    assert not (wt / "node_modules").exists(), out
+
+
+def failing_git(env: dict, *, when: str) -> None:
+    """Put a `git` first on PATH that exits 1 for ls-files calls matching `when` ('tracked' or 'ignored')."""
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    real = subprocess.run(["which", "git"], check=True, capture_output=True, text=True).stdout.strip()
+    test = '[ "$has_o" = 0 ]' if when == "tracked" else '[ "$has_o" = 1 ]'
+    (bindir / "git").write_text(
+        f'#!/bin/bash\nls=0; has_o=0\nfor a in "$@"; do [ "$a" = ls-files ] && ls=1; [ "$a" = -o ] && has_o=1; done\n'
+        f'if [ "$ls" = 1 ] && {test}; then exit 1; fi\nexec {real} "$@"\n'
+    )
+    (bindir / "git").chmod(0o755)
+
+
+@pytest.mark.parametrize("when,why", [("tracked", "could not list tracked files"), ("ignored", "could not list ignored files")])
+def test_a_failed_git_probe_never_authorizes_the_strip(env, when, why):
+    wt = add_worktree(env["repo"], f"probe-{when}", push=False)
+    age(wt)
+    failing_git(env, when=when)
+    out = run(env)
+    assert (wt / "node_modules" / "pkg" / "index.js").exists(), out
+    assert why in out
