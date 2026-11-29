@@ -101,13 +101,17 @@ env_data_reason() { # worktree primary -> returns 0 and prints why when the tree
   # No `grep -q` at the end of a pipeline: under pipefail its early exit SIGPIPEs the writer and reads as "none".
   local path="$1" repo="$2" wt f tgt
   wt="$(cd -P "$path" 2>/dev/null && pwd -P)" || { echo "could not resolve the worktree path"; return 0; }
-  # -z: without it git C-quotes non-ASCII names ("\303\251"), which then name no file. A failed git leaves one
-  # empty record (no real path is empty), so the loop sees it and keeps the tree.
+  # -z: without it git C-quotes non-ASCII names ("\303\251"), which then name no file. A failed git appends two
+  # NULs: the first can only end a half-written name, the second is an empty record (no real path is empty)
+  # that the loop sees and keeps the tree on.
   while IFS= read -r -d '' f; do
     [ -n "$f" ] || { echo "could not list ignored files (git ls-files failed)"; return 0; }
     case "/$f" in */.env*) ;; *) continue ;; esac
     if [ -L "$path/$f" ]; then
-      [ -e "$path/$f" ] || continue
+      # a target behind a directory we cannot search also tests "missing" (and realpath then returns a path that
+      # looks outside the worktree), so a link that does not fully resolve is unknown and keeps the tree; a
+      # truly dangling one costs disk, nothing more
+      [ -e "$path/$f" ] || { echo "holds ignored .env files"; return 0; }
       tgt="$(realpath "$path/$f" 2>/dev/null || readlink -f "$path/$f" 2>/dev/null)"
       case "$tgt" in
         "") echo "holds ignored .env files"; return 0 ;;
@@ -119,7 +123,7 @@ env_data_reason() { # worktree primary -> returns 0 and prints why when the tree
     else
       cmp -s "$path/$f" "$repo/$f" || { echo "holds ignored .env files"; return 0; }
     fi
-  done < <(git -C "$path" ls-files -z -o -i --exclude-standard 2>/dev/null || printf '\0')
+  done < <(git -C "$path" ls-files -z -o -i --exclude-standard 2>/dev/null || printf '\0\0')
   return 1
 }
 
@@ -142,14 +146,14 @@ remove_worktree() { # repo path branch reason
 
 # Stripping deletes node_modules, so it keeps one that could hold .env data. Plain find, no git inventory: a
 # `.env*` entry of any kind inside it (file, directory, link, tracked or not, any name) keeps it, and so does a
-# live `.env*` symlink anywhere in the worktree: the link may point into a node_modules, and not resolving it
-# means a failed resolver can never read as "points elsewhere". A dangling link holds no data. A false keep only
-# costs disk; a false strip loses data. Any find failure keeps the directory.
+# `.env*` symlink anywhere in the worktree, live or not: it may point into a node_modules, and `test -e` is false
+# for a target behind a directory we cannot search, so "dangling" is not provable. A false keep only costs disk;
+# a false strip loses data. Any find failure keeps the directory.
 strip_node_modules() { # path label
   local nm kb tracked inside links
-  links="$(find "$1" -name '.env*' -type l -exec test -e {} \; -print -quit 2>/dev/null)" \
+  links="$(find "$1" -name '.env*' -type l -print -quit 2>/dev/null)" \
     || { echo "keep    node_modules of $1  ($2: could not scan for .env links)"; return 0; }
-  [ -z "$links" ] || { echo "keep    node_modules of $1  ($2: a live .env link exists)"; return 0; }
+  [ -z "$links" ] || { echo "keep    node_modules of $1  ($2: a .env link exists)"; return 0; }
   while IFS= read -r nm; do
     # only an ignored directory with nothing tracked inside it is regenerable
     git -C "$1" check-ignore -q "$nm" 2>/dev/null || continue

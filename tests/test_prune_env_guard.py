@@ -172,9 +172,38 @@ def test_symlink_to_target_outside_worktree_is_removable(fx: Fixture) -> None:
     assert fx.verdict() == "would"
 
 
-def test_dangling_symlink_is_removable(fx: Fixture) -> None:
+def test_dangling_symlink_keeps_the_worktree(fx: Fixture) -> None:
+    # not provably dangling (see the unsearchable-directory test below), so it fails closed
     (fx.wt / ".env").symlink_to("does-not-exist")
-    assert fx.verdict() == "would"
+    assert fx.verdict() == "keep"
+
+
+def test_symlink_through_an_unsearchable_directory_back_into_the_worktree_keeps(fx: Fixture) -> None:
+    (fx.wt / "only-copy").write_text("PRECIOUS=1\n")
+    gate = fx.wt.parent / "ext" / "gate"
+    gate.mkdir(parents=True)
+    (gate / "target").symlink_to(fx.wt / "only-copy")
+    (fx.wt / ".env").symlink_to(gate / "target")
+    gate.chmod(0)  # `test -e` and realpath now fail although the data is live
+    try:
+        assert fx.verdict() == "keep"
+    finally:
+        gate.chmod(0o755)
+
+
+def test_git_ls_files_failure_after_a_half_written_name_keeps_the_worktree(fx: Fixture) -> None:
+    """The failure sentinel must not be swallowed as the end of an unfinished name."""
+    real_git = shutil.which("git")
+    assert real_git
+    shim = fx.bindir / "git"
+    shim.write_text(
+        "#!/bin/bash\n"
+        'for a in "$@"; do [ "$a" = ls-files ] && { printf "unrelated"; exit 128; }; done\n'
+        f'exec "{real_git}" "$@"\n'
+    )
+    shim.chmod(0o755)
+    _unique_envs(fx.wt, 1)
+    assert fx.verdict() == "keep"
 
 
 def test_git_ls_files_failure_keeps_the_worktree(fx: Fixture) -> None:

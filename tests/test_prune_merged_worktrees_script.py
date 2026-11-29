@@ -487,7 +487,7 @@ def test_env_symlink_into_node_modules_keeps_its_target(env, target, git_state):
     age(wt)
     out = run(env)
     assert (wt / "node_modules" / "pkg" / "secrets.txt").read_text() == "TOKEN=only-copy\n", out
-    assert "a live .env link exists" in out
+    assert "a .env link exists" in out
 
 
 def test_stripping_one_directory_does_not_unprotect_another(env):
@@ -502,23 +502,42 @@ def test_stripping_one_directory_does_not_unprotect_another(env):
     assert (wt / "packages" / "b" / "node_modules" / "data").read_text() == "TOKEN=only-copy\n", out
 
 
-def test_dangling_env_symlink_outside_node_modules_does_not_block_the_strip(env):
+def test_dangling_env_symlink_keeps_node_modules(env):
+    """`test -e` is false for a target behind an unsearchable directory, so dangling is not provable."""
     wt = add_worktree(env["repo"], "envdangle", push=False)
     (wt / ".env").symlink_to(wt / "nowhere")
     age(wt)
     out = run(env)
-    assert not (wt / "node_modules").exists(), out
+    assert (wt / "node_modules" / "pkg" / "index.js").exists(), out
+    assert "a .env link exists" in out
 
 
-def test_any_live_env_link_keeps_every_node_modules(env):
-    """Links are not resolved: a live one keeps node_modules even when it points elsewhere (a false keep costs disk)."""
+def test_env_link_through_an_unsearchable_directory_keeps_its_target(env, tmp_path):
+    wt = add_worktree(env["repo"], "envgate", push=False)
+    data = wt / "node_modules" / "pkg" / "data"
+    data.write_text("TOKEN=only-copy\n")
+    gate = tmp_path / "ext" / "gate"
+    gate.mkdir(parents=True)
+    (gate / "target").symlink_to(data)
+    (wt / ".env").symlink_to(gate / "target")
+    age(wt)
+    gate.chmod(0)
+    try:
+        out = run(env)
+    finally:
+        gate.chmod(0o755)
+    assert data.read_text() == "TOKEN=only-copy\n", out
+
+
+def test_any_env_link_keeps_every_node_modules(env):
+    """Links are not resolved: any one keeps node_modules even when it points elsewhere (a false keep costs disk)."""
     wt = add_worktree(env["repo"], "envout", push=False)
     (wt / "real.env").write_text("TOKEN=x\n")
     (wt / ".env").symlink_to(wt / "real.env")
     age(wt)
     out = run(env)
     assert (wt / "node_modules" / "pkg" / "index.js").exists() and (wt / "real.env").exists(), out
-    assert "a live .env link exists" in out
+    assert "a .env link exists" in out
 
 
 def failing_git(env: dict) -> None:
@@ -553,4 +572,4 @@ def test_failing_realpath_and_readlink_cannot_unprotect_a_live_env_link(env):
         (bindir / tool).chmod(0o755)
     out = run(env)
     assert data.read_text() == "TOKEN=only-copy\n", out
-    assert "a live .env link exists" in out
+    assert "a .env link exists" in out
