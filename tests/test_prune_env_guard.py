@@ -168,6 +168,13 @@ def test_primary_copy_inside_a_sibling_worktree_is_not_an_independent_copy(fx: F
     assert (a / ".env.d" / "config").read_text() == "SAME=1\n"  # a survives: its only other copy was in b
 
 
+def test_primary_env_that_is_the_same_file_is_not_an_independent_copy(fx: Fixture) -> None:
+    # a hard link stands in for a bind mount: same device and inode, different paths, no symlink anywhere
+    (fx.wt / ".env").write_text("PRECIOUS=1\n")
+    os.link(fx.wt / ".env", fx.repo / ".env")
+    assert fx.verdict() == "keep"
+
+
 def test_primary_copy_inside_a_plain_nested_checkout_is_not_an_independent_copy(fx: Fixture) -> None:
     # no links at all: worktree b lives at primary/.env.d/wt, so a's "primary copy" is b's file, and b is pruned too
     shas = {}

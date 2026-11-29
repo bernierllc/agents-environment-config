@@ -113,6 +113,9 @@ independent_copy() { # worktree primary relpath -> 0 only when the primary holds
     [ -n "$d" ] && [ ! -e "$d/.git" ] && [ ! -L "$d/.git" ] || return 1
     d="${d%/*}"
   done
+  # Same file reached through any alias (a bind mount, a hard link) is not a second copy: -ef compares device and
+  # inode, which a path walk cannot see through a mount.
+  [ ! "$path/$f" -ef "$repo/$f" ] || return 1
   cmp -s "$path/$f" "$repo/$f"
 }
 
