@@ -64,3 +64,54 @@ def test_preserved_description_survives_repeated_generation(tmp_path):
 
     parsed, _ = sync.parse_frontmatter(target.read_text(encoding="utf-8"))
     assert parsed["description"] == desc
+
+
+def test_preserved_name_with_quotes_survives_repeated_generation(tmp_path):
+    """Every preserved scalar is re-serialised, not only the description."""
+    source = tmp_path / "agent.md"
+    source.write_text("---\nname: demo\n---\n\nBody.\n", encoding="utf-8")
+    target = tmp_path / "demo.md"
+    name = 'say "hi"'
+    target.write_text(
+        f'---\nname: {json.dumps(name)}\ndescription: "d"\ntags: ["agent"]\n---\n\nOld.\n',
+        encoding="utf-8",
+    )
+
+    for _ in range(3):
+        assert sync.generate_cursor_command(source, target, "agent")
+
+    parsed, _ = sync.parse_frontmatter(target.read_text(encoding="utf-8"))
+    assert parsed["name"] == name
+
+
+def test_empty_source_description_propagates_to_existing_mirror(tmp_path):
+    source = tmp_path / "SKILL.md"
+    source.write_text('---\nname: demo\ndescription: ""\n---\n\nBody.\n', encoding="utf-8")
+    target = tmp_path / "demo.md"
+    target.write_text(
+        '---\nname: "demo"\ndescription: "stale"\ntags: ["skill"]\n---\n\nOld.\n',
+        encoding="utf-8",
+    )
+
+    assert sync.generate_cursor_command(source, target, "skill")
+
+    parsed, _ = sync.parse_frontmatter(target.read_text(encoding="utf-8"))
+    assert parsed["description"] == ""
+
+
+def test_legacy_quoted_list_tags_are_repaired_to_a_list(tmp_path):
+    """Older runs wrote `tags: "["skill"]"` (a string); it must come back as a list."""
+    source = tmp_path / "SKILL.md"
+    source.write_text("---\nname: demo\ndescription: d\n---\n\nBody.\n", encoding="utf-8")
+    target = tmp_path / "demo.md"
+    target.write_text(
+        '---\nname: "demo"\ndescription: "d"\ntags: "["skill", "demo"]"\n---\n\nOld.\n',
+        encoding="utf-8",
+    )
+
+    for _ in range(2):
+        assert sync.generate_cursor_command(source, target, "skill")
+
+    parsed, _ = sync.parse_frontmatter(target.read_text(encoding="utf-8"))
+    assert parsed["tags"] == ["skill", "demo"]
+    assert 'tags: ["skill", "demo"]' in target.read_text(encoding="utf-8")

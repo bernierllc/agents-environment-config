@@ -165,7 +165,10 @@ def _parse_frontmatter_value(raw: str):
             return json.loads(raw)  # we emit JSON string literals; decode the escapes
         except ValueError:
             pass  # legacy hand-written or unescaped value: fall through to plain stripping
-    return raw.strip('"').strip("'")
+    plain = raw.strip('"').strip("'")
+    if plain.startswith("[") and plain.endswith("]"):
+        return _parse_frontmatter_value(plain)  # legacy `tags: "["skill"]"`: repair to a list
+    return plain
 
 
 def parse_frontmatter(content: str) -> Tuple[Optional[Dict], str]:
@@ -236,16 +239,12 @@ def generate_cursor_command(source_path: Path, target_path: Path, content_type: 
             # always follows the source so a revendored skill cannot keep stale
             # (e.g. removed maintainer-specific) applicability text.
             source_frontmatter, _ = parse_frontmatter(source_content)
-            if source_frontmatter and source_frontmatter.get("description"):
+            if source_frontmatter and "description" in source_frontmatter:
                 existing_frontmatter["description"] = source_frontmatter["description"]
             frontmatter_lines = ["---"]
             for key, value in existing_frontmatter.items():
-                if isinstance(value, list):
-                    frontmatter_lines.append(f'{key}: {json.dumps(value)}')
-                elif key == "description":
-                    frontmatter_lines.append(f'{key}: {json.dumps(value, ensure_ascii=False)}')
-                else:
-                    frontmatter_lines.append(f'{key}: "{value}"')
+                # JSON literals match the reader above, so values round-trip unchanged
+                frontmatter_lines.append(f'{key}: {json.dumps(value, ensure_ascii=False)}')
             frontmatter_lines.append("---\n")
             frontmatter = "\n".join(frontmatter_lines)
         else:
