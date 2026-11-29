@@ -160,6 +160,11 @@ def _parse_frontmatter_value(raw: str):
             if part:
                 items.append(part)
         return items
+    if len(raw) >= 2 and raw.startswith('"') and raw.endswith('"'):
+        try:
+            return json.loads(raw)  # we emit JSON string literals; decode the escapes
+        except ValueError:
+            pass  # legacy hand-written or unescaped value: fall through to plain stripping
     return raw.strip('"').strip("'")
 
 
@@ -181,7 +186,13 @@ def parse_frontmatter(content: str) -> Tuple[Optional[Dict], str]:
         for line in parts[1].strip().split("\n"):
             if ":" in line:
                 key, value = line.split(":", 1)
-                frontmatter[key.strip()] = _parse_frontmatter_value(value)
+                key = key.strip()
+                parsed = _parse_frontmatter_value(value)
+                # Older runs wrote `tags: "["skill"]"`, a string; tags are always a list, so
+                # repair it here, where the key is known. No other field is reinterpreted.
+                if key == "tags" and isinstance(parsed, str) and parsed.startswith("[") and parsed.endswith("]"):
+                    parsed = _parse_frontmatter_value(parsed)
+                frontmatter[key] = parsed
 
         return frontmatter, parts[2]
     except Exception as e:
@@ -227,13 +238,16 @@ def generate_cursor_command(source_path: Path, target_path: Path, content_type: 
         
         # Generate new content
         if existing_frontmatter:
-            # Preserve existing frontmatter
+            # Preserve existing frontmatter (name, tags), but the description
+            # always follows the source so a revendored skill cannot keep stale
+            # (e.g. removed maintainer-specific) applicability text.
+            source_frontmatter, _ = parse_frontmatter(source_content)
+            if source_frontmatter and "description" in source_frontmatter:
+                existing_frontmatter["description"] = source_frontmatter["description"]
             frontmatter_lines = ["---"]
             for key, value in existing_frontmatter.items():
-                if isinstance(value, list):
-                    frontmatter_lines.append(f'{key}: {json.dumps(value)}')
-                else:
-                    frontmatter_lines.append(f'{key}: "{value}"')
+                # JSON literals match the reader above, so values round-trip unchanged
+                frontmatter_lines.append(f'{key}: {json.dumps(value, ensure_ascii=False)}')
             frontmatter_lines.append("---\n")
             frontmatter = "\n".join(frontmatter_lines)
         else:
