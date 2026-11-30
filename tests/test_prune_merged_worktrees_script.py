@@ -743,7 +743,7 @@ def test_branch_that_no_scanned_repo_has_is_rejected(env, tmp_path):
 
 
 def test_tilde_path_is_rejected_because_nothing_expands_it(env, tmp_path):
-    assert_rejected_before_any_removal(env, tmp_path, "~/projects/app/.worktrees/would-go")
+    assert_rejected_before_any_removal(env, tmp_path, "~/my-checkout/app/.worktrees/would-go")
 
 
 def test_one_bad_line_rejects_the_whole_file_even_beside_good_ones(env, tmp_path):
@@ -763,6 +763,31 @@ def test_every_supported_entry_form_still_resolves(env, tmp_path):
     lines = [f"{held[0]}  # reason one", "form-branch # reason two", str(link / ".worktrees" / "form-link")]
     out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, *lines)))
     assert all(wt.exists() for wt in held), out
+
+
+def test_existing_directory_that_is_not_a_worktree_root_is_rejected(env, tmp_path):
+    plain = tmp_path / "plain-dir"
+    plain.mkdir()
+    assert_rejected_before_any_removal(env, tmp_path, str(plain))
+
+
+def test_directory_inside_a_checkout_is_not_a_worktree_root_and_is_rejected(env, tmp_path):
+    assert_rejected_before_any_removal(env, tmp_path, str(env["repo"] / ".worktrees"))
+
+
+def test_hold_reached_through_a_symlink_in_a_worktree_removed_earlier_still_holds(env, tmp_path):
+    # the alias lives in a worktree the run removes first, so it is gone by the time the held worktree is reached
+    removable = add_worktree(env["repo"], "a-removable", push=False)
+    held = merged_worktree(env, "z-held")
+    (removable / "hold-link").symlink_to(held)
+    git(removable, "add", ".")
+    git(removable, "commit", "-qm", "alias")
+    with env["merged"].open("a") as f:
+        f.write(f"a-removable {git(removable, 'rev-parse', 'HEAD')}\n")
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(removable / "hold-link"))))
+    assert not removable.exists(), out  # the precondition: the alias really did go first
+    assert held.exists() and (held / "node_modules").exists(), out
+    assert "z-held" in git(env["repo"], "branch", "--list", "z-held")
 
 
 def add_submodule(env, tmp_path: Path, path: str) -> Path:

@@ -49,7 +49,7 @@ if [ "$FREE_BEFORE" -lt "$LOW_DISK_GB" ]; then
 fi
 echo "== $(date '+%F %T') prune-merged-worktrees (DRY_RUN=$DRY_RUN, ROOT=$ROOT, free=${FREE_BEFORE}G, low_disk=$LOW, idle=${PRUNE_IDLE_HOURS}h, strip=${STRIP_IDLE_DAYS}d)"
 
-# Holds: three lines per candidate, the hold-file line number, the entry, then its reason (a path may hold any byte
+# Holds: three lines per candidate from the parser (four once validate_holds adds the entry's real path): the hold-file line number, the entry, then its reason (a path may hold any byte
 # but newline, so no in-line separator is safe). A hold file that was asked for and cannot be read must not read as "no holds":
 # the caller meant something to survive, so nothing runs (exit 2) rather than guess.
 HOLD_ENTRIES=""
@@ -95,13 +95,14 @@ held_reason() {
   phys="$(physical "$path")"
   while IFS= read -r _; do
     IFS= read -r entry
-    IFS= read -r reason || reason="" # the last reason may be empty, and $(...) strips its newline
+    IFS= read -r reason || reason=""
+    IFS= read -r ephys || ephys="" # the entry's real path, resolved once by validate_holds before anything was removed
     [ -n "$entry" ] || continue
     hit=0
     if [ -n "$branch" ] && [ "$entry" = "$branch" ]; then hit=1
     elif [ "$entry" = "$path" ]; then hit=1
-    elif [ "${entry#/}" != "$entry" ] && [ -n "$phys" ]; then # absolute entry: compare real paths, so a symlinked root still matches
-      ephys="$(physical "$entry")"; [ "$ephys" = "$phys" ] && hit=1
+    elif [ -n "$ephys" ] && [ -n "$phys" ]; then # absolute entry: compare real paths, so a symlinked root still matches
+      [ "$ephys" = "$phys" ] && hit=1
     fi
     [ "$hit" = 1 ] || continue
     echo "${reason:-listed in the hold file}"; return 0
@@ -124,18 +125,28 @@ known_branches() {
 # A hold that cannot be matched must not read as "not held": the caller meant something to survive. So every hold-file
 # line has to name something this script can resolve, or the run stops (exit 2) before any removal or strip.
 # Supported forms, taken literally (no variable, tilde or command expansion, no relative path):
-#   - an absolute path that resolves (symlinks followed) to an existing directory;
+#   - an absolute path that resolves (symlinks followed) to the root of a git worktree;
 #   - the name of a local branch that exists in a repo the scan visits.
 # A line passes when any of its candidates (see the parser above) resolves.
 validate_holds() {
   [ -n "$HOLD_ENTRIES" ] || return 0
-  local n e known all="" ok="" bad=0
+  local n e r p top known all="" ok="" bad=0 resolved=""
   known="$(known_branches)"
   while IFS= read -r n; do
-    IFS= read -r e; IFS= read -r _
+    IFS= read -r e; IFS= read -r r || r=""
     case " $all " in *" $n "*) ;; *) all="$all $n" ;; esac
+    p=""
+    [ -n "$e" ] && [ "${e#/}" != "$e" ] && p="$(physical "$e")"
+    # An existing directory that is not a worktree root (a mistyped path, a parent folder) can never match a worktree, so it is no hold.
+    if [ -n "$p" ]; then
+      top="$(git -C "$p" rev-parse --show-toplevel 2>/dev/null)"
+      { [ -n "$top" ] && [ "$(physical "$top")" = "$p" ]; } || p=""
+    fi
+    # Keep the real path now: an entry reached through a symlink inside a worktree this run removes would resolve to
+    # nothing later and the worktree it named would read as unheld.
+    resolved="$resolved$n"$'\n'"$e"$'\n'"$r"$'\n'"$p"$'\n'
     case " $ok " in *" $n "*) continue ;; esac
-    if [ -n "$e" ] && { grep -qxF -- "$e" <<<"$known" || { [ "${e#/}" != "$e" ] && [ -n "$(physical "$e")" ]; }; }; then
+    if [ -n "$e" ] && { [ -n "$p" ] || grep -qxF -- "$e" <<<"$known"; }; then
       ok="$ok $n"
     fi
   done <<<"$HOLD_ENTRIES"
@@ -145,6 +156,7 @@ validate_holds() {
     bad=1
   done
   [ "$bad" = 0 ] || exit 2
+  HOLD_ENTRIES="$resolved"
 }
 validate_holds
 
