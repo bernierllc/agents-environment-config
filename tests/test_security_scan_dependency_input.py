@@ -152,19 +152,23 @@ def _unaudited_installers(workflows):
 
     The audited install is pinned as exact text rather than discovered inside shell, so there is no
     parser to bypass. Reported: any other mention of a package tool (in a script, an env value, a
-    `with` input), any setting on the audited step beyond its name and run, and any step or job
+    `with` input), any `defaults` block (it can move the audited step's shell or working directory),
+    any setting on the audited step beyond its name and run, and any step or job
     that runs code this test cannot read (a local action, a reusable workflow, a remote action
     outside the GitHub-owned `actions/` namespace).
     """
     found = []
     for workflow, document in workflows.items():
-        for key in ("env", "defaults"):
-            if _mentions_package_tool(document.get(key, "")):
-                found.append(f"{workflow}: top-level {key}")
+        if _mentions_package_tool(document.get("env", "")):
+            found.append(f"{workflow}: top-level env")
+        if "defaults" in document:  # run.shell / run.working-directory reach the audited step
+            found.append(f"{workflow}: top-level defaults")
         for name, job in document["jobs"].items():
             if "uses" in job:
                 found.append(f"{workflow}:{name}: reusable workflow {job['uses']}")
-            for key in ("env", "defaults", "container", "services"):
+            if "defaults" in job:
+                found.append(f"{workflow}:{name}: job defaults")
+            for key in ("env", "container", "services"):
                 if _mentions_package_tool(job.get(key, "")):
                     found.append(f"{workflow}:{name}: job {key}")
             for step in job.get("steps", []):
@@ -211,6 +215,12 @@ def test_the_audited_step_may_carry_nothing_but_its_name_and_script():
     for extra in ({"env": {"PIP_REQUIREMENT": "extra.txt"}}, {"shell": "bash"}, {"working-directory": "sub"}):
         workflow[INSTALL_STEP[0]]["jobs"][INSTALL_STEP[1]]["steps"][0] = {"name": name, "run": "echo hi", **extra}
         assert _unaudited_installers(workflow), extra
+    workflow[INSTALL_STEP[0]]["jobs"][INSTALL_STEP[1]]["steps"][0] = {"name": name, "run": "echo hi"}
+    defaults = {"run": {"working-directory": "alternate"}}
+    for scope in (workflow[INSTALL_STEP[0]], workflow[INSTALL_STEP[0]]["jobs"][INSTALL_STEP[1]]):
+        scope["defaults"] = defaults
+        assert _unaudited_installers(workflow), scope
+        del scope["defaults"]
 
 
 def test_ci_installs_only_through_the_audited_step_with_the_pins_as_constraints():
