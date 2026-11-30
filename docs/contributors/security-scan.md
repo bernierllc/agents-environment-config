@@ -30,7 +30,10 @@ An exception in `.github/security-scan/exceptions.json` has exactly these six no
 
 osv-scanner cannot prove a requirements file fully read, so every changed dependency file also yields a `not-covered` finding, which each pin file excepts until the plan for osv include resolution lands.
 
-Exceptions cover only the findings present when the lane was installed. A workflow file with none listed, such as `.github/workflows/version-bump.yml` (zizmor `artipacked` and `unpinned-uses`, seen in the preflight), fails the scan on the first pull request that changes it. That author fixes the findings in the same pull request (pin the actions, set `persist-credentials: false`) or adds dated exceptions with an owner.
+Exceptions cover only the findings present when the lane was installed. A workflow file with none listed, such as `.github/workflows/version-bump.yml` (zizmor reports `artipacked` and `unpinned-uses` there today), fails the scan on the first pull request that changes it. That author has two ways out:
+
+- Fix the findings in the same pull request: pin the actions by commit SHA, and set `persist-credentials: false` on checkout. In `version-bump.yml` the tag push relies on checkout's persisted credentials, so the same change must give that push explicit authentication.
+- Or add dated exceptions with an owner. Exceptions are read from the default branch (see above), so they do not unblock the pull request that adds them: land them on the default branch first, in their own pull request promoted through staging, then re-run the blocked pull request's scan.
 
 ## Emergency: the scan blocks every pull request
 
