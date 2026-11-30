@@ -14,7 +14,6 @@ or a Dependabot bump followed by a re-pin.
 """
 import importlib.metadata
 import importlib.util
-import re
 import shlex
 import sys
 from pathlib import Path
@@ -106,7 +105,7 @@ def test_ci_matrix_is_a_plain_python_version_list_covered_by_pin_files():
 
 
 MATRIX_PYTHON = "${{ matrix.python-version }}"
-COMMAND_SEPARATORS = {";", "&&", "||", "|", "&"}
+PUNCTUATION = set(";()<>|&")  # the characters shlex lexes as operators with punctuation_chars=True
 PIP_NAMES = ("pip", "pip3")
 BOOTSTRAP = (["--upgrade", "pip"], ["-U", "pip"])
 WORKFLOWS = {
@@ -115,24 +114,36 @@ WORKFLOWS = {
 
 
 def _installs_in(line):
-    if not re.search(r"\bpip3?\b", line):  # other scripts may hold quoting shlex cannot lex
-        return []
     lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
+    try:
+        words = [*lexer]
+    except ValueError as error:
+        # A line shlex cannot lex (heredoc prose, an apostrophe) is fine unless it could be pip.
+        assert "pip" not in line, f"cannot lex a line that mentions pip ({error}); extend this guard: {line!r}"
+        return []
     installs, command = [], []
-    for word in [*lexer, ";"]:
-        if word not in COMMAND_SEPARATORS:
+    for word in [*words, ";"]:
+        # shortcut: a quoted ";" or "&&" lexes the same as the operator, so it splits the command;
+        # that only hides an argument from a pip install the workflow author wrote on purpose.
+        if not set(word) <= PUNCTUATION:  # an operator run such as ";(" or "&&" ends the command
             command.append(word)
             continue
         if any(Path(w).name in PIP_NAMES for w in command):
-            if command[:1] and Path(command[0]).name in PIP_NAMES and command[1:2] == ["install"]:
+            if Path(command[0]).name in PIP_NAMES and command[1:2] == ["install"]:
                 installs.append(command[2:])
-            elif command[0].startswith("python") and command[1:3] == ["-m", "pip"] and command[3:4] == ["install"]:
+            elif Path(command[0]).name.startswith("python") and command[1:3] == ["-m", "pip"] and command[3:4] == ["install"]:
                 installs.append(command[4:])
             else:
                 raise AssertionError(f"pip used in a shape this guard does not parse; extend it: {command}")
         command = []
     return installs
+
+
+def _check_matrix_is_literal(where, matrix):
+    # `matrix: ${{ fromJSON(...) }}` is a string only the runner can evaluate.
+    assert isinstance(matrix, dict), f"{where}: matrix is not a literal mapping ({matrix!r}); extend this test"
+    return matrix
 
 
 def _pip_installs(script, version):
@@ -170,6 +181,19 @@ def test_pip_installs_reads_arguments_not_comments_or_continuations():
     ]
 
 
+def test_pip_installs_sees_through_quoting_and_grouped_operators():
+    # Each of these is an install the constraint test must be able to reject: a quoted executable
+    # name is still pip, and `;(` or `)` ends a command like `;` does instead of folding into it.
+    assert _pip_installs('p""ip install requests', "3.9") == [["requests"]]
+    assert _pip_installs("pip install -e . ;(pip install requests)", "3.9") == [["-e", "."], ["requests"]]
+    assert _pip_installs("(pip install a) && (pip install b)", "3.9") == [["a"], ["b"]]
+
+
+def test_ci_guard_rejects_a_matrix_it_cannot_evaluate():
+    with pytest.raises(AssertionError, match="literal mapping"):
+        _check_matrix_is_literal("test", "${{ fromJSON(needs.plan.outputs.matrix) }}")
+
+
 @pytest.mark.parametrize(
     "script",
     [
@@ -178,6 +202,7 @@ def test_pip_installs_reads_arguments_not_comments_or_continuations():
         "pip --disable-pip-version-check install requests",
         "if true; then pip install requests; fi",
         "echo pip install nothing",
+        "cat <<EOF\npip isn't needed\nEOF",
     ],
 )
 def test_pip_installs_refuses_shapes_it_cannot_read(script):
@@ -196,7 +221,8 @@ def test_ci_installs_with_the_pin_file_as_a_constraint_on_every_matrix_python():
     for workflow, document in WORKFLOWS.items():
         for name, job in document["jobs"].items():
             where = f"{workflow}:{name}"
-            versions = {str(v) for v in job.get("strategy", {}).get("matrix", {}).get("python-version", [])}
+            matrix = _check_matrix_is_literal(where, job.get("strategy", {}).get("matrix", {}))
+            versions = {str(v) for v in matrix.get("python-version", [])}
             for version in sorted(versions) or [""]:
                 installs = [
                     args
