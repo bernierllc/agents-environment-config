@@ -771,3 +771,47 @@ def test_submodule_one_level_deep_is_scanned_once(env, tmp_path):
     merged(env, wt, "once")
     out = run(env, DRY_RUN="1")
     assert out.count(f"would   {wt}") == 1, out
+
+
+# --- review round 1 (PR #210): nested checkouts, parser failure, trailing blanks ---
+
+
+@pytest.mark.parametrize("by", ["path", "branch"])
+def test_hold_on_a_nested_worktree_survives_the_outer_worktrees_strip(env, tmp_path, by):
+    outer = add_worktree(env["repo"], "outer", push=False)
+    nested = outer / "nested"
+    git(env["repo"], "worktree", "add", "-q", "-b", "inner", str(nested), "main")
+    (nested / "node_modules" / "pkg").mkdir(parents=True)
+    (nested / "node_modules" / "pkg" / "index.js").write_text("x")
+    age(outer)
+    age(nested)
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(nested) if by == "path" else "inner")))
+    assert (nested / "node_modules" / "pkg" / "index.js").exists(), out
+    assert not (outer / "node_modules").exists(), out  # the outer worktree itself is not held: its own strip still runs
+
+
+def test_a_failing_hold_parser_fails_closed(env, tmp_path):
+    held = merged_worktree(env, "parse-fail")
+    real_awk = subprocess.run(["bash", "-c", "command -v awk"], capture_output=True, text=True, check=True).stdout.strip()
+    bin_dir = tmp_path / "failing-awk"
+    bin_dir.mkdir()
+    # fails only for the hold parser (the one program that strips a trailing carriage return)
+    (bin_dir / "awk").write_text(f'#!/bin/bash\ncase "$*" in *\'\\r$/\'*) exit 2;; esac\nexec {real_awk} "$@"\n')
+    (bin_dir / "awk").chmod(0o755)
+    r = run_raw(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "parse-fail")), PATH=f"{bin_dir}:{env['env']['PATH']}")
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert held.exists() and "parse-fail" in git(env["repo"], "branch", "--list", "parse-fail")
+
+
+def test_hold_matches_a_worktree_directory_that_ends_in_a_space(env, tmp_path):
+    repo = env["repo"]
+    wt = repo / ".worktrees" / "spaced "
+    git(repo, "worktree", "add", "-q", "-b", "spaced", str(wt), "main")
+    (wt / "spaced.txt").write_text("x")
+    git(wt, "add", ".")
+    git(wt, "commit", "-qm", "spaced")
+    git(wt, "push", "-q", "origin", "HEAD:refs/heads/spaced")
+    git(repo, "fetch", "-q", "origin")
+    env["merged"].write_text(f"spaced {git(wt, 'rev-parse', 'HEAD')}\n")
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(wt))))
+    assert wt.exists() and "spaced" in git(repo, "branch", "--list", "spaced"), out

@@ -51,12 +51,18 @@ echo "== $(date '+%F %T') prune-merged-worktrees (DRY_RUN=$DRY_RUN, ROOT=$ROOT, 
 # the caller meant something to survive, so nothing runs (exit 2) rather than guess.
 HOLD_ENTRIES=""
 if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
-  if [ -f "$PRUNE_HOLD_FILE" ] && [ -r "$PRUNE_HOLD_FILE" ] && hold_raw="$(cat -- "$PRUNE_HOLD_FILE" 2>/dev/null)"; then
-    HOLD_ENTRIES="$(awk '{ line=$0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line)
+  # Each step is in the condition: a failed read or parse must reach the else branch, never leave an empty list.
+  # An entry is also kept with its trailing blanks untrimmed (a directory name may end in a space): the extra
+  # variant can only hold more, never less.
+  if [ -f "$PRUNE_HOLD_FILE" ] && [ -r "$PRUNE_HOLD_FILE" ] && hold_raw="$(cat -- "$PRUNE_HOLD_FILE" 2>/dev/null)" \
+    && HOLD_ENTRIES="$(awk '{ line=$0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line)
         if (line == "" || line ~ /^#/) next
         reason = ""
         if (match(line, /[ \t]#/)) { reason = substr(line, RSTART + 1); sub(/^#[ \t]*/, "", reason); line = substr(line, 1, RSTART - 1) }
-        sub(/[ \t]+$/, "", line); if (line != "") print line "\t" reason }' <<<"$hold_raw")"
+        raw = line; sub(/[ \t]+$/, "", line)
+        if (line != "") print line "\t" reason
+        if (raw != line && line != "") print raw "\t" reason }' <<<"$hold_raw")"; then
+    :
   else
     echo "hold file $PRUNE_HOLD_FILE is missing or unreadable: removing and stripping nothing"
     exit 2
@@ -213,11 +219,18 @@ remove_worktree() { # repo path branch reason
 # for a target behind a directory we cannot search, so "dangling" is not provable. A false keep only costs disk;
 # a false strip loses data. Any find failure keeps the directory.
 strip_node_modules() { # path label
-  local nm kb tracked inside links
+  local nm kb tracked inside links d nested
   links="$(find "$1" -name '.env*' -type l -print -quit 2>/dev/null)" \
     || { echo "keep    node_modules of $1  ($2: could not scan for .env links)"; return 0; }
   [ -z "$links" ] || { echo "keep    node_modules of $1  ($2: a .env link exists)"; return 0; }
   while IFS= read -r nm; do
+    # a node_modules inside another checkout (a nested worktree, clone or submodule) belongs to that checkout: its
+    # own pass strips it, and its own hold protects it. Stripping it from here would bypass that hold.
+    d="$nm"; nested=0
+    while d="${d%/*}"; [ -n "$d" ] && [ "$d" != "$1" ]; do
+      if [ -e "$d/.git" ] || [ -L "$d/.git" ]; then nested=1; break; fi
+    done
+    [ "$nested" = 0 ] || continue
     # only an ignored directory with nothing tracked inside it is regenerable
     git -C "$1" check-ignore -q "$nm" 2>/dev/null || continue
     # a failed probe must not read as "nothing tracked": keep the directory and say why
