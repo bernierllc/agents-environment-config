@@ -818,6 +818,45 @@ def test_hold_matches_a_worktree_directory_that_ends_in_a_space(env, tmp_path, s
     assert wt.exists() and "spaced" in git(repo, "branch", "--list", "spaced"), out
 
 
+def _pushed_worktree(env, rel: str, branch: str) -> Path:
+    repo = env["repo"]
+    wt = repo / ".worktrees" / rel
+    git(repo, "worktree", "add", "-q", "-b", branch, str(wt), "main")
+    (wt / f"{branch}.txt").write_text("x")
+    git(wt, "add", ".")
+    git(wt, "commit", "-qm", branch)
+    git(wt, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+    git(repo, "fetch", "-q", "origin")
+    with env["merged"].open("a") as f:
+        f.write(f"{branch} {git(wt, 'rev-parse', 'HEAD')}\n")
+    return wt
+
+
+def test_hold_matches_a_worktree_directory_that_ends_in_a_carriage_return(env, tmp_path):
+    wt = _pushed_worktree(env, "cr\r", "crlf")
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, f"{wt}")))
+    assert wt.exists() and "crlf" in git(env["repo"], "branch", "--list", "crlf"), out
+
+
+def test_a_crlf_hold_file_still_holds(env, tmp_path):
+    wt = _pushed_worktree(env, "plain", "plain")
+    f = tmp_path / "crlf-holds.txt"
+    f.write_bytes(f"# header\r\n{wt}  # watched\r\n".encode())
+    out = run(env, PRUNE_HOLD_FILE=str(f))
+    assert wt.exists() and "watched" in out, out
+
+
+def test_a_worktree_path_with_newlines_cannot_forge_a_second_pass_over_a_held_branch(env, tmp_path):
+    # `git worktree list --porcelain` lines would split this path into a decoy record naming the victim's path
+    victim = _pushed_worktree(env, "victim", "victim")
+    decoy = _pushed_worktree(env, "victim\n\nextra", "decoy")
+    # aged, so a forged record for the victim's path with no branch would pass the idle-pushed removal proof
+    age(victim)
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "victim")))
+    assert victim.exists() and "victim" in git(env["repo"], "branch", "--list", "victim"), out
+    assert not decoy.exists(), out  # the newline path is itself a normal, removable worktree
+
+
 def test_a_worktree_directory_whose_name_contains_a_tab_is_pruned_without_a_hold(env):
     # control for the hold tests below: the script must see such a worktree at all, or they pass for nothing
     repo = env["repo"]

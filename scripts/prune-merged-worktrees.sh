@@ -56,22 +56,27 @@ if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
   # Where an entry ends is ambiguous: a path may contain " #" or end in blanks, and blanks before an inline
   # "# reason" cannot be told apart from the entry's own. So the parser guesses nothing: the whole line is a
   # candidate, and so is every split at a blank-then-"#", each with every prefix of its trailing blank run. The
-  # extra candidates can only hold more, never less.
+  # extra candidates can only hold more, never less. A trailing CR is the same: a CRLF file's line ending or the
+  # last byte of a directory name, so the raw and the CR-stripped line are both walked.
   if [ -f "$PRUNE_HOLD_FILE" ] && [ -r "$PRUNE_HOLD_FILE" ] && hold_raw="$(cat -- "$PRUNE_HOLD_FILE" 2>/dev/null)" \
     && HOLD_ENTRIES="$(awk 'function emit(e, reason,   base, tail, j) {
           base = e; sub(/[ \t]+$/, "", base); if (base == "") return
           tail = substr(e, length(base) + 1)
           for (j = 0; j <= length(tail); j++) print base substr(tail, 1, j) "\n" reason }
-        { line = $0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line)
-        if (line == "" || line ~ /^#/) next
-        emit(line, "")
-        rest = line; off = 0
-        while (match(rest, /[ \t]#/)) {
-          pos = off + RSTART
-          reason = substr(line, pos + 1); sub(/^#[ \t]*/, "", reason)
-          emit(substr(line, 1, pos - 1), reason)
-          off = pos; rest = substr(line, off + 1)
-        } }' <<<"$hold_raw")"; then
+        function walk(line,   rest, off, pos, reason) {
+          emit(line, "")
+          rest = line; off = 0
+          while (match(rest, /[ \t]#/)) {
+            pos = off + RSTART
+            reason = substr(line, pos + 1); sub(/^#[ \t]*/, "", reason)
+            emit(substr(line, 1, pos - 1), reason)
+            off = pos; rest = substr(line, off + 1)
+          } }
+        { line = $0; sub(/^[ \t]+/, "", line)
+        crlf = line; sub(/\r$/, "", crlf)
+        if (crlf == "" || crlf ~ /^#/) next
+        walk(line)
+        if (crlf != line) walk(crlf) }' <<<"$hold_raw")"; then
     :
   else
     echo "hold file $PRUNE_HOLD_FILE is missing or unreadable: removing and stripping nothing"
@@ -214,7 +219,7 @@ tree_clean() { # fails closed: a failing git status (corrupt index, dubious owne
 }
 
 remove_worktree() { # repo path branch reason
-  local kb mb; kb="$(du -sk "$2" 2>/dev/null | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
+  local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
   if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
   if git -C "$1" worktree remove "$2"; then
     [ -n "$3" ] && git -C "$1" branch -D "$3" >/dev/null 2>&1
@@ -251,7 +256,7 @@ strip_node_modules() { # path label
     [ -z "$inside" ] || { echo "keep    $nm  ($2: holds a .env entry)"; continue; }
     # a repo cloned or linked inside (git dependency, local checkout) can hold uncommitted work or its own .env
     if find "$nm" -name .git -print -quit 2>/dev/null | grep -q .; then echo "keep    $nm  ($2: holds a git checkout)"; continue; fi
-    kb="$(du -sk "$nm" 2>/dev/null | cut -f1)"
+    kb="$(du -sk "$nm" 2>/dev/null | head -n1 | cut -f1)"
     if [ "$DRY_RUN" = 1 ]; then echo "would strip $nm  ($2, $(( ${kb:-0} / 1024 ))M)"; continue; fi
     rm -rf "$nm" && echo "stripped $nm  ($2, $(( ${kb:-0} / 1024 ))M)"
   done < <(find "$1" -maxdepth 3 -name node_modules -type d -prune 2>/dev/null)
@@ -292,14 +297,21 @@ scan_repo() { # main checkout of a repo or submodule
     done < <(git -C "$repo" remote)
   fi
 
-  # one "branch<TAB>path" line per linked worktree (the first record, the main checkout, is skipped:
+  # NUL-delimited "branch, path" pairs per linked worktree (the first record, the main checkout, is skipped:
   # its path is the physical one and may not equal $repo when $ROOT is reached through a symlink); branch is empty when HEAD is detached.
-  # Branch first: a ref name cannot contain a tab, a path can, so the path is everything after the first tab.
-  git -C "$repo" worktree list --porcelain \
-    | awk '/^worktree /{w=substr($0,10); b=""} /^branch /{b=substr($0,8); sub("^refs/heads/","",b)}
-           /^$/{if (w!="" && n++) print b "\t" w; w=""} END{if (w!="" && n) print b "\t" w}' \
-    | while IFS= read -r rec; do
-        branch="${rec%%$'\t'*}"; path="${rec#*$'\t'}"
+  # A path may hold any byte but NUL, newlines and tabs included, so no line-based parse is safe: `-z` records are
+  # NUL-terminated fields and an empty field ends a record.
+  git -C "$repo" worktree list --porcelain -z \
+      | { w=""; b=""; n=0
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              "worktree "*) w="${f#worktree }"; b="" ;;
+              "branch "*) b="${f#branch }"; b="${b#refs/heads/}" ;;
+              "") if [ -n "$w" ] && [ $((n++)) -gt 0 ]; then printf '%s\0%s\0' "$b" "$w"; fi; w="" ;;
+            esac
+          done
+          if [ -n "$w" ] && [ $((n++)) -gt 0 ]; then printf '%s\0%s\0' "$b" "$w"; fi; } \
+    | while IFS= read -r -d '' branch && IFS= read -r -d '' path; do
         [ -d "$path" ] || continue
         label="${branch:-detached}"
         # a hold outranks everything below: no removal, no branch deletion, no node_modules stripping
