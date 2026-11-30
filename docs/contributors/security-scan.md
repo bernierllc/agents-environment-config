@@ -34,7 +34,7 @@ osv-scanner cannot prove a requirements file fully read, so every changed depend
 
 If the lane breaks scanning globally, the pull request that removes `review-gate-security-scan.yml` also fails the required `Review Gate`, and the rulesets have no bypass actors. A repo admin recovers in this order:
 
-1. Open the repo's Settings, Rules, Rulesets. For each ruleset that requires `Review Gate` on the base branch of the removal pull request, open it and remove `Review Gate` from Require status checks, then save.
+1. Open the repo's Settings, Rules, Rulesets. In every ruleset that requires `Review Gate` for a branch the recovery touches, open it and remove `Review Gate` from Require status checks, then save. The removal pull request and the promotion that carries it to the default branch are judged by different rulesets, so relax both (for example staging and main) before starting.
 2. Merge the pull request that deletes `.github/workflows/review-gate-security-scan.yml` from the default branch. That pull request must also drop the scan-workflow assertion in `tests/test_security_scan_lane_install.py`, which reads the installed workflow unconditionally and would otherwise fail CI, and it reaches the default branch through the usual promotion path. The lane is off from that merge.
-3. Restore `Review Gate` in each ruleset you changed, the same day, and save. Confirm with `gh api repos/<owner>/<repo>/rulesets/<id>` that its `required_status_checks` list contains `Review Gate` again.
+3. Restore `Review Gate` in every ruleset you changed, the same day, and save. Confirm with `gh api repos/<owner>/<repo>/rulesets/<id>` that its `required_status_checks` list contains `Review Gate` again.
 4. Fix the cause on a branch, then re-add the workflow through a normal pull request.
