@@ -47,7 +47,8 @@ if [ "$FREE_BEFORE" -lt "$LOW_DISK_GB" ]; then
 fi
 echo "== $(date '+%F %T') prune-merged-worktrees (DRY_RUN=$DRY_RUN, ROOT=$ROOT, free=${FREE_BEFORE}G, low_disk=$LOW, idle=${PRUNE_IDLE_HOURS}h, strip=${STRIP_IDLE_DAYS}d)"
 
-# Holds: "entry<TAB>reason" lines. A hold file that was asked for and cannot be read must not read as "no holds":
+# Holds: two lines per candidate, the entry then its reason (a path may hold any byte but newline, so no
+# in-line separator is safe). A hold file that was asked for and cannot be read must not read as "no holds":
 # the caller meant something to survive, so nothing runs (exit 2) rather than guess.
 HOLD_ENTRIES=""
 if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
@@ -60,7 +61,7 @@ if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
     && HOLD_ENTRIES="$(awk 'function emit(e, reason,   base, tail, j) {
           base = e; sub(/[ \t]+$/, "", base); if (base == "") return
           tail = substr(e, length(base) + 1)
-          for (j = 0; j <= length(tail); j++) print base substr(tail, 1, j) "\t" reason }
+          for (j = 0; j <= length(tail); j++) print base substr(tail, 1, j) "\n" reason }
         { line = $0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line)
         if (line == "" || line ~ /^#/) next
         emit(line, "")
@@ -85,7 +86,8 @@ held_reason() {
   [ -n "$HOLD_ENTRIES" ] || return 1
   local path="$1" branch="$2" phys entry reason ephys hit
   phys="$(physical "$path")"
-  while IFS=$'\t' read -r entry reason; do
+  while IFS= read -r entry; do
+    IFS= read -r reason || reason="" # the last reason may be empty, and $(...) strips its newline
     [ -n "$entry" ] || continue
     hit=0
     if [ -n "$branch" ] && [ "$entry" = "$branch" ]; then hit=1
@@ -290,12 +292,14 @@ scan_repo() { # main checkout of a repo or submodule
     done < <(git -C "$repo" remote)
   fi
 
-  # one "path<TAB>branch" line per linked worktree (the first record, the main checkout, is skipped:
-  # its path is the physical one and may not equal $repo when $ROOT is reached through a symlink); branch is empty when HEAD is detached
+  # one "branch<TAB>path" line per linked worktree (the first record, the main checkout, is skipped:
+  # its path is the physical one and may not equal $repo when $ROOT is reached through a symlink); branch is empty when HEAD is detached.
+  # Branch first: a ref name cannot contain a tab, a path can, so the path is everything after the first tab.
   git -C "$repo" worktree list --porcelain \
     | awk '/^worktree /{w=substr($0,10); b=""} /^branch /{b=substr($0,8); sub("^refs/heads/","",b)}
-           /^$/{if (w!="" && n++) print w "\t" b; w=""} END{if (w!="" && n) print w "\t" b}' \
-    | while IFS=$'\t' read -r path branch; do
+           /^$/{if (w!="" && n++) print b "\t" w; w=""} END{if (w!="" && n) print b "\t" w}' \
+    | while IFS= read -r rec; do
+        branch="${rec%%$'\t'*}"; path="${rec#*$'\t'}"
         [ -d "$path" ] || continue
         label="${branch:-detached}"
         # a hold outranks everything below: no removal, no branch deletion, no node_modules stripping

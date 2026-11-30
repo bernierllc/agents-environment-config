@@ -818,6 +818,38 @@ def test_hold_matches_a_worktree_directory_that_ends_in_a_space(env, tmp_path, s
     assert wt.exists() and "spaced" in git(repo, "branch", "--list", "spaced"), out
 
 
+def test_a_worktree_directory_whose_name_contains_a_tab_is_pruned_without_a_hold(env):
+    # control for the hold tests below: the script must see such a worktree at all, or they pass for nothing
+    repo = env["repo"]
+    wt = repo / ".worktrees" / "tab\tdir"
+    git(repo, "worktree", "add", "-q", "-b", "tabbed", str(wt), "main")
+    (wt / "tabbed.txt").write_text("x")
+    git(wt, "add", ".")
+    git(wt, "commit", "-qm", "tabbed")
+    git(wt, "push", "-q", "origin", "HEAD:refs/heads/tabbed")
+    git(repo, "fetch", "-q", "origin")
+    env["merged"].write_text(f"tabbed {git(wt, 'rev-parse', 'HEAD')}\n")
+    out = run(env)
+    assert not wt.exists() and "tabbed" not in git(repo, "branch", "--list", "tabbed"), out
+
+
+@pytest.mark.parametrize("suffix", ["", "  # watched"], ids=["bare", "with-reason"])
+def test_hold_matches_a_worktree_directory_whose_name_contains_a_tab(env, tmp_path, suffix):
+    repo = env["repo"]
+    wt = repo / ".worktrees" / "tab\tdir"
+    git(repo, "worktree", "add", "-q", "-b", "tabbed", str(wt), "main")
+    (wt / "tabbed.txt").write_text("x")
+    git(wt, "add", ".")
+    git(wt, "commit", "-qm", "tabbed")
+    git(wt, "push", "-q", "origin", "HEAD:refs/heads/tabbed")
+    git(repo, "fetch", "-q", "origin")
+    env["merged"].write_text(f"tabbed {git(wt, 'rev-parse', 'HEAD')}\n")
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, f"{wt}{suffix}")))
+    assert wt.exists() and "tabbed" in git(repo, "branch", "--list", "tabbed"), out
+    if suffix:
+        assert "watched" in out, out
+
+
 @pytest.mark.parametrize("suffix", ["", "  # watched", "\t# watched"], ids=["bare", "with-reason", "tab-reason"])
 def test_hold_matches_a_worktree_directory_whose_name_contains_a_hash(env, tmp_path, suffix):
     repo = env["repo"]
