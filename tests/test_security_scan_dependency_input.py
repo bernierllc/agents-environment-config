@@ -14,7 +14,7 @@ or a Dependabot bump followed by a re-pin.
 """
 import importlib.metadata
 import importlib.util
-import shlex
+import re
 import sys
 from pathlib import Path
 
@@ -105,144 +105,97 @@ def test_ci_matrix_is_a_plain_python_version_list_covered_by_pin_files():
 
 
 MATRIX_PYTHON = "${{ matrix.python-version }}"
-PUNCTUATION = set(";()<>|&")  # the characters shlex lexes as operators with punctuation_chars=True
-PIP_NAMES = ("pip", "pip3")
-BOOTSTRAP = (["--upgrade", "pip"], ["-U", "pip"])
+INSTALL_STEP = ("ci.yml", "test", "Install dependencies")
+# Anything that could install or steer Python packages. Outside INSTALL_STEP none of it may appear.
+PACKAGE_TOOL = re.compile(r"\b(pip3?(\.[0-9]+)?|pipx|uv|poetry|conda|PIP_[A-Z_]+)\b", re.IGNORECASE)
 WORKFLOWS = {
-    path.name: yaml.safe_load(path.read_text()) for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+    path.name: yaml.safe_load(path.read_text())
+    for path in sorted((ROOT / ".github" / "workflows").iterdir())
+    if path.suffix in (".yml", ".yaml")
 }
 
 
-def _installs_in(line):
-    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    try:
-        words = [*lexer]
-    except ValueError as error:
-        # A line shlex cannot lex (heredoc prose, an apostrophe) is fine unless it could be pip.
-        assert "pip" not in line, f"cannot lex a line that mentions pip ({error}); extend this guard: {line!r}"
-        return []
-    installs, command = [], []
-    for word in [*words, ";"]:
-        # shortcut: a quoted ";" or "&&" lexes the same as the operator, so it splits the command;
-        # that only hides an argument from a pip install the workflow author wrote on purpose.
-        if not set(word) <= PUNCTUATION:  # an operator run such as ";(" or "&&" ends the command
-            command.append(word)
-            continue
-        if any(Path(w).name in PIP_NAMES for w in command):
-            if Path(command[0]).name in PIP_NAMES and command[1:2] == ["install"]:
-                installs.append(command[2:])
-            elif Path(command[0]).name.startswith("python") and command[1:3] == ["-m", "pip"] and command[3:4] == ["install"]:
-                installs.append(command[4:])
-            else:
-                raise AssertionError(f"pip used in a shape this guard does not parse; extend it: {command}")
-        command = []
-    return installs
+def _commands(script):
+    """The commands of a run script: continuations joined, comments and blank lines dropped."""
+    joined = re.sub(r"\\\n\s*", " ", script)
+    lines = [" ".join(line.split()) for line in joined.splitlines()]
+    return [line for line in lines if line and not line.startswith("#")]
 
 
-def _check_matrix_is_literal(where, matrix):
-    # `matrix: ${{ fromJSON(...) }}` is a string only the runner can evaluate.
-    assert isinstance(matrix, dict), f"{where}: matrix is not a literal mapping ({matrix!r}); extend this test"
-    return matrix
-
-
-def _pip_installs(script, version):
-    """Argument lists of every `pip install` a workflow run script executes for one matrix Python.
-
-    Shell-lexed, so a flag inside a comment or a quoted string is not an argument, and backslash
-    continuations are joined. Anything the guard cannot read with confidence fails loudly instead
-    of passing: a comment ending in a backslash (the shell ends the comment at the newline, a
-    naive join would not), and pip behind a prefix (`env X=1 pip`, `if ...; then pip`) or with
-    options before `install`.
-    """
-    installs, pending = [], ""
-    for raw in script.replace(MATRIX_PYTHON, version).splitlines():
-        line = pending + raw
-        pending = ""
-        if raw.endswith("\\"):
-            assert "#" not in raw, f"a comment ending in a backslash hides the next line: {raw!r}"
-            pending = line[:-1] + " "
-        else:
-            installs += _installs_in(line)
-    return installs + _installs_in(pending)
-
-
-def test_pip_installs_reads_arguments_not_comments_or_continuations():
-    script = (
-        'python -m pip install --upgrade pip && pip install -c a.txt \\\n'
-        '  --build-constraint a.txt -e ".[dev]" # pip install -c ignored.txt\n'
-        "# pip install --upgrade pytest\n"
-        "pip3 install requests\n"
-    )
-    assert _pip_installs(script, "3.9") == [
-        ["--upgrade", "pip"],
-        ["-c", "a.txt", "--build-constraint", "a.txt", "-e", ".[dev]"],
-        ["requests"],
+def _expected_install_commands(version):
+    pin = PIN_FILES[version]
+    return [
+        "python -m pip install --upgrade pip",
+        f'pip install -c {pin} --build-constraint {pin} -e ".[{",".join(EXTRAS)}]"',
     ]
 
 
-def test_pip_installs_sees_through_quoting_and_grouped_operators():
-    # Each of these is an install the constraint test must be able to reject: a quoted executable
-    # name is still pip, and `;(` or `)` ends a command like `;` does instead of folding into it.
-    assert _pip_installs('p""ip install requests', "3.9") == [["requests"]]
-    assert _pip_installs("pip install -e . ;(pip install requests)", "3.9") == [["-e", "."], ["requests"]]
-    assert _pip_installs("(pip install a) && (pip install b)", "3.9") == [["a"], ["b"]]
+def _unaudited_installers(workflows):
+    """Where a workflow could install Python packages without going through INSTALL_STEP.
+
+    The audited install is pinned as exact text rather than discovered inside shell, so there is no
+    parser to bypass: any other mention of a package tool, any PIP_* setting, and any step or job
+    that runs code this test cannot read (a local action or reusable workflow) is reported.
+    """
+    found = []
+    for workflow, document in workflows.items():
+        for key in ("env", "defaults"):
+            if PACKAGE_TOOL.search(repr(document.get(key, ""))):
+                found.append(f"{workflow}: top-level {key}")
+        for name, job in document["jobs"].items():
+            if "uses" in job:
+                found.append(f"{workflow}:{name}: reusable workflow {job['uses']}")
+            for key in ("env", "defaults", "container", "services"):
+                if PACKAGE_TOOL.search(repr(job.get(key, ""))):
+                    found.append(f"{workflow}:{name}: job {key}")
+            for step in job.get("steps", []):
+                where = f"{workflow}:{name}:{step.get('name', step.get('uses', '?'))}"
+                if str(step.get("uses", "")).startswith("./"):
+                    found.append(f"{where}: local action {step['uses']}")
+                if (workflow, name, step.get("name")) != INSTALL_STEP and PACKAGE_TOOL.search(repr(step)):
+                    found.append(f"{where}: mentions a package tool")
+    return found
 
 
-def test_ci_guard_rejects_a_matrix_it_cannot_evaluate():
-    with pytest.raises(AssertionError, match="literal mapping"):
-        _check_matrix_is_literal("test", "${{ fromJSON(needs.plan.outputs.matrix) }}")
+def test_unaudited_installers_are_found_in_any_shape():
+    base = {"jobs": {"test": {"steps": [{"name": "x", "run": "echo hi"}]}}}
+    assert _unaudited_installers({"a.yml": base}) == []
+    for step in (
+        {"name": "x", "run": "pip3.12 install requests"},
+        {"name": "x", "run": "python -m pip install -r extra.txt"},
+        {"name": "x", "run": "uv pip install requests"},
+        {"name": "x", "run": "bash scripts/install.sh", "env": {"PIP_INDEX_URL": "https://example.invalid"}},
+        {"name": "x", "uses": "./.github/actions/install-extra"},
+    ):
+        assert _unaudited_installers({"a.yml": {"jobs": {"test": {"steps": [step]}}}}), step
+    assert _unaudited_installers({"a.yml": {"jobs": {"test": {"uses": "./.github/workflows/x.yml"}}}})
+    assert _unaudited_installers({"a.yml": {"env": {"PIP_CONSTRAINT": ""}, "jobs": {}}})
 
 
-@pytest.mark.parametrize(
-    "script",
-    [
-        "pip install -e . # note \\\npip install requests",
-        "env X=1 pip install requests",
-        "pip --disable-pip-version-check install requests",
-        "if true; then pip install requests; fi",
-        "echo pip install nothing",
-        "cat <<EOF\npip isn't needed\nEOF",
-    ],
-)
-def test_pip_installs_refuses_shapes_it_cannot_read(script):
-    with pytest.raises(AssertionError):
-        _pip_installs(script, "3.9")
-
-
-def test_ci_installs_with_the_pin_file_as_a_constraint_on_every_matrix_python():
+def test_ci_installs_only_through_the_audited_step_with_the_pins_as_constraints():
     # Without -c the pins are only an audited snapshot: CI would resolve fresh versions from
     # pyproject ranges and the lane could report `passed` on a set CI never installs. -c does not
     # reach pip's isolated build environment (setuptools, setuptools-scm run there), so the same
-    # file must also be passed as --build-constraint. Every install in every workflow is held to
-    # this; only the `--upgrade pip` bootstrap is exempt (pip is the installer, not a project
-    # dependency). An install in a job without a Python matrix has no pin file to name, so it fails.
-    checked = 0
-    for workflow, document in WORKFLOWS.items():
-        for name, job in document["jobs"].items():
-            where = f"{workflow}:{name}"
-            matrix = _check_matrix_is_literal(where, job.get("strategy", {}).get("matrix", {}))
-            versions = {str(v) for v in matrix.get("python-version", [])}
-            for version in sorted(versions) or [""]:
-                installs = [
-                    args
-                    for step in job.get("steps", [])
-                    for args in _pip_installs(step.get("run", ""), version)
-                    if args not in BOOTSTRAP
-                ]
-                if not versions:
-                    assert not installs, f"{where}: pip install in a job with no python matrix has no pin file"
-                    continue
-                pin = PIN_FILES[version]
-                assert (ROOT / pin).is_file(), f"{where}: no pin file {pin}"
-                assert any("-e" in args for args in installs), f"{where} py{version}: no `pip install -e` step"
-                for args in installs:
-                    for flag in ("-c", "--build-constraint"):
-                        assert [flag, pin] in [args[i : i + 2] for i in range(len(args))], (
-                            f"{where} py{version}: `pip install {' '.join(args)}` lacks `{flag} {pin}`"
-                        )
-                checked += 1
-    assert checked, "no CI job with a python-version matrix installs the package"
+    # file is also passed as --build-constraint. The install step is pinned as exact text for every
+    # matrix Python, and nothing else in any workflow may install packages (see _unaudited_installers).
+    workflow, job_name, step_name = INSTALL_STEP
+    job = WORKFLOWS[workflow]["jobs"][job_name]
+    assert job["strategy"]["matrix"]["python-version"], "no python-version matrix"
+    steps = [step for step in job["steps"] if step.get("name") == step_name]
+    assert len(steps) == 1, f"{workflow}:{job_name} needs exactly one step named {step_name!r}"
+    for version, pin in PIN_FILES.items():
+        assert (ROOT / pin).is_file(), f"no pin file {pin}"
+        script = steps[0]["run"].replace(MATRIX_PYTHON, version)
+        assert _commands(script) == _expected_install_commands(version), (
+            f"{step_name}: install must be exactly {_expected_install_commands(version)} (change this test "
+            "together with the step, keeping -c and --build-constraint on the pin file)"
+        )
+    assert not _unaudited_installers(WORKFLOWS)
+
+
+def test_install_commands_ignore_comments_and_join_continuations():
+    script = "# pip install nothing\npython -m pip install --upgrade pip\n\npip install -c a \\\n  --build-constraint a\n"
+    assert _commands(script) == ["python -m pip install --upgrade pip", "pip install -c a --build-constraint a"]
 
 
 def test_pins_name_exactly_the_packages_ci_installs():
