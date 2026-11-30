@@ -130,46 +130,87 @@ def _expected_install_commands(version):
     ]
 
 
+def _strings(node):
+    """Every key and scalar in a parsed YAML value, one per string (never a repr, which hides newlines)."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield from _strings(key)
+            yield from _strings(value)
+    elif isinstance(node, (list, tuple)):
+        for item in node:
+            yield from _strings(item)
+    else:
+        yield str(node)
+
+
+def _mentions_package_tool(node):
+    return any(PACKAGE_TOOL.search(text) for text in _strings(node))
+
+
 def _unaudited_installers(workflows):
     """Where a workflow could install Python packages without going through INSTALL_STEP.
 
     The audited install is pinned as exact text rather than discovered inside shell, so there is no
-    parser to bypass: any other mention of a package tool, any PIP_* setting, and any step or job
-    that runs code this test cannot read (a local action or reusable workflow) is reported.
+    parser to bypass. Reported: any other mention of a package tool (in a script, an env value, a
+    `with` input), any setting on the audited step beyond its name and run, and any step or job
+    that runs code this test cannot read (a local action, a reusable workflow, a remote action
+    outside the GitHub-owned `actions/` namespace).
     """
     found = []
     for workflow, document in workflows.items():
         for key in ("env", "defaults"):
-            if PACKAGE_TOOL.search(repr(document.get(key, ""))):
+            if _mentions_package_tool(document.get(key, "")):
                 found.append(f"{workflow}: top-level {key}")
         for name, job in document["jobs"].items():
             if "uses" in job:
                 found.append(f"{workflow}:{name}: reusable workflow {job['uses']}")
             for key in ("env", "defaults", "container", "services"):
-                if PACKAGE_TOOL.search(repr(job.get(key, ""))):
+                if _mentions_package_tool(job.get(key, "")):
                     found.append(f"{workflow}:{name}: job {key}")
             for step in job.get("steps", []):
                 where = f"{workflow}:{name}:{step.get('name', step.get('uses', '?'))}"
-                if str(step.get("uses", "")).startswith("./"):
-                    found.append(f"{where}: local action {step['uses']}")
-                if (workflow, name, step.get("name")) != INSTALL_STEP and PACKAGE_TOOL.search(repr(step)):
+                uses = str(step.get("uses", ""))
+                if uses and not uses.startswith("actions/"):
+                    found.append(f"{where}: unreviewed action {uses}")
+                if (workflow, name, step.get("name")) == INSTALL_STEP:
+                    if set(step) != {"name", "run"}:
+                        found.append(f"{where}: audited step carries {sorted(set(step) - {'name', 'run'})}")
+                elif _mentions_package_tool(step):
                     found.append(f"{where}: mentions a package tool")
     return found
 
 
+def _one_step_workflow(step):
+    return {"a.yml": {"jobs": {"test": {"steps": [step]}}}}
+
+
 def test_unaudited_installers_are_found_in_any_shape():
-    base = {"jobs": {"test": {"steps": [{"name": "x", "run": "echo hi"}]}}}
-    assert _unaudited_installers({"a.yml": base}) == []
+    assert _unaudited_installers(_one_step_workflow({"name": "x", "run": "echo hi"})) == []
+    assert _unaudited_installers(_one_step_workflow({"uses": "actions/checkout@v7", "with": {"submodules": True}})) == []
     for step in (
         {"name": "x", "run": "pip3.12 install requests"},
-        {"name": "x", "run": "python -m pip install -r extra.txt"},
+        {"name": "x", "run": "echo preparing\npip3.12 install requests"},
+        {"name": "x", "run": "echo preparing\npython -m pip install -r extra.txt"},
         {"name": "x", "run": "uv pip install requests"},
         {"name": "x", "run": "bash scripts/install.sh", "env": {"PIP_INDEX_URL": "https://example.invalid"}},
         {"name": "x", "uses": "./.github/actions/install-extra"},
+        {"name": "x", "uses": "py-actions/py-dependency-install@v4", "with": {"path": "extra.txt"}},
+        {"name": "x", "uses": "actions/setup-python@v7", "with": {"pip-install": "requests"}},
     ):
-        assert _unaudited_installers({"a.yml": {"jobs": {"test": {"steps": [step]}}}}), step
+        assert _unaudited_installers(_one_step_workflow(step)), step
     assert _unaudited_installers({"a.yml": {"jobs": {"test": {"uses": "./.github/workflows/x.yml"}}}})
     assert _unaudited_installers({"a.yml": {"env": {"PIP_CONSTRAINT": ""}, "jobs": {}}})
+
+
+def test_the_audited_step_may_carry_nothing_but_its_name_and_script():
+    # PIP_REQUIREMENT, PIP_INDEX_URL and friends in step env, or a shell or working-directory
+    # override, would change what the exact-text install does without changing its text.
+    name = INSTALL_STEP[2]
+    workflow = {INSTALL_STEP[0]: {"jobs": {INSTALL_STEP[1]: {"steps": [{"name": name, "run": "echo hi"}]}}}}
+    assert _unaudited_installers(workflow) == []
+    for extra in ({"env": {"PIP_REQUIREMENT": "extra.txt"}}, {"shell": "bash"}, {"working-directory": "sub"}):
+        workflow[INSTALL_STEP[0]]["jobs"][INSTALL_STEP[1]]["steps"][0] = {"name": name, "run": "echo hi", **extra}
+        assert _unaudited_installers(workflow), extra
 
 
 def test_ci_installs_only_through_the_audited_step_with_the_pins_as_constraints():
