@@ -87,12 +87,14 @@ if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
 fi
 
 physical() { (cd -P "$1" 2>/dev/null && pwd -P); }
+# A real path may hold a newline (a symlink to such a directory), which would break the line-per-field hold records: stored paths are escaped.
+escape_nl() { local s="$1"; s="${s//\\/\\\\}"; printf '%s' "${s//$'\n'/\\n}"; }
 
 # held_reason PATH BRANCH: prints why and returns 0 when the hold file names this worktree path or its branch.
 held_reason() {
   [ -n "$HOLD_ENTRIES" ] || return 1
   local path="$1" branch="$2" phys entry reason ephys hit
-  phys="$(physical "$path")"
+  phys="$(escape_nl "$(physical "$path")")"
   while IFS= read -r _; do
     IFS= read -r entry
     IFS= read -r reason || reason=""
@@ -144,7 +146,7 @@ validate_holds() {
     fi
     # Keep the real path now: an entry reached through a symlink inside a worktree this run removes would resolve to
     # nothing later and the worktree it named would read as unheld.
-    resolved="$resolved$n"$'\n'"$e"$'\n'"$r"$'\n'"$p"$'\n'
+    resolved="$resolved$n"$'\n'"$e"$'\n'"$r"$'\n'"$(escape_nl "$p")"$'\n'
     case " $ok " in *" $n "*) continue ;; esac
     if [ -n "$e" ] && { [ -n "$p" ] || grep -qxF -- "$e" <<<"$known"; }; then
       ok="$ok $n"

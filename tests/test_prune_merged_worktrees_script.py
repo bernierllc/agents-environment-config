@@ -775,6 +775,22 @@ def test_directory_inside_a_checkout_is_not_a_worktree_root_and_is_rejected(env,
     assert_rejected_before_any_removal(env, tmp_path, str(env["repo"] / ".worktrees"))
 
 
+def test_hold_symlink_to_a_directory_with_a_newline_in_its_name_does_not_lose_later_holds(env, tmp_path):
+    repo = env["repo"]
+    nl = repo / ".worktrees" / "nl\nwt"
+    git(repo, "worktree", "add", "-q", "-b", "nlwt", str(nl), "main")
+    (nl / "nl.txt").write_text("x")
+    git(nl, "add", ".")
+    git(nl, "commit", "-qm", "nl")
+    with env["merged"].open("a") as f:
+        f.write(f"nlwt {git(nl, 'rev-parse', 'HEAD')}\n")
+    second = merged_worktree(env, "z-second")
+    link = tmp_path / "link-nl"
+    link.symlink_to(nl)
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(link), str(second))))
+    assert nl.exists() and second.exists(), out  # a misaligned record would drop the second hold
+
+
 def test_hold_reached_through_a_symlink_in_a_worktree_removed_earlier_still_holds(env, tmp_path):
     # the alias lives in a worktree the run removes first, so it is gone by the time the held worktree is reached
     removable = add_worktree(env["repo"], "a-removable", push=False)
