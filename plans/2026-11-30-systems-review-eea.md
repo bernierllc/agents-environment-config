@@ -1,4 +1,4 @@
-# Systems review 2026-11-30: EEA items (P1, P15, P16, P18, P19, traffic-cop.md P2–P4)
+# Systems review 2026-11-30: EEA items (P1, P15, P16, P18, P19, traffic-cop.md P2–P4, S7 cop-as-PM)
 
 - **Source:** `~/projects/nevar.io/.otto/friction/reports/2026-11-30/aggregate.md` (on the Mini), §4, §4.2 and §6. Matt approved P1–P4 in §6, so this is an ordinary plan and none of these steps are Future.
 - **Handoff:** Program Cop · nevar.io → EEA, `work:systems-review-2026-11-30`, 2026-11-30 ~17:31Z.
@@ -64,6 +64,12 @@ Back up to `~/.claude/references/.bak-2026-12-01-systems-review/` first.
 2. A startup capability check: the job lists the tools it needs and aborts with a logged `BLOCKED` if one is missing. It never silently falls back to a stale local copy.
 3. PM half: diff `~/.otto/pm-prompts` against the registry, push the local edits into the registry as new versions (on the Program Cop's ACK for each prompt), then delete the fallback copies. Also fix the pm-triage/project-manager task sessions' missing Prompts MCP: route that to the task owner's project config.
 - **Done when:** every scheduled job's ledger row carries a hash, and a job with a missing tool fails loudly in a test run.
+
+### S7 — Traffic cop as the repo's project manager (Matt, §6 item 2; aggregate.md sha 1b338697182f) (target 2026-11-30; text landed)
+1. `traffic-cop.md`: the header and the first Shape bullet now say "project manager and merger". A new Shape bullet, "Project manager for the repo", covers: ordering approved plan steps, one active item per author thread, in-repo calls logged as `FYI … DECIDED:` plus an Activity Log row, starting, redirecting, reviving and stopping author threads, never writing code, and the limits (Program Cop for cross-repo work, `program-cop.md` 2a, Matt-gated classes). The aggregator thread on the Air relayed this with Matt's go-ahead.
+2. The file is synced to the Air (both copies sha `7af6207`). The pre-edit backup is in `.bak-2026-11-30-systems-review/` on both machines.
+3. Model check: sample the cops' DECIDED calls over the first week (through 12-07) and judge whether Sonnet 5.5 medium makes sound in-repo calls. Report to the Program Cop. Any change goes into the Model bullet, which stays the single source.
+- **Done when:** the text is on both machines (done), the ACK is logged, and the model verdict is posted by 12-07.
 
 ## Tracking
 - Tracker: [PLACE row](https://app.notion.com/p/4284efecc95a814e8b9efe94004995fa).
