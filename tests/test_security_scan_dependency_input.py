@@ -3,13 +3,20 @@
 pyproject.toml declares ranges, and the scan driver (osv-scanner) reads lockfiles and
 requirements*.txt, so the committed pins are what keeps the lane from reporting
 `not-applicable` and leaving the real dependency set unaudited.
+
+What is enforced: the package NAMES pinned equal the closure CI installs on that Python
+(transitive packages included), every direct dependency's pin satisfies its declared range,
+and the files cover the CI matrix. Versions are an audited snapshot, not the installed set:
+CI resolves fresh, so a new upstream release must not fail unrelated PRs; the pins are
+refreshed by Dependabot or `scripts/pin-requirements.sh --upgrade`.
 """
+import importlib.metadata
 import importlib.util
-import re
 import sys
 from pathlib import Path
 
 import pytest
+import yaml
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import Version
@@ -21,7 +28,7 @@ except ModuleNotFoundError:  # Python 3.9 and 3.10
 
 ROOT = Path(__file__).resolve().parent.parent
 SCAN_PY = ROOT / ".claude" / "skills" / "nevar-security-review" / "templates" / "security-scan" / "scan.py"
-CI_WORKFLOW = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+CI_WORKFLOW = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text())
 EXTRAS = ("dev", "org-configs")
 
 # Keep in step with the CI matrix: one file per Python version CI tests.
@@ -50,10 +57,46 @@ def _declared(python_version):
     return [r for r in reqs if r.marker is None or r.marker.evaluate(env)]
 
 
+def _closure(dist_name, extras):
+    """Canonical names of every distribution installed to satisfy dist_name[extras], root excluded."""
+    seen, queue = set(), [(dist_name, tuple(extras))]
+    while queue:
+        name, active = queue.pop()
+        for raw in importlib.metadata.requires(name) or []:
+            req = Requirement(raw)
+            if req.marker and not any(req.marker.evaluate({"extra": e}) for e in (*active, "")):
+                continue
+            key = canonicalize_name(req.name)
+            if key not in seen:
+                seen.add(key)
+                queue.append((req.name, tuple(req.extras)))
+    return seen
+
+
 def test_pin_files_cover_every_python_ci_tests():
-    matrix = re.search(r"python-version:\s*\[([^\]]*)\]", CI_WORKFLOW).group(1)
-    tested = set(re.findall(r'"([\d.]+)"', matrix))
-    assert tested == set(PIN_FILES), f"CI tests {sorted(tested)} but pin files cover {sorted(PIN_FILES)}"
+    versions = set()
+    for job in CI_WORKFLOW["jobs"].values():
+        versions |= {str(v) for v in job.get("strategy", {}).get("matrix", {}).get("python-version", [])}
+    assert versions == set(PIN_FILES), f"CI tests {sorted(versions)} but pin files cover {sorted(PIN_FILES)}"
+
+
+def test_pins_name_exactly_the_packages_ci_installs():
+    # Direct-range checks alone pass when a transitive package (cffi, packaging, ...) is dropped
+    # from the file, leaving it installed by CI but never audited. Runs on whichever matrix
+    # Python executes the suite; the other file is covered by that Python's CI job.
+    here = f"{sys.version_info.major}.{sys.version_info.minor}"
+    if here not in PIN_FILES:
+        pytest.skip(f"no pin file for Python {here}")
+    try:
+        importlib.metadata.version("aec")
+    except importlib.metadata.PackageNotFoundError:
+        pytest.skip("aec is not installed; CI installs it with pip install -e")
+    pinned = set(_pins(ROOT / PIN_FILES[here]))
+    installed = _closure("aec", EXTRAS)
+    assert pinned == installed, (
+        f"{PIN_FILES[here]} missing {sorted(installed - pinned)}, extra {sorted(pinned - installed)}; "
+        "run scripts/pin-requirements.sh"
+    )
 
 
 @pytest.mark.parametrize("python_version,filename", PIN_FILES.items())
