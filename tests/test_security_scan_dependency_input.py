@@ -57,26 +57,47 @@ def _declared(python_version):
     return [r for r in reqs if r.marker is None or r.marker.evaluate(env)]
 
 
-def _closure(dist_name, extras):
-    """Canonical names of every distribution installed to satisfy dist_name[extras], root excluded."""
-    seen, queue = set(), [(dist_name, tuple(extras))]
+def _closure(root, extras, requires=importlib.metadata.requires):
+    """Canonical names of every distribution pip installs for root[extras], root excluded.
+
+    Extras accumulate per package until a fixed point: a package first reached bare and later
+    requested with an extra (bridge -> shared[feature]) is walked again with that extra.
+    """
+    root_key = canonicalize_name(root)
+    names, active, queue = {root_key: root}, {root_key: set(extras)}, [root_key]
     while queue:
-        name, active = queue.pop()
-        for raw in importlib.metadata.requires(name) or []:
+        key = queue.pop()
+        for raw in requires(names[key]) or []:
             req = Requirement(raw)
-            if req.marker and not any(req.marker.evaluate({"extra": e}) for e in (*active, "")):
+            if req.marker and not any(req.marker.evaluate({"extra": e}) for e in (*active[key], "")):
                 continue
-            key = canonicalize_name(req.name)
-            if key not in seen:
-                seen.add(key)
-                queue.append((req.name, tuple(req.extras)))
-    return seen
+            dep = canonicalize_name(req.name)
+            names.setdefault(dep, req.name)
+            known = active.get(dep)
+            if known is None or not set(req.extras) <= known:
+                active[dep] = (known or set()) | set(req.extras)
+                queue.append(dep)
+    return set(active) - {root_key}
 
 
-def test_pin_files_cover_every_python_ci_tests():
+def test_closure_follows_extras_requested_after_first_sight_and_ignores_cycles():
+    graph = {
+        "aec": ["bridge", "shared"],
+        "bridge": ["shared[feature]", "aec"],
+        "shared": ['extra-only; extra == "feature"', 'never; extra == "other"'],
+        "extra-only": [],
+    }
+    assert _closure("aec", (), graph.__getitem__) == {"bridge", "shared", "extra-only"}
+
+
+def test_ci_matrix_is_a_plain_python_version_list_covered_by_pin_files():
+    # include/exclude would change which Pythons run without the list showing it, so a matrix
+    # using them must be handled deliberately rather than silently bypass this check.
     versions = set()
     for job in CI_WORKFLOW["jobs"].values():
-        versions |= {str(v) for v in job.get("strategy", {}).get("matrix", {}).get("python-version", [])}
+        matrix = job.get("strategy", {}).get("matrix", {})
+        assert not {"include", "exclude"} & set(matrix), "matrix include/exclude: extend this test to evaluate it"
+        versions |= {str(v) for v in matrix.get("python-version", [])}
     assert versions == set(PIN_FILES), f"CI tests {sorted(versions)} but pin files cover {sorted(PIN_FILES)}"
 
 
