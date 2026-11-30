@@ -18,6 +18,17 @@
 # Kept and reported: dirty worktrees, unpushed commits, open-PR branches, busy or recent worktrees.
 # A second pass deletes local branches that no worktree holds any more on the merged proof (merged PR, tip == merged head,
 # no open PR; never main, master, staging, develop or the default branch).
+# Submodules of a scanned checkout are scanned like any repo (their worktrees live under the submodule, e.g.
+# .claude/skills/.worktrees); an uninitialised or unlistable submodule is reported, not skipped silently.
+# PRUNE_HOLD_FILE=<file>: one entry per line, either the exact real path of a worktree root (absolute) or the name of a
+# local branch; a blank line or a line starting with `#` is skipped, and there is no inline reason. A held worktree or
+# branch is kept and reported `(held: listed in the hold file)`: a hold bypasses worktree removal, branch deletion AND
+# node_modules stripping, also under low-disk pressure. The caller builds the file from whatever knows about live
+# dependents (scheduled tasks, watches); this script does not guess.
+# A PRUNE_HOLD_FILE that is set but missing or unreadable fails closed: nothing is removed or stripped, exit 2.
+# So does a file with a NUL byte or a line that is not exactly a supported entry (a relative path, `$VAR`, `~`, a symlink
+# or any other spelling than the real path, a trailing blank or CR, an inline reason, an unknown branch): the message
+# names the line. A worktree whose path contains a newline cannot be written as an entry; hold it by branch name.
 # DRY_RUN=1 only prints. Idempotent; schedule it hourly with launchd or cron.
 set -uo pipefail
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
@@ -39,6 +50,80 @@ if [ "$FREE_BEFORE" -lt "$LOW_DISK_GB" ]; then
   LOW=1; PRUNE_IDLE_HOURS=2; STRIP_IDLE_DAYS=1
 fi
 echo "== $(date '+%F %T') prune-merged-worktrees (DRY_RUN=$DRY_RUN, ROOT=$ROOT, free=${FREE_BEFORE}G, low_disk=$LOW, idle=${PRUNE_IDLE_HOURS}h, strip=${STRIP_IDLE_DAYS}d)"
+
+physical() { (cd -P "$1" 2>/dev/null && pwd -P); }
+
+# Local branch names of every repo the scan below will visit (checkouts under ROOT and their submodules). A failing
+# git here lists nothing, so a branch entry then fails validation: the hold is rejected, never ignored.
+known_branches() {
+  local gitdir repo
+  for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
+    [ -e "$gitdir" ] || continue
+    repo="${gitdir%/.git}"
+    git -C "$repo" for-each-ref --format='%(refname)' refs/heads 2>/dev/null
+    git -C "$repo" submodule foreach --quiet --recursive "git for-each-ref --format='%(refname)' refs/heads" 2>/dev/null
+  done | sed 's|^refs/heads/||'
+}
+
+# Holds: one entry per line, validated byte for byte on the raw line. A hold that cannot be matched must not read as
+# "not held": the caller meant something to survive, so a hold file that cannot be read, holds a NUL byte (a shell would
+# silently drop it and hold a different name) or has a line that is not exactly a supported entry stops the run
+# (exit 2) before any removal, branch deletion or node_modules strip. Supported entries, taken literally (no variable,
+# tilde or command expansion, no trimming, no inline reason):
+#   - an absolute path spelled exactly as the real path (no symlink, `..`, `//` or trailing slash, case as on disk)
+#     of the root of a git worktree;
+#   - the name of a local branch that exists in a repo the scan visits (a line that does not start with "/").
+# A blank line and a line starting with "#" are not entries. Every other line is one.
+HOLD_ENTRIES=""
+if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
+  if ! { [ -f "$PRUNE_HOLD_FILE" ] && [ -r "$PRUNE_HOLD_FILE" ]; }; then
+    echo "hold file $PRUNE_HOLD_FILE is missing or unreadable: removing and stripping nothing"
+    exit 2
+  fi
+  # The file is read exactly once: a second open of a descriptor-backed path (/dev/fd/N, a process substitution) would
+  # find it already consumed and validate an empty list. `read -d ''` splits at a NUL and succeeds only when it found
+  # one, so it detects the byte without an external tool: on success the text is everything before that NUL, which
+  # names the physical line; on EOF (status 1, no NUL) it holds the whole file, newlines and all.
+  if IFS= read -r -d '' hold_content <"$PRUNE_HOLD_FILE"; then
+    hold_nul_nl="${hold_content//[!$'\n']/}"
+    echo "hold file $PRUNE_HOLD_FILE line $((${#hold_nul_nl} + 1)): holds a NUL byte, so it cannot be read as one entry per line: removing and stripping nothing" >&2
+    exit 2
+  fi
+  hold_n=0; hold_bad=0
+  while IFS= read -r hold_line; do
+    hold_n=$((hold_n + 1))
+    case "$hold_line" in ''|'#'*) continue ;; esac
+    hold_ok=0
+    if [ "${hold_line#/}" != "$hold_line" ]; then
+      [ "$(physical "$hold_line")" = "$hold_line" ] && [ "$(git -C "$hold_line" rev-parse --show-toplevel 2>/dev/null)" = "$hold_line" ] && hold_ok=1
+    else
+      [ -n "${hold_known+x}" ] || hold_known="$(known_branches)"
+      grep -qxF -- "$hold_line" <<<"$hold_known" && hold_ok=1
+    fi
+    if [ "$hold_ok" = 1 ]; then
+      HOLD_ENTRIES="$HOLD_ENTRIES$hold_line"$'\n'
+    else
+      printf 'hold file %s line %s: cannot resolve "%s" to the exact real path of a worktree root or to a local branch: removing and stripping nothing\n' "$PRUNE_HOLD_FILE" "$hold_n" "$hold_line" >&2
+      hold_bad=1
+    fi
+  done <<<"$hold_content" # the here-string ends the last line, so a file without a trailing newline is read whole
+  [ "$hold_bad" = 0 ] || exit 2
+fi
+
+# held_reason PATH BRANCH: prints why and returns 0 when the hold file names this worktree path or its branch.
+held_reason() {
+  [ -n "$HOLD_ENTRIES" ] || return 1
+  local path="$1" branch="$2" phys entry
+  phys="$(physical "$path")"
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue # the list ends in a newline, so the here-string adds an empty last line, which must never match an empty path
+    if { [ -n "$branch" ] && [ "$entry" = "$branch" ]; } || [ "$entry" = "$path" ] || { [ -n "$phys" ] && [ "$entry" = "$phys" ]; }; then
+      echo "listed in the hold file"; return 0
+    fi
+  done <<<"$HOLD_ENTRIES"
+  return 1
+}
+
 
 # run_bounded SECONDS cmd...: runs cmd in its own process group and kills the group after SECONDS (exit 124);
 # a remote that accepts a connection and never answers would otherwise block every later repo.
@@ -153,7 +238,7 @@ tree_clean() { # fails closed: a failing git status (corrupt index, dubious owne
 }
 
 remove_worktree() { # repo path branch reason
-  local kb mb; kb="$(du -sk "$2" 2>/dev/null | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
+  local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
   if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
   if git -C "$1" worktree remove "$2"; then
     [ -n "$3" ] && git -C "$1" branch -D "$3" >/dev/null 2>&1
@@ -169,11 +254,19 @@ remove_worktree() { # repo path branch reason
 # for a target behind a directory we cannot search, so "dangling" is not provable. A false keep only costs disk;
 # a false strip loses data. Any find failure keeps the directory.
 strip_node_modules() { # path label
-  local nm kb tracked inside links
+  local nm kb tracked inside links d nested
   links="$(find "$1" -name '.env*' -type l -print -quit 2>/dev/null)" \
     || { echo "keep    node_modules of $1  ($2: could not scan for .env links)"; return 0; }
   [ -z "$links" ] || { echo "keep    node_modules of $1  ($2: a .env link exists)"; return 0; }
-  while IFS= read -r nm; do
+  while IFS= read -r -d '' nm; do
+    # a node_modules inside another checkout (a nested worktree, clone or submodule) belongs to that checkout: its
+    # own pass strips it, and its own hold protects it. Stripping it from here would bypass that hold.
+    d="$nm"; nested=0
+    while [ "$d" != "${d%/*}" ]; do # a path with no slash left cannot shrink: stop, never spin
+      d="${d%/*}"; [ -n "$d" ] && [ "$d" != "$1" ] || break
+      if [ -e "$d/.git" ] || [ -L "$d/.git" ]; then nested=1; break; fi
+    done
+    [ "$nested" = 0 ] || continue
     # only an ignored directory with nothing tracked inside it is regenerable
     git -C "$1" check-ignore -q "$nm" 2>/dev/null || continue
     # a failed probe must not read as "nothing tracked": keep the directory and say why
@@ -183,21 +276,25 @@ strip_node_modules() { # path label
     [ -z "$inside" ] || { echo "keep    $nm  ($2: holds a .env entry)"; continue; }
     # a repo cloned or linked inside (git dependency, local checkout) can hold uncommitted work or its own .env
     if find "$nm" -name .git -print -quit 2>/dev/null | grep -q .; then echo "keep    $nm  ($2: holds a git checkout)"; continue; fi
-    kb="$(du -sk "$nm" 2>/dev/null | cut -f1)"
+    kb="$(du -sk "$nm" 2>/dev/null | head -n1 | cut -f1)"
     if [ "$DRY_RUN" = 1 ]; then echo "would strip $nm  ($2, $(( ${kb:-0} / 1024 ))M)"; continue; fi
     rm -rf "$nm" && echo "stripped $nm  ($2, $(( ${kb:-0} / 1024 ))M)"
-  done < <(find "$1" -maxdepth 3 -name node_modules -type d -prune 2>/dev/null)
+  done < <(find "$1" -maxdepth 3 -name node_modules -type d -prune -print0 2>/dev/null)
 }
 
-for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
-  [ -e "$gitdir" ] || continue
-  repo="${gitdir%/.git}"
-  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "skip $repo: .git is not a valid repository"; continue; }
+SCANNED=""  # physical paths already scanned: a one-level-deep submodule is also found by the glob below
+scan_repo() { # main checkout of a repo or submodule
+  local repo="$1" can_remove merged open live_heads remote out default_branch checked_out phys
+  phys="$(physical "$repo")"
+  if [ -n "$phys" ] && grep -qxF -- "$phys" <<<"$SCANNED"; then return 0; fi
+  SCANNED="$SCANNED"$'\n'"$phys"
+  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "skip $repo: .git is not a valid repository"; return 0; }
   # only the main checkout: a linked worktree has its own git-dir but shares the common dir
-  [ "$(git -C "$repo" rev-parse --git-dir)" = "$(git -C "$repo" rev-parse --git-common-dir)" ] || continue
+  [ "$(git -C "$repo" rev-parse --git-dir)" = "$(git -C "$repo" rev-parse --git-common-dir)" ] || return 0
+  scan_submodules "$repo"
   # a repo with one checkout and one branch has nothing to prune; skip it without calling gh
   [ "$(git -C "$repo" worktree list | wc -l)" -gt 1 ] \
-    || [ "$(git -C "$repo" for-each-ref --format=x refs/heads | wc -l)" -gt 1 ] || continue
+    || [ "$(git -C "$repo" for-each-ref --format=x refs/heads | wc -l)" -gt 1 ] || return 0
   # without PR state nothing is removed from this repo, but idle node_modules are still stripped
   can_remove="$HAVE_GH"; merged=""; open=""
   if [ "$HAVE_GH" = 1 ]; then
@@ -220,14 +317,25 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
     done < <(git -C "$repo" remote)
   fi
 
-  # one "path<TAB>branch" line per linked worktree (the first record, the main checkout, is skipped:
-  # its path is the physical one and may not equal $repo when $ROOT is reached through a symlink); branch is empty when HEAD is detached
-  git -C "$repo" worktree list --porcelain \
-    | awk '/^worktree /{w=substr($0,10); b=""} /^branch /{b=substr($0,8); sub("^refs/heads/","",b)}
-           /^$/{if (w!="" && n++) print w "\t" b; w=""} END{if (w!="" && n) print w "\t" b}' \
-    | while IFS=$'\t' read -r path branch; do
+  # NUL-delimited "branch, path" pairs per linked worktree (the first record, the main checkout, is skipped:
+  # its path is the physical one and may not equal $repo when $ROOT is reached through a symlink); branch is empty when HEAD is detached.
+  # A path may hold any byte but NUL, newlines and tabs included, so no line-based parse is safe: `-z` records are
+  # NUL-terminated fields and an empty field ends a record.
+  git -C "$repo" worktree list --porcelain -z \
+      | { w=""; b=""; n=0
+          while IFS= read -r -d '' f; do
+            case "$f" in
+              "worktree "*) w="${f#worktree }"; b="" ;;
+              "branch "*) b="${f#branch }"; b="${b#refs/heads/}" ;;
+              "") if [ -n "$w" ] && [ $((n++)) -gt 0 ]; then printf '%s\0%s\0' "$b" "$w"; fi; w="" ;;
+            esac
+          done
+          if [ -n "$w" ] && [ $((n++)) -gt 0 ]; then printf '%s\0%s\0' "$b" "$w"; fi; } \
+    | while IFS= read -r -d '' branch && IFS= read -r -d '' path; do
         [ -d "$path" ] || continue
         label="${branch:-detached}"
+        # a hold outranks everything below: no removal, no branch deletion, no node_modules stripping
+        if why="$(held_reason "$path" "$branch")"; then echo "keep    $path  (held: $why)"; continue; fi
         if is_busy "$path"; then echo "keep    $path  ($label: a process is running inside it)"; continue; fi
         idle="$(idle_hours "$path")"
         removed=0
@@ -260,7 +368,7 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
       done
   git -C "$repo" worktree prune
   # no PR state, no deletions: the branch pass below needs the merged and open lists
-  [ "$can_remove" = 1 ] || continue
+  [ "$can_remove" = 1 ] || return 0
 
   # worktree-less pass: a branch whose worktree is already gone is deleted on the same proof as above
   # (merged PR, tip == merged head, no open PR with the name). A branch still checked out anywhere is
@@ -269,7 +377,7 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   # when it cannot be established this pass fails closed and deletes nothing
   default_branch="$(cd "$repo" && gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null)"
   if [ -z "$default_branch" ]; then
-    echo "skip    branches in $repo: could not determine the default branch"; continue
+    echo "skip    branches in $repo: could not determine the default branch"; return 0
   fi
   checked_out="$(git -C "$repo" worktree list --porcelain | sed -n 's|^branch refs/heads/||p')"
   git -C "$repo" for-each-ref --format='%(refname:short) %(objectname)' refs/heads \
@@ -277,6 +385,7 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
         grep -qxF -- "$branch" <<<"$checked_out" && continue
         # promotion PRs (staging -> main) are merged PRs whose head is a long-lived branch: never delete those
         case "$branch" in main|master|staging|develop|"$default_branch") continue ;; esac
+        if why="$(held_reason "" "$branch")"; then echo "keep    branch $branch  (held: $why)"; continue; fi
         sha="$(awk -v b="$branch" '$1==b{print $2; exit}' <<<"$merged")"
         [ -n "$sha" ] || continue
         if awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$open"; then
@@ -298,6 +407,31 @@ for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
           echo "keep    branch $branch  (git refused to delete it, e.g. a worktree holds it)"
         fi
       done
+}
+
+# Submodules of a scanned checkout are repos too: their linked worktrees (e.g. .claude/skills/.worktrees) get the
+# same merged proof, clean-tree and hold checks. Only the main checkout is walked: a linked worktree's own
+# submodule checkouts are nested checkouts, which the worktree pass already keeps.
+scan_submodules() {
+  local repo="$1" status flag sm
+  status="$(git -C "$repo" submodule status 2>&1)" \
+    || { echo "skip    submodules of $repo: git submodule status failed: $status"; return 0; }
+  while IFS=$'\t' read -r flag sm; do
+    [ -n "$sm" ] || continue
+    if [ "$flag" = "-" ]; then
+      echo "skip    $repo/$sm: submodule is not initialised, its worktrees cannot be scanned"; continue
+    fi
+    if [ ! -e "$repo/$sm/.git" ]; then
+      echo "skip    $repo/$sm: submodule has no checkout, its worktrees cannot be scanned"; continue
+    fi
+    scan_repo "$repo/$sm"
+  done < <(awk '{ flag = substr($0, 1, 1); rest = substr($0, 2); sub(/^[0-9a-f]+ /, "", rest); sub(/ \([^)]*\)$/, "", rest)
+                  if (rest != "") print flag "\t" rest }' <<<"$status")
+}
+
+for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
+  [ -e "$gitdir" ] || continue
+  scan_repo "${gitdir%/.git}"
 done
 
 rc=0
