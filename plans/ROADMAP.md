@@ -17,6 +17,12 @@ unit of impact lives — not a contract.
 
 ## Review follow-ups awaiting prioritization
 
+- [Local security gate with distinct scanner states, and prune holds](2026-11-30-local-security-gate-and-prune-holds.md): the
+  existing local scanner lane (`nevar-security-review` scan template plus the Review Gate security lane) is adopted as the required
+  check, after the repo gains a dependency input the scanner reads; distinct non-green outcomes have documented owners and
+  unavailable scanning is never clean. Separately, `prune-merged-worktrees.sh` gains a hold list that also blocks
+  `node_modules` stripping, and scans submodule worktrees. Approved.
+
 - [MCP launcher catalog items](2026-11-27-mcp-launcher-catalog-item.md): the `mcp` item type installs no files, registers with
   Claude Code only, and no public command upgrades it on a version bump (`aec upgrade` copies it like a file tree, `plan_apply` skips the
   newer-version check for `mcp`), so a stdio launcher bridge cannot be managed by `aec upgrade` and a hand-run install script sat stale.
