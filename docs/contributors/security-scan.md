@@ -30,6 +30,8 @@ An exception in `.github/security-scan/exceptions.json` has exactly these six no
 
 osv-scanner cannot prove a requirements file fully read, so every changed dependency file also yields a `not-covered` finding, which each pin file excepts until the plan for osv include resolution lands.
 
+Exceptions cover only the findings present when the lane was installed. A workflow file with none listed, such as `.github/workflows/version-bump.yml` (zizmor `artipacked` and `unpinned-uses`, seen in the preflight), fails the scan on the first pull request that changes it. That author fixes the findings in the same pull request (pin the actions, set `persist-credentials: false`) or adds dated exceptions with an owner.
+
 ## Emergency: the scan blocks every pull request
 
 If the lane breaks scanning globally, the pull request that removes `review-gate-security-scan.yml` also fails the required `Review Gate`, and the rulesets have no bypass actors. A repo admin recovers in this order:
