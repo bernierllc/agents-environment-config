@@ -5,8 +5,9 @@
 # requirements*.txt, not pyproject.toml, so without these files the lane would report
 # `not-applicable` and leave the real dependency set unaudited. One marker-free file per
 # Python version CI tests: osv-scanner 2.7.0 misreads files that carry environment markers
-# (it reported setuptools 84.2.1 as 9.1.0 beside setuptools-scm), and a marker-free file
-# resolves to exactly what `pip install -e ".[dev,org-configs]"` installs on that version.
+# (it reported setuptools 84.2.1 as 9.1.0 beside setuptools-scm). CI installs with each file
+# as a pip constraint (`pip install -c requirements-ci-py<ver>.txt -e ".[dev,org-configs]"`),
+# so the audited set is the installed set.
 #
 # Idempotent: re-running with unchanged inputs and an unchanged index rewrites identical files.
 # Exit non-zero on any failure, with the reason on stderr.
@@ -28,7 +29,7 @@ esac
 
 # Keep this list equal to the CI matrix in .github/workflows/ci.yml.
 for py in 3.9 3.12; do
-  out="requirements-ci-py${py/./}.txt"
+  out="requirements-ci-py${py}.txt"
   uv pip compile pyproject.toml --extra dev --extra org-configs \
     --python-version "$py" --no-annotate \
     --custom-compile-command "scripts/pin-requirements.sh" \

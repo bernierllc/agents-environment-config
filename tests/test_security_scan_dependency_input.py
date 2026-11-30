@@ -4,14 +4,17 @@ pyproject.toml declares ranges, and the scan driver (osv-scanner) reads lockfile
 requirements*.txt, so the committed pins are what keeps the lane from reporting
 `not-applicable` and leaving the real dependency set unaudited.
 
-What is enforced: the package NAMES pinned equal the closure CI installs on that Python
-(transitive packages included), every direct dependency's pin satisfies its declared range,
-and the files cover the CI matrix. Versions are an audited snapshot, not the installed set:
-CI resolves fresh, so a new upstream release must not fail unrelated PRs; the pins are
-refreshed by Dependabot or `scripts/pin-requirements.sh --upgrade`.
+What is enforced: CI installs with the matching pin file as a pip constraint on every matrix
+Python (so the audited set is the installed set), the package NAMES pinned equal the closure
+CI installs on that Python (a constraint cannot cover a package the file omits), every direct
+dependency's pin satisfies its declared range (a pyproject range the pins no longer meet fails
+CI install, the signal to run `scripts/pin-requirements.sh`), and the files cover the CI matrix.
+Versions move only when the pins are regenerated, with `scripts/pin-requirements.sh --upgrade`
+or a Dependabot bump followed by a re-pin.
 """
 import importlib.metadata
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
@@ -32,7 +35,7 @@ CI_WORKFLOW = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_te
 EXTRAS = ("dev", "org-configs")
 
 # Keep in step with the CI matrix: one file per Python version CI tests.
-PIN_FILES = {"3.9": "requirements-ci-py39.txt", "3.12": "requirements-ci-py312.txt"}
+PIN_FILES = {"3.9": "requirements-ci-py3.9.txt", "3.12": "requirements-ci-py3.12.txt"}
 
 
 def _pins(path):
@@ -99,6 +102,32 @@ def test_ci_matrix_is_a_plain_python_version_list_covered_by_pin_files():
         assert not {"include", "exclude"} & set(matrix), "matrix include/exclude: extend this test to evaluate it"
         versions |= {str(v) for v in matrix.get("python-version", [])}
     assert versions == set(PIN_FILES), f"CI tests {sorted(versions)} but pin files cover {sorted(PIN_FILES)}"
+
+
+def test_ci_installs_with_the_pin_file_as_a_constraint_on_every_matrix_python():
+    # Without -c the pins are only an audited snapshot: CI would resolve fresh versions from
+    # pyproject ranges and the lane could report `passed` on a set CI never installs.
+    constraint = re.compile(r"-c\s+(requirements-ci-py\$\{\{ matrix\.python-version \}\}\.txt)(?:\s|$)")
+    checked = 0
+    for name, job in CI_WORKFLOW["jobs"].items():
+        versions = {str(v) for v in job.get("strategy", {}).get("matrix", {}).get("python-version", [])}
+        if not versions:
+            continue
+        installs = [
+            line
+            for step in job["steps"]
+            for line in step.get("run", "").splitlines()
+            if "pip install" in line and not line.lstrip().startswith("#") and "-e" in line.split()
+        ]
+        assert installs, f"job {name} installs the package from no `pip install -e` line"
+        for line in installs:
+            found = constraint.search(line)
+            assert found, f"job {name}: {line.strip()!r} lacks -c requirements-ci-py<matrix version>.txt"
+            for version in versions:
+                path = found.group(1).replace("${{ matrix.python-version }}", version)
+                assert path == PIN_FILES[version] and (ROOT / path).is_file(), f"{name}: no pin file {path}"
+                checked += 1
+    assert checked, "no CI job with a python-version matrix installs the package"
 
 
 def test_pins_name_exactly_the_packages_ci_installs():

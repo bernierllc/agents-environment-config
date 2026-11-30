@@ -28,10 +28,13 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          # Install from pyproject so dependency changes (including
-          # Dependabot PRs) are what CI tests; org-configs brings pynacl for
-          # the signed-config tests, which skip without it.
-          pip install -e ".[dev,org-configs]"
+          # pyproject declares the ranges; the pins constrain every resolved
+          # version to the set the Security Scan lane audits, so what CI
+          # installs is what was scanned. A range change that the pins no
+          # longer satisfy fails install, which is the signal to run
+          # scripts/pin-requirements.sh. org-configs brings pynacl for the
+          # signed-config tests, which skip without it.
+          pip install -c requirements-ci-py${{ matrix.python-version }}.txt -e ".[dev,org-configs]"
 
       - name: Run tests
         run: python -m pytest tests/ -v --timeout=30
