@@ -86,7 +86,7 @@ TRUSTED = (".github/workflows/review-gate-security-scan.yml", "pull_request_targ
 CONFIG_DIR = "security-scan"  # .github/security-scan on the default branch
 ANNOTATION = "security-scan"
 OUTCOME = re.compile(r"outcome=(passed|not-applicable|findings|scanner-error) config-tree=([0-9a-f]{40})")  # pre-3.4.0
-NOTICE = re.compile(r"outcome=(?P<outcome>passed|not-applicable|findings|scanner-error) config-tree=(?P<tree>[0-9a-f]{40}) "
+NOTICE = re.compile(r"outcome=(?P<outcome>passed|not-applicable|findings|scanner-error|hosted-scan-refused) config-tree=(?P<tree>[0-9a-f]{40}) "
                     r"pr=(?P<pr>[1-9][0-9]*) head=(?P<head>[0-9a-f]{40}) base-ref=(?P<base_ref>[^\s:]+) "
                     r"workflow=(?P<workflow>[0-9a-f]{40}) policy=(?P<policy>[0-9a-f]{64}) "
                     r"exceptions-until=(?P<until>[0-9]{4}-[0-9]{2}-[0-9]{2}|none)")
@@ -102,6 +102,14 @@ GATE_FILE = "review-gate.yml"
 NUDGE_LABEL = "review:refresh"  # the documented toggle: its labeled + unlabeled pair starts a fresh Review Gate run
 POLL_S, POLL_TRIES = 10, 12  # --refresh waits up to 2 min for a running gate run before re-running it
 PASSING = {"passed", "not-applicable"}
+# Failing states, highest producer precedence first (scan.py's FAILING_PRECEDENCE; a test pins the parity), each with
+# the owner who acts. The notice carries only the aggregate, so a state that outranks others may hide them: the
+# message therefore names the aggregate and every lower-ranked failing state it can mask.
+FAILING = (
+    ("scanner-error", "the merge owner (the repo's cop) re-runs Security Scan or escalates to the scanner's maintainer"),
+    ("hosted-scan-refused", "the spend owner renews the hosted scanner's quota or credentials, or decides"),
+    ("findings", "the PR author fixes them or records an exception"),
+)
 SCANNER = re.compile(r"\b(gitleaks|osv-scanner|zizmor|semgrep|security scan)\b", re.I)
 PASS_WORD = re.compile(r"\b(pass|passed|passes|clean|green|success|succeeded|ok)\b", re.I)
 LABELLED = re.compile(r"^\s*security (review|scan):", re.I)
@@ -311,8 +319,20 @@ def _verdict(w, detector, repo, pr, pull, head, ref, workflows, now):
     if conclusion == "success" and outcome in PASSING:
         return None
     if conclusion == "failure" and outcome not in PASSING:
-        return f"'{NAME}' check {latest['id']} reported {outcome}"
+        return f"'{NAME}' check {latest['id']} reported {outcome}{_owners(outcome)}"
     return f"'{NAME}' check {latest['id']} concluded {conclusion!r} with outcome {outcome}: treated as a scanner error"
+
+
+def _owners(outcome):
+    """' (owner: ...)' for the reported failing state, plus every lower-ranked failing state it can mask."""
+    names = [n for n, _ in FAILING]
+    if outcome not in names:
+        return ""
+    shown = FAILING[names.index(outcome):]
+    text = f" ({shown[0][0]}: {shown[0][1]})"
+    if len(shown) > 1:
+        text += "; the aggregate hides lower-ranked states, so also check " + "; ".join(f"{n}: {o}" for n, o in shown[1:]) + " in the scan job summary"
+    return text
 
 
 def _stale(w, repo, pr, pull, head, ref, workflows, now, notice, job):
