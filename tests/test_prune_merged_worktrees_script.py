@@ -803,7 +803,8 @@ def test_a_failing_hold_parser_fails_closed(env, tmp_path):
     assert held.exists() and "parse-fail" in git(env["repo"], "branch", "--list", "parse-fail")
 
 
-def test_hold_matches_a_worktree_directory_that_ends_in_a_space(env, tmp_path):
+@pytest.mark.parametrize("suffix", ["", "  # watched", " # watched", "\t# watched"], ids=["bare", "two-space-reason", "one-space-reason", "tab-reason"])
+def test_hold_matches_a_worktree_directory_that_ends_in_a_space(env, tmp_path, suffix):
     repo = env["repo"]
     wt = repo / ".worktrees" / "spaced "
     git(repo, "worktree", "add", "-q", "-b", "spaced", str(wt), "main")
@@ -813,5 +814,5 @@ def test_hold_matches_a_worktree_directory_that_ends_in_a_space(env, tmp_path):
     git(wt, "push", "-q", "origin", "HEAD:refs/heads/spaced")
     git(repo, "fetch", "-q", "origin")
     env["merged"].write_text(f"spaced {git(wt, 'rev-parse', 'HEAD')}\n")
-    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(wt))))
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, f"{wt}{suffix}")))
     assert wt.exists() and "spaced" in git(repo, "branch", "--list", "spaced"), out

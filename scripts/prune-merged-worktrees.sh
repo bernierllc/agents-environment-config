@@ -52,16 +52,18 @@ echo "== $(date '+%F %T') prune-merged-worktrees (DRY_RUN=$DRY_RUN, ROOT=$ROOT, 
 HOLD_ENTRIES=""
 if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
   # Each step is in the condition: a failed read or parse must reach the else branch, never leave an empty list.
-  # An entry is also kept with its trailing blanks untrimmed (a directory name may end in a space): the extra
-  # variant can only hold more, never less.
+  # A directory name may end in blanks, and blanks before an inline "# reason" cannot be told apart from the
+  # entry's own: every prefix of the trailing blank run is a candidate entry. The extra variants can only hold
+  # more, never less.
   if [ -f "$PRUNE_HOLD_FILE" ] && [ -r "$PRUNE_HOLD_FILE" ] && hold_raw="$(cat -- "$PRUNE_HOLD_FILE" 2>/dev/null)" \
     && HOLD_ENTRIES="$(awk '{ line=$0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line)
         if (line == "" || line ~ /^#/) next
         reason = ""
         if (match(line, /[ \t]#/)) { reason = substr(line, RSTART + 1); sub(/^#[ \t]*/, "", reason); line = substr(line, 1, RSTART - 1) }
         raw = line; sub(/[ \t]+$/, "", line)
-        if (line != "") print line "\t" reason
-        if (raw != line && line != "") print raw "\t" reason }' <<<"$hold_raw")"; then
+        if (line == "") next
+        tail = substr(raw, length(line) + 1)
+        for (j = 0; j <= length(tail); j++) print line substr(tail, 1, j) "\t" reason }' <<<"$hold_raw")"; then
     :
   else
     echo "hold file $PRUNE_HOLD_FILE is missing or unreadable: removing and stripping nothing"
