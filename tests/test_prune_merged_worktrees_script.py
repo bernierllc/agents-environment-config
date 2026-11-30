@@ -599,10 +599,10 @@ def run_raw(env: dict, **extra: str) -> subprocess.CompletedProcess:
 def test_hold_naming_a_worktree_path_keeps_a_merged_worktree_with_its_branch_and_dependencies(env, tmp_path):
     held = merged_worktree(env, "held-path")
     loose = merged_worktree(env, "loose")
-    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "# live check-in", "", f"{held}  # watched by a cop")))
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "# live check-in", "", str(held))))
     assert held.exists() and (held / "node_modules").exists(), out
     assert "held-path" in git(env["repo"], "branch", "--list", "held-path")
-    assert f"keep    {held}  (held: watched by a cop)" in out
+    assert f"keep    {held}  (held: listed in the hold file)" in out
     assert not loose.exists(), out  # the hold is per entry, not a global off switch
 
 
@@ -622,10 +622,10 @@ def test_hold_naming_a_branch_keeps_a_worktree_less_merged_branch(env, tmp_path)
     for name in ("kept-orphan", "gone-orphan"):
         git(repo, "branch", name, sha)
     env["merged"].write_text(f"kept-orphan {sha}\ngone-orphan {sha}\n")
-    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "kept-orphan # release candidate")))
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "kept-orphan")))
     branches = git(repo, "branch", "--list")
     assert "kept-orphan" in branches and "gone-orphan" not in branches, out
-    assert "keep    branch kept-orphan  (held: release candidate)" in out
+    assert "keep    branch kept-orphan  (held: listed in the hold file)" in out
 
 
 @pytest.mark.parametrize("low_disk", [False, True], ids=["normal", "low-disk"])
@@ -641,43 +641,40 @@ def test_held_idle_worktree_keeps_its_dependencies(env, tmp_path, low_disk):
     assert "stripped" not in out
 
 
-def test_hold_matches_through_a_symlinked_path(env, tmp_path):
-    held = merged_worktree(env, "via-link")
-    link = tmp_path / "link-to-app"
-    link.symlink_to(env["repo"])
-    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(link / ".worktrees" / "via-link"))))
-    assert held.exists(), out
+def test_hold_by_real_path_matches_when_the_scan_root_is_a_symlink(env, tmp_path):
+    held = merged_worktree(env, "via-root-link")
+    root_link = tmp_path / "root-link"
+    root_link.symlink_to(tmp_path / "projects")
+    out = run(env, PROJECTS_ROOT=str(root_link), PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(held))))
+    assert held.exists() and "via-root-link" in git(env["repo"], "branch", "--list", "via-root-link"), out
 
 
 def test_missing_hold_file_fails_closed(env, tmp_path):
-    merged = merged_worktree(env, "would-go")
-    idle = add_worktree(env["repo"], "would-strip", push=False)
-    age(idle)
+    merged, idle = two_removal_candidates(env)
     r = run_raw(env, PRUNE_HOLD_FILE=str(tmp_path / "no-such-file"))
-    assert r.returncode != 0, r.stdout
-    assert merged.exists() and (idle / "node_modules").exists(), r.stdout
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert_intact(env, r, merged, idle)
     assert "missing or unreadable" in r.stdout
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
 def test_unreadable_hold_file_fails_closed(env, tmp_path):
-    merged = merged_worktree(env, "would-go")
-    idle = add_worktree(env["repo"], "would-strip", push=False)
-    age(idle)
+    merged, idle = two_removal_candidates(env)
     f = hold_file(tmp_path, "something")
     f.chmod(0)
     try:
         r = run_raw(env, PRUNE_HOLD_FILE=str(f))
     finally:
         f.chmod(0o600)
-    assert r.returncode != 0, r.stdout
-    assert merged.exists() and (idle / "node_modules").exists(), r.stdout
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert_intact(env, r, merged, idle)
 
 
 def test_hold_file_that_is_a_directory_fails_closed(env, tmp_path):
-    merged = merged_worktree(env, "would-go")
+    merged, idle = two_removal_candidates(env)
     r = run_raw(env, PRUNE_HOLD_FILE=str(tmp_path))
-    assert r.returncode != 0 and merged.exists(), r.stdout
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert_intact(env, r, merged, idle)
 
 
 def test_unset_or_empty_hold_file_changes_nothing(env, tmp_path):
@@ -687,6 +684,246 @@ def test_unset_or_empty_hold_file_changes_nothing(env, tmp_path):
     wt = merged_worktree(env, "plain2")
     run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "# only comments", "")))
     assert not wt.exists()
+
+
+def two_removal_candidates(env):
+    """A merged worktree the run would remove and an idle one whose node_modules it would strip, both unheld."""
+    merged = merged_worktree(env, "would-go")
+    idle = add_worktree(env["repo"], "would-strip", push=False)
+    age(idle)
+    return merged, idle
+
+
+def assert_intact(env, r, merged: Path, idle: Path) -> None:
+    """Both worktrees, both branches and both node_modules survived, and the run reported no removal."""
+    branches = git(env["repo"], "branch", "--list")
+    assert merged.exists() and idle.exists() and "would-go" in branches and "would-strip" in branches, r.stdout
+    assert (idle / "node_modules").exists() and (merged / "node_modules").exists(), r.stdout
+    assert "removed" not in r.stdout and "stripped" not in r.stdout and "deleted" not in r.stdout, r.stdout
+
+
+def assert_rejected(env, r, merged: Path, idle: Path, *lines: int) -> None:
+    """Exit 2, every named physical line on stderr, and nothing removed."""
+    assert r.returncode == 2, r.stdout + r.stderr
+    for n in lines:
+        assert f"line {n}" in r.stderr, r.stderr
+    assert_intact(env, r, merged, idle)
+
+
+def assert_rejected_before_any_removal(env, tmp_path: Path, entry: str | bytes, **extra: str) -> subprocess.CompletedProcess:
+    """A hold line the script cannot read as exactly one supported entry must stop the run: exit 2 naming its line
+    (line 2: line 1 is a comment), no worktree removed, both branches intact, nothing stripped, nothing deleted."""
+    merged, idle = two_removal_candidates(env)
+    f = tmp_path / "holds.txt"
+    f.write_bytes(b"# a comment\n" + (entry if isinstance(entry, bytes) else entry.encode()) + b"\n")
+    r = run_raw(env, PRUNE_HOLD_FILE=str(f), **extra)
+    assert_rejected(env, r, merged, idle, 2)
+    return r
+
+
+def test_relative_path_to_an_existing_merged_worktree_is_rejected_not_ignored(env, tmp_path):
+    # the P1: this entry used to read as "not held" and the worktree it meant was removed
+    r = assert_rejected_before_any_removal(env, tmp_path, "app/.worktrees/would-go")
+    assert "app/.worktrees/would-go" in r.stderr
+
+
+def test_relative_path_is_rejected_even_when_it_resolves_from_the_working_directory(env, tmp_path):
+    merged, idle = two_removal_candidates(env)
+    held = merged_worktree(env, "relative-held")
+    r = subprocess.run(
+        ["bash", str(SCRIPT)],
+        env={**env["env"], "PRUNE_HOLD_FILE": str(hold_file(tmp_path, ".worktrees/relative-held"))},
+        cwd=env["repo"], capture_output=True, text=True, timeout=60,
+    )
+    assert_rejected(env, r, merged, idle, 1)
+    assert held.exists() and ".worktrees/relative-held" in r.stderr
+
+
+def test_unknown_variable_root_is_rejected(env, tmp_path):
+    r = assert_rejected_before_any_removal(env, tmp_path, "${UNKNOWN_HOLD_ROOT}/.worktrees/would-go")
+    assert "${UNKNOWN_HOLD_ROOT}/.worktrees/would-go" in r.stderr
+
+
+def test_command_substitution_in_an_entry_is_rejected_and_never_run(env, tmp_path):
+    marker = tmp_path / "evaluated"
+    assert_rejected_before_any_removal(env, tmp_path, f"$(touch {marker})/x")
+    assert not marker.exists()
+
+
+def test_unresolved_symlink_path_is_rejected(env, tmp_path):
+    dangling = tmp_path / "dangling-link"
+    dangling.symlink_to(tmp_path / "gone")
+    assert_rejected_before_any_removal(env, tmp_path, str(dangling))
+
+
+def test_absolute_path_that_does_not_exist_is_rejected(env, tmp_path):
+    assert_rejected_before_any_removal(env, tmp_path, str(tmp_path / "no-such-worktree"))
+
+
+def test_branch_that_no_scanned_repo_has_is_rejected(env, tmp_path):
+    assert_rejected_before_any_removal(env, tmp_path, "no-such-branch")
+
+
+def test_tilde_path_is_rejected_because_nothing_expands_it(env, tmp_path):
+    assert_rejected_before_any_removal(env, tmp_path, "~/my-checkout/app/.worktrees/would-go")
+
+
+def test_existing_directory_that_is_not_a_worktree_root_is_rejected(env, tmp_path):
+    plain = tmp_path / "plain-dir"
+    plain.mkdir()
+    assert_rejected_before_any_removal(env, tmp_path, str(plain))
+
+
+def test_directory_inside_a_checkout_is_not_a_worktree_root_and_is_rejected(env, tmp_path):
+    assert_rejected_before_any_removal(env, tmp_path, str(env["repo"] / ".worktrees"))
+
+
+def test_a_symlink_to_a_worktree_is_rejected_because_only_the_real_path_is_an_entry(env, tmp_path):
+    merged, idle = two_removal_candidates(env)
+    held = merged_worktree(env, "linked")
+    link = tmp_path / "link-to-linked"
+    link.symlink_to(held)
+    r = run_raw(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(link))))
+    assert_rejected(env, r, merged, idle, 1)
+    assert held.exists() and "linked" in git(env["repo"], "branch", "--list", "linked")
+
+
+def test_a_symlink_inside_a_worktree_the_run_would_remove_is_rejected_before_anything_goes(env, tmp_path):
+    # the alias used to be resolved late: the worktree holding it was removed first and the one it named read as unheld
+    merged, idle = two_removal_candidates(env)
+    removable = add_worktree(env["repo"], "a-removable", push=False)
+    held = merged_worktree(env, "z-held")
+    (removable / "hold-link").symlink_to(held)
+    git(removable, "add", ".")
+    git(removable, "commit", "-qm", "alias")
+    with env["merged"].open("a") as f:
+        f.write(f"a-removable {git(removable, 'rev-parse', 'HEAD')}\n")
+    r = run_raw(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(removable / "hold-link"))))
+    assert_rejected(env, r, merged, idle, 1)
+    assert removable.exists() and held.exists() and (held / "node_modules").exists(), r.stdout
+    assert "a-removable" in git(env["repo"], "branch", "--list", "a-removable") and "z-held" in git(env["repo"], "branch", "--list", "z-held")
+
+
+@pytest.mark.parametrize(
+    "spell",
+    [
+        lambda p: f"{p}/",
+        lambda p: f"{p}/.",
+        lambda p: f"{p}/../{p.name}",
+        lambda p: str(p).replace("/.worktrees/", "//.worktrees/"),
+        lambda p: f"{p} ",
+        lambda p: f" {p}",
+        lambda p: f"{p}\t",
+        lambda p: f"{p}\r",
+        lambda p: f"{p}  # reason",
+        lambda p: f"{p}\t# reason",
+    ],
+    ids=["trailing-slash", "dot", "dotdot", "double-slash", "trailing-blank", "leading-blank", "trailing-tab", "trailing-cr", "inline-reason", "tab-reason"],
+)
+def test_only_the_exact_spelling_of_a_real_path_is_an_entry(env, tmp_path, spell):
+    # no trimming, no splitting at a "#": every other spelling of a worktree path stops the run
+    target = merged_worktree(env, "spelled")
+    assert_rejected_before_any_removal(env, tmp_path, spell(target))
+    assert target.exists()
+
+
+def test_a_branch_entry_with_an_inline_reason_or_blank_is_rejected(env, tmp_path):
+    merged, idle = two_removal_candidates(env)
+    reasoned = merged_worktree(env, "reasoned")
+    for entry in ("reasoned # why", "reasoned ", " reasoned", "reasoned\r"):
+        f = tmp_path / "holds.txt"
+        f.write_bytes(entry.encode() + b"\n")
+        r = run_raw(env, PRUNE_HOLD_FILE=str(f))
+        assert_rejected(env, r, merged, idle, 1)
+        assert reasoned.exists() and "reasoned" in git(env["repo"], "branch", "--list", "reasoned"), entry
+
+
+def test_a_differently_cased_path_is_rejected_not_matched_loosely(env, tmp_path):
+    # case-exact on purpose: on a case-insensitive volume (APFS default) the folded spelling exists but is not the real path
+    held = merged_worktree(env, "Case-Held")
+    r = assert_rejected_before_any_removal(env, tmp_path, str(held).replace("Case-Held", "CASE-HELD"))
+    assert held.exists() and "Case-Held" in git(env["repo"], "branch", "--list", "Case-Held"), r.stdout
+
+
+@pytest.mark.parametrize("dry", ["0", "1"], ids=["real", "dry-run"])
+def test_a_nul_byte_is_rejected_before_it_can_turn_one_name_into_another(env, tmp_path, dry):
+    # `ma<NUL>in` reads as the branch `main` once a shell drops the NUL; it must stop the run instead, naming its physical line
+    merged, idle = two_removal_candidates(env)
+    f = tmp_path / "holds.txt"
+    f.write_bytes(b"# header\n\nma\x00in\n")
+    r = run_raw(env, PRUNE_HOLD_FILE=str(f), DRY_RUN=dry)
+    assert_rejected(env, r, merged, idle, 3)
+    assert "NUL" in r.stderr, r.stderr
+    assert "main" in git(env["repo"], "branch", "--list", "main")
+    assert "would " not in r.stdout, r.stdout  # nothing planned either
+
+
+def test_a_nul_byte_without_a_trailing_newline_is_rejected(env, tmp_path):
+    merged, idle = two_removal_candidates(env)
+    f = tmp_path / "holds.txt"
+    f.write_bytes(b"ok-line\nma\x00in")
+    r = run_raw(env, PRUNE_HOLD_FILE=str(f))
+    assert_rejected(env, r, merged, idle, 2)
+
+
+def test_a_failing_branch_listing_rejects_branch_entries_instead_of_ignoring_them(env, tmp_path):
+    merged, idle = two_removal_candidates(env)
+    held = merged_worktree(env, "listing-fail")
+    real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True, check=True).stdout.strip()
+    bin_dir = tmp_path / "failing-git"
+    bin_dir.mkdir()
+    (bin_dir / "git").write_text(f'#!/bin/bash\ncase "$*" in *for-each-ref*) exit 2;; esac\nexec {real_git} "$@"\n')
+    (bin_dir / "git").chmod(0o755)
+    r = run_raw(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "listing-fail")), PATH=f"{bin_dir}:{env['env']['PATH']}")
+    assert_rejected(env, r, merged, idle, 1)
+    assert held.exists() and "listing-fail" in git(env["repo"], "branch", "--list", "listing-fail")
+
+
+def test_one_bad_line_rejects_the_whole_file_even_beside_good_ones(env, tmp_path):
+    merged, idle = two_removal_candidates(env)
+    good = merged_worktree(env, "good-hold")
+    r = run_raw(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(good), "good-hold", "${UNKNOWN_HOLD_ROOT}/x")))
+    assert_rejected(env, r, merged, idle, 3)
+    assert good.exists() and "good-hold" in git(env["repo"], "branch", "--list", "good-hold")
+    assert "${UNKNOWN_HOLD_ROOT}/x" in r.stderr
+    assert "line 1" not in r.stderr and "line 2" not in r.stderr
+
+
+def test_every_bad_line_is_named(env, tmp_path):
+    merged, idle = two_removal_candidates(env)
+    r = run_raw(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "nope-one", "# c", "nope-two")))
+    assert_rejected(env, r, merged, idle, 1, 3)
+    assert "line 2" not in r.stderr, r.stderr
+
+
+def test_every_supported_entry_form_resolves(env, tmp_path):
+    # exact real path, branch name, comment and blank lines, a last line without a newline: none may be rejected
+    held = [merged_worktree(env, n) for n in ("form-path", "form-branch", "form-last")]
+    f = tmp_path / "holds.txt"
+    f.write_text(f"# header\n\n{held[0]}\nform-branch\n{held[2]}")
+    out = run(env, PRUNE_HOLD_FILE=str(f))
+    assert all(wt.exists() for wt in held), out
+
+
+@pytest.mark.parametrize("entry,rejected", [("held-fd", False), ("no-such-branch", True)], ids=["valid-entry", "bad-entry"])
+def test_a_descriptor_backed_hold_file_is_read_once_not_consumed_by_the_nul_check(env, tmp_path, entry, rejected):
+    # /dev/fd/N passes -f and -r and shares one offset across opens: a second read saw EOF, validated an empty list and
+    # let a held worktree and branch go (exit 0). The file must be read exactly once.
+    merged, idle = two_removal_candidates(env)
+    held = merged_worktree(env, "held-fd")
+    f = tmp_path / "holds.txt"
+    f.write_text(f"# a comment\n{entry}\n")
+    with f.open("rb") as fh:
+        r = subprocess.run(
+            ["bash", str(SCRIPT)],
+            env={**env["env"], "PRUNE_HOLD_FILE": f"/dev/fd/{fh.fileno()}"},
+            pass_fds=(fh.fileno(),), capture_output=True, text=True, timeout=60,
+        )
+    assert held.exists() and "held-fd" in git(env["repo"], "branch", "--list", "held-fd"), r.stdout + r.stderr
+    if rejected:
+        assert_rejected(env, r, merged, idle, 2)
+    else:
+        assert r.returncode == 0 and "held-fd" in r.stdout and "listed in the hold file" in r.stdout, r.stdout + r.stderr
 
 
 def add_submodule(env, tmp_path: Path, path: str) -> Path:
@@ -790,21 +1027,7 @@ def test_hold_on_a_nested_worktree_survives_the_outer_worktrees_strip(env, tmp_p
     assert not (outer / "node_modules").exists(), out  # the outer worktree itself is not held: its own strip still runs
 
 
-def test_a_failing_hold_parser_fails_closed(env, tmp_path):
-    held = merged_worktree(env, "parse-fail")
-    real_awk = subprocess.run(["bash", "-c", "command -v awk"], capture_output=True, text=True, check=True).stdout.strip()
-    bin_dir = tmp_path / "failing-awk"
-    bin_dir.mkdir()
-    # fails only for the hold parser (the one program that strips a trailing carriage return)
-    (bin_dir / "awk").write_text(f'#!/bin/bash\ncase "$*" in *\'\\r$/\'*) exit 2;; esac\nexec {real_awk} "$@"\n')
-    (bin_dir / "awk").chmod(0o755)
-    r = run_raw(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "parse-fail")), PATH=f"{bin_dir}:{env['env']['PATH']}")
-    assert r.returncode == 2, r.stdout + r.stderr
-    assert held.exists() and "parse-fail" in git(env["repo"], "branch", "--list", "parse-fail")
-
-
-@pytest.mark.parametrize("suffix", ["", "  # watched", " # watched", "\t# watched"], ids=["bare", "two-space-reason", "one-space-reason", "tab-reason"])
-def test_hold_matches_a_worktree_directory_that_ends_in_a_space(env, tmp_path, suffix):
+def test_hold_matches_a_worktree_directory_that_ends_in_a_space(env, tmp_path):
     repo = env["repo"]
     wt = repo / ".worktrees" / "spaced "
     git(repo, "worktree", "add", "-q", "-b", "spaced", str(wt), "main")
@@ -814,7 +1037,7 @@ def test_hold_matches_a_worktree_directory_that_ends_in_a_space(env, tmp_path, s
     git(wt, "push", "-q", "origin", "HEAD:refs/heads/spaced")
     git(repo, "fetch", "-q", "origin")
     env["merged"].write_text(f"spaced {git(wt, 'rev-parse', 'HEAD')}\n")
-    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, f"{wt}{suffix}")))
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(wt))))
     assert wt.exists() and "spaced" in git(repo, "branch", "--list", "spaced"), out
 
 
@@ -838,12 +1061,15 @@ def test_hold_matches_a_worktree_directory_that_ends_in_a_carriage_return(env, t
     assert wt.exists() and "crlf" in git(env["repo"], "branch", "--list", "crlf"), out
 
 
-def test_a_crlf_hold_file_still_holds(env, tmp_path):
+def test_a_crlf_hold_file_is_rejected_not_half_read(env, tmp_path):
+    # the CR is part of the line: it is neither trimmed (a path may end in one) nor guessed at
+    merged, idle = two_removal_candidates(env)
     wt = _pushed_worktree(env, "plain", "plain")
     f = tmp_path / "crlf-holds.txt"
-    f.write_bytes(f"# header\r\n{wt}  # watched\r\n".encode())
-    out = run(env, PRUNE_HOLD_FILE=str(f))
-    assert wt.exists() and "watched" in out, out
+    f.write_bytes(f"# header\r\n{wt}\r\n".encode())
+    r = run_raw(env, PRUNE_HOLD_FILE=str(f))
+    assert_rejected(env, r, merged, idle, 2)
+    assert wt.exists() and "plain" in git(env["repo"], "branch", "--list", "plain")
 
 
 def test_a_worktree_path_with_newlines_cannot_forge_a_second_pass_over_a_held_branch(env, tmp_path):
@@ -855,6 +1081,13 @@ def test_a_worktree_path_with_newlines_cannot_forge_a_second_pass_over_a_held_br
     out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "victim")))
     assert victim.exists() and "victim" in git(env["repo"], "branch", "--list", "victim"), out
     assert not decoy.exists(), out  # the newline path is itself a normal, removable worktree
+
+
+def test_a_worktree_whose_path_has_a_newline_is_held_by_its_branch(env, tmp_path):
+    # a path with a newline cannot be one line of the hold file, so the branch name is how it is held
+    wt = _pushed_worktree(env, "keep\nme", "keep-me")
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "keep-me")))
+    assert wt.exists() and "keep-me" in git(env["repo"], "branch", "--list", "keep-me"), out
 
 
 def test_a_worktree_directory_whose_name_contains_a_tab_is_pruned_without_a_hold(env):
@@ -872,8 +1105,7 @@ def test_a_worktree_directory_whose_name_contains_a_tab_is_pruned_without_a_hold
     assert not wt.exists() and "tabbed" not in git(repo, "branch", "--list", "tabbed"), out
 
 
-@pytest.mark.parametrize("suffix", ["", "  # watched"], ids=["bare", "with-reason"])
-def test_hold_matches_a_worktree_directory_whose_name_contains_a_tab(env, tmp_path, suffix):
+def test_hold_matches_a_worktree_directory_whose_name_contains_a_tab(env, tmp_path):
     repo = env["repo"]
     wt = repo / ".worktrees" / "tab\tdir"
     git(repo, "worktree", "add", "-q", "-b", "tabbed", str(wt), "main")
@@ -883,14 +1115,11 @@ def test_hold_matches_a_worktree_directory_whose_name_contains_a_tab(env, tmp_pa
     git(wt, "push", "-q", "origin", "HEAD:refs/heads/tabbed")
     git(repo, "fetch", "-q", "origin")
     env["merged"].write_text(f"tabbed {git(wt, 'rev-parse', 'HEAD')}\n")
-    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, f"{wt}{suffix}")))
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(wt))))
     assert wt.exists() and "tabbed" in git(repo, "branch", "--list", "tabbed"), out
-    if suffix:
-        assert "watched" in out, out
 
 
-@pytest.mark.parametrize("suffix", ["", "  # watched", "\t# watched"], ids=["bare", "with-reason", "tab-reason"])
-def test_hold_matches_a_worktree_directory_whose_name_contains_a_hash(env, tmp_path, suffix):
+def test_hold_matches_a_worktree_directory_whose_name_contains_a_hash(env, tmp_path):
     repo = env["repo"]
     wt = repo / ".worktrees" / "literal #hash"
     git(repo, "worktree", "add", "-q", "-b", "literal-hash", str(wt), "main")
@@ -900,10 +1129,8 @@ def test_hold_matches_a_worktree_directory_whose_name_contains_a_hash(env, tmp_p
     git(wt, "push", "-q", "origin", "HEAD:refs/heads/literal-hash")
     git(repo, "fetch", "-q", "origin")
     env["merged"].write_text(f"literal-hash {git(wt, 'rev-parse', 'HEAD')}\n")
-    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, f"{wt}{suffix}")))
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(wt))))
     assert wt.exists() and "literal-hash" in git(repo, "branch", "--list", "literal-hash"), out
-    if suffix.strip():
-        assert "watched" in out, out
 
 
 def test_an_idle_worktree_whose_name_has_a_newline_is_stripped_without_hanging(env):

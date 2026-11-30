@@ -20,11 +20,15 @@
 # no open PR; never main, master, staging, develop or the default branch).
 # Submodules of a scanned checkout are scanned like any repo (their worktrees live under the submodule, e.g.
 # .claude/skills/.worktrees); an uninitialised or unlistable submodule is reported, not skipped silently.
-# PRUNE_HOLD_FILE=<file>: one worktree path (absolute) or branch name per line, `#` starts a comment (a trailing
-# `  # reason` is shown in the report). A held worktree or branch is kept and reported `(held: <reason>)`: a hold
-# bypasses worktree removal, branch deletion AND node_modules stripping, also under low-disk pressure. The caller
-# builds the file from whatever knows about live dependents (scheduled tasks, watches); this script does not guess.
+# PRUNE_HOLD_FILE=<file>: one entry per line, either the exact real path of a worktree root (absolute) or the name of a
+# local branch; a blank line or a line starting with `#` is skipped, and there is no inline reason. A held worktree or
+# branch is kept and reported `(held: listed in the hold file)`: a hold bypasses worktree removal, branch deletion AND
+# node_modules stripping, also under low-disk pressure. The caller builds the file from whatever knows about live
+# dependents (scheduled tasks, watches); this script does not guess.
 # A PRUNE_HOLD_FILE that is set but missing or unreadable fails closed: nothing is removed or stripped, exit 2.
+# So does a file with a NUL byte or a line that is not exactly a supported entry (a relative path, `$VAR`, `~`, a symlink
+# or any other spelling than the real path, a trailing blank or CR, an inline reason, an unknown branch): the message
+# names the line. A worktree whose path contains a newline cannot be written as an entry; hold it by branch name.
 # DRY_RUN=1 only prints. Idempotent; schedule it hourly with launchd or cron.
 set -uo pipefail
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
@@ -47,64 +51,79 @@ if [ "$FREE_BEFORE" -lt "$LOW_DISK_GB" ]; then
 fi
 echo "== $(date '+%F %T') prune-merged-worktrees (DRY_RUN=$DRY_RUN, ROOT=$ROOT, free=${FREE_BEFORE}G, low_disk=$LOW, idle=${PRUNE_IDLE_HOURS}h, strip=${STRIP_IDLE_DAYS}d)"
 
-# Holds: two lines per candidate, the entry then its reason (a path may hold any byte but newline, so no
-# in-line separator is safe). A hold file that was asked for and cannot be read must not read as "no holds":
-# the caller meant something to survive, so nothing runs (exit 2) rather than guess.
+physical() { (cd -P "$1" 2>/dev/null && pwd -P); }
+
+# Local branch names of every repo the scan below will visit (checkouts under ROOT and their submodules). A failing
+# git here lists nothing, so a branch entry then fails validation: the hold is rejected, never ignored.
+known_branches() {
+  local gitdir repo
+  for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
+    [ -e "$gitdir" ] || continue
+    repo="${gitdir%/.git}"
+    git -C "$repo" for-each-ref --format='%(refname)' refs/heads 2>/dev/null
+    git -C "$repo" submodule foreach --quiet --recursive "git for-each-ref --format='%(refname)' refs/heads" 2>/dev/null
+  done | sed 's|^refs/heads/||'
+}
+
+# Holds: one entry per line, validated byte for byte on the raw line. A hold that cannot be matched must not read as
+# "not held": the caller meant something to survive, so a hold file that cannot be read, holds a NUL byte (a shell would
+# silently drop it and hold a different name) or has a line that is not exactly a supported entry stops the run
+# (exit 2) before any removal, branch deletion or node_modules strip. Supported entries, taken literally (no variable,
+# tilde or command expansion, no trimming, no inline reason):
+#   - an absolute path spelled exactly as the real path (no symlink, `..`, `//` or trailing slash, case as on disk)
+#     of the root of a git worktree;
+#   - the name of a local branch that exists in a repo the scan visits (a line that does not start with "/").
+# A blank line and a line starting with "#" are not entries. Every other line is one.
 HOLD_ENTRIES=""
 if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
-  # Each step is in the condition: a failed read or parse must reach the else branch, never leave an empty list.
-  # Where an entry ends is ambiguous: a path may contain " #" or end in blanks, and blanks before an inline
-  # "# reason" cannot be told apart from the entry's own. So the parser guesses nothing: the whole line is a
-  # candidate, and so is every split at a blank-then-"#", each with every prefix of its trailing blank run. The
-  # extra candidates can only hold more, never less. A trailing CR is the same: a CRLF file's line ending or the
-  # last byte of a directory name, so the raw and the CR-stripped line are both walked.
-  if [ -f "$PRUNE_HOLD_FILE" ] && [ -r "$PRUNE_HOLD_FILE" ] && hold_raw="$(cat -- "$PRUNE_HOLD_FILE" 2>/dev/null)" \
-    && HOLD_ENTRIES="$(awk 'function emit(e, reason,   base, tail, j) {
-          base = e; sub(/[ \t]+$/, "", base); if (base == "") return
-          tail = substr(e, length(base) + 1)
-          for (j = 0; j <= length(tail); j++) print base substr(tail, 1, j) "\n" reason }
-        function walk(line,   rest, off, pos, reason) {
-          emit(line, "")
-          rest = line; off = 0
-          while (match(rest, /[ \t]#/)) {
-            pos = off + RSTART
-            reason = substr(line, pos + 1); sub(/^#[ \t]*/, "", reason)
-            emit(substr(line, 1, pos - 1), reason)
-            off = pos; rest = substr(line, off + 1)
-          } }
-        { line = $0; sub(/^[ \t]+/, "", line)
-        crlf = line; sub(/\r$/, "", crlf)
-        if (crlf == "" || crlf ~ /^#/) next
-        walk(line)
-        if (crlf != line) walk(crlf) }' <<<"$hold_raw")"; then
-    :
-  else
+  if ! { [ -f "$PRUNE_HOLD_FILE" ] && [ -r "$PRUNE_HOLD_FILE" ]; }; then
     echo "hold file $PRUNE_HOLD_FILE is missing or unreadable: removing and stripping nothing"
     exit 2
   fi
+  # The file is read exactly once: a second open of a descriptor-backed path (/dev/fd/N, a process substitution) would
+  # find it already consumed and validate an empty list. `read -d ''` splits at a NUL and succeeds only when it found
+  # one, so it detects the byte without an external tool: on success the text is everything before that NUL, which
+  # names the physical line; on EOF (status 1, no NUL) it holds the whole file, newlines and all.
+  if IFS= read -r -d '' hold_content <"$PRUNE_HOLD_FILE"; then
+    hold_nul_nl="${hold_content//[!$'\n']/}"
+    echo "hold file $PRUNE_HOLD_FILE line $((${#hold_nul_nl} + 1)): holds a NUL byte, so it cannot be read as one entry per line: removing and stripping nothing" >&2
+    exit 2
+  fi
+  hold_n=0; hold_bad=0
+  while IFS= read -r hold_line; do
+    hold_n=$((hold_n + 1))
+    case "$hold_line" in ''|'#'*) continue ;; esac
+    hold_ok=0
+    if [ "${hold_line#/}" != "$hold_line" ]; then
+      [ "$(physical "$hold_line")" = "$hold_line" ] && [ "$(git -C "$hold_line" rev-parse --show-toplevel 2>/dev/null)" = "$hold_line" ] && hold_ok=1
+    else
+      [ -n "${hold_known+x}" ] || hold_known="$(known_branches)"
+      grep -qxF -- "$hold_line" <<<"$hold_known" && hold_ok=1
+    fi
+    if [ "$hold_ok" = 1 ]; then
+      HOLD_ENTRIES="$HOLD_ENTRIES$hold_line"$'\n'
+    else
+      printf 'hold file %s line %s: cannot resolve "%s" to the exact real path of a worktree root or to a local branch: removing and stripping nothing\n' "$PRUNE_HOLD_FILE" "$hold_n" "$hold_line" >&2
+      hold_bad=1
+    fi
+  done <<<"$hold_content" # the here-string ends the last line, so a file without a trailing newline is read whole
+  [ "$hold_bad" = 0 ] || exit 2
 fi
-
-physical() { (cd -P "$1" 2>/dev/null && pwd -P); }
 
 # held_reason PATH BRANCH: prints why and returns 0 when the hold file names this worktree path or its branch.
 held_reason() {
   [ -n "$HOLD_ENTRIES" ] || return 1
-  local path="$1" branch="$2" phys entry reason ephys hit
+  local path="$1" branch="$2" phys entry
   phys="$(physical "$path")"
   while IFS= read -r entry; do
-    IFS= read -r reason || reason="" # the last reason may be empty, and $(...) strips its newline
-    [ -n "$entry" ] || continue
-    hit=0
-    if [ -n "$branch" ] && [ "$entry" = "$branch" ]; then hit=1
-    elif [ "$entry" = "$path" ]; then hit=1
-    elif [ "${entry#/}" != "$entry" ] && [ -n "$phys" ]; then # absolute entry: compare real paths, so a symlinked root still matches
-      ephys="$(physical "$entry")"; [ "$ephys" = "$phys" ] && hit=1
+    [ -n "$entry" ] || continue # the list ends in a newline, so the here-string adds an empty last line, which must never match an empty path
+    if { [ -n "$branch" ] && [ "$entry" = "$branch" ]; } || [ "$entry" = "$path" ] || { [ -n "$phys" ] && [ "$entry" = "$phys" ]; }; then
+      echo "listed in the hold file"; return 0
     fi
-    [ "$hit" = 1 ] || continue
-    echo "${reason:-listed in the hold file}"; return 0
   done <<<"$HOLD_ENTRIES"
   return 1
 }
+
 
 # run_bounded SECONDS cmd...: runs cmd in its own process group and kills the group after SECONDS (exit 124);
 # a remote that accepts a connection and never answers would otherwise block every later repo.
