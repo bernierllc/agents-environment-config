@@ -14,7 +14,7 @@ or a Dependabot bump followed by a re-pin.
 """
 import importlib.metadata
 import importlib.util
-import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -104,29 +104,81 @@ def test_ci_matrix_is_a_plain_python_version_list_covered_by_pin_files():
     assert versions == set(PIN_FILES), f"CI tests {sorted(versions)} but pin files cover {sorted(PIN_FILES)}"
 
 
+MATRIX_PYTHON = "${{ matrix.python-version }}"
+COMMAND_SEPARATORS = {";", "&&", "||", "|", "&"}
+
+
+def _pip_installs(script, version):
+    """Argument lists of every `pip install` a workflow run script executes for one matrix Python.
+
+    Shell-lexed, so a flag inside a comment or a quoted string is not an argument, and
+    backslash continuations are joined (except after a comment, which the shell ends at the newline).
+    """
+    lines, pending = [], ""
+    for raw in script.replace(MATRIX_PYTHON, version).splitlines():
+        joined = pending + raw
+        if joined.lstrip().startswith("#") or not joined.endswith("\\"):
+            lines.append(joined)
+            pending = ""
+        else:
+            pending = joined[:-1] + " "
+    lines.append(pending)
+    installs = []
+    for line in lines:
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        words, command = list(lexer), []
+        for word in [*words, ";"]:
+            if word not in COMMAND_SEPARATORS:
+                command.append(word)
+                continue
+            for i, part in enumerate(command[:-1]):
+                is_pip = Path(part).name in ("pip", "pip3") and (i == 0 or command[i - 1] == "-m")
+                if is_pip and command[i + 1] == "install":
+                    installs.append(command[i + 2 :])
+            command = []
+    return installs
+
+
+def test_pip_installs_reads_arguments_not_comments_or_continuations():
+    script = (
+        'python -m pip install --upgrade pip && pip install -c a.txt \\\n'
+        '  --build-constraint a.txt -e ".[dev]" # pip install -c ignored.txt\n'
+        "# pip install --upgrade pytest\n"
+        "echo pip install nothing; pip3 install requests\n"
+    )
+    assert _pip_installs(script, "3.9") == [
+        ["--upgrade", "pip"],
+        ["-c", "a.txt", "--build-constraint", "a.txt", "-e", ".[dev]"],
+        ["requests"],
+    ]
+
+
 def test_ci_installs_with_the_pin_file_as_a_constraint_on_every_matrix_python():
     # Without -c the pins are only an audited snapshot: CI would resolve fresh versions from
-    # pyproject ranges and the lane could report `passed` on a set CI never installs.
-    constraint = re.compile(r"-c\s+(requirements-ci-py\$\{\{ matrix\.python-version \}\}\.txt)(?:\s|$)")
+    # pyproject ranges and the lane could report `passed` on a set CI never installs. -c does not
+    # reach pip's isolated build environment (setuptools, setuptools-scm run there), so the same
+    # file must also be passed as --build-constraint. Every install in the job is held to this;
+    # only the `--upgrade pip` bootstrap is exempt (pip is the installer, not a project dependency).
     checked = 0
     for name, job in CI_WORKFLOW["jobs"].items():
         versions = {str(v) for v in job.get("strategy", {}).get("matrix", {}).get("python-version", [])}
-        if not versions:
-            continue
-        installs = [
-            line
-            for step in job["steps"]
-            for line in step.get("run", "").splitlines()
-            if "pip install" in line and not line.lstrip().startswith("#") and "-e" in line.split()
-        ]
-        assert installs, f"job {name} installs the package from no `pip install -e` line"
-        for line in installs:
-            found = constraint.search(line)
-            assert found, f"job {name}: {line.strip()!r} lacks -c requirements-ci-py<matrix version>.txt"
-            for version in versions:
-                path = found.group(1).replace("${{ matrix.python-version }}", version)
-                assert path == PIN_FILES[version] and (ROOT / path).is_file(), f"{name}: no pin file {path}"
-                checked += 1
+        for version in sorted(versions):
+            pin = PIN_FILES[version]
+            assert (ROOT / pin).is_file(), f"{name}: no pin file {pin}"
+            installs = [
+                args
+                for step in job["steps"]
+                for args in _pip_installs(step.get("run", ""), version)
+                if args not in (["--upgrade", "pip"], ["-U", "pip"])
+            ]
+            assert any("-e" in args for args in installs), f"{name} py{version}: no `pip install -e` step"
+            for args in installs:
+                for flag in ("-c", "--build-constraint"):
+                    assert [flag, pin] in [args[i : i + 2] for i in range(len(args))], (
+                        f"{name} py{version}: `pip install {' '.join(args)}` lacks `{flag} {pin}`"
+                    )
+            checked += 1
     assert checked, "no CI job with a python-version matrix installs the package"
 
 
