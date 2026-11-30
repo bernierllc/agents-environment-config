@@ -25,6 +25,8 @@
 # bypasses worktree removal, branch deletion AND node_modules stripping, also under low-disk pressure. The caller
 # builds the file from whatever knows about live dependents (scheduled tasks, watches); this script does not guess.
 # A PRUNE_HOLD_FILE that is set but missing or unreadable fails closed: nothing is removed or stripped, exit 2.
+# So does a hold-file line that resolves to nothing: only an absolute path to an existing directory or the name of an
+# existing local branch is accepted, read literally (no `$VAR`, `~` or relative path), and the message names the line.
 # DRY_RUN=1 only prints. Idempotent; schedule it hourly with launchd or cron.
 set -uo pipefail
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
@@ -47,8 +49,8 @@ if [ "$FREE_BEFORE" -lt "$LOW_DISK_GB" ]; then
 fi
 echo "== $(date '+%F %T') prune-merged-worktrees (DRY_RUN=$DRY_RUN, ROOT=$ROOT, free=${FREE_BEFORE}G, low_disk=$LOW, idle=${PRUNE_IDLE_HOURS}h, strip=${STRIP_IDLE_DAYS}d)"
 
-# Holds: two lines per candidate, the entry then its reason (a path may hold any byte but newline, so no
-# in-line separator is safe). A hold file that was asked for and cannot be read must not read as "no holds":
+# Holds: three lines per candidate, the hold-file line number, the entry, then its reason (a path may hold any byte
+# but newline, so no in-line separator is safe). A hold file that was asked for and cannot be read must not read as "no holds":
 # the caller meant something to survive, so nothing runs (exit 2) rather than guess.
 HOLD_ENTRIES=""
 if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
@@ -62,7 +64,7 @@ if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
     && HOLD_ENTRIES="$(awk 'function emit(e, reason,   base, tail, j) {
           base = e; sub(/[ \t]+$/, "", base); if (base == "") return
           tail = substr(e, length(base) + 1)
-          for (j = 0; j <= length(tail); j++) print base substr(tail, 1, j) "\n" reason }
+          for (j = 0; j <= length(tail); j++) print NR "\n" base substr(tail, 1, j) "\n" reason }
         function walk(line,   rest, off, pos, reason) {
           emit(line, "")
           rest = line; off = 0
@@ -91,7 +93,8 @@ held_reason() {
   [ -n "$HOLD_ENTRIES" ] || return 1
   local path="$1" branch="$2" phys entry reason ephys hit
   phys="$(physical "$path")"
-  while IFS= read -r entry; do
+  while IFS= read -r _; do
+    IFS= read -r entry
     IFS= read -r reason || reason="" # the last reason may be empty, and $(...) strips its newline
     [ -n "$entry" ] || continue
     hit=0
@@ -105,6 +108,45 @@ held_reason() {
   done <<<"$HOLD_ENTRIES"
   return 1
 }
+
+# Local branch names of every repo the scan below will visit (checkouts under ROOT and their submodules). A failing
+# git here lists nothing, so a branch entry then fails validation: the hold is rejected, never ignored.
+known_branches() {
+  local gitdir repo
+  for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
+    [ -e "$gitdir" ] || continue
+    repo="${gitdir%/.git}"
+    git -C "$repo" for-each-ref --format='%(refname)' refs/heads 2>/dev/null
+    git -C "$repo" submodule foreach --quiet --recursive "git for-each-ref --format='%(refname)' refs/heads" 2>/dev/null
+  done | sed 's|^refs/heads/||'
+}
+
+# A hold that cannot be matched must not read as "not held": the caller meant something to survive. So every hold-file
+# line has to name something this script can resolve, or the run stops (exit 2) before any removal or strip.
+# Supported forms, taken literally (no variable, tilde or command expansion, no relative path):
+#   - an absolute path that resolves (symlinks followed) to an existing directory;
+#   - the name of a local branch that exists in a repo the scan visits.
+# A line passes when any of its candidates (see the parser above) resolves.
+validate_holds() {
+  [ -n "$HOLD_ENTRIES" ] || return 0
+  local n e known all="" ok="" bad=0
+  known="$(known_branches)"
+  while IFS= read -r n; do
+    IFS= read -r e; IFS= read -r _
+    case " $all " in *" $n "*) ;; *) all="$all $n" ;; esac
+    case " $ok " in *" $n "*) continue ;; esac
+    if [ -n "$e" ] && { grep -qxF -- "$e" <<<"$known" || { [ "${e#/}" != "$e" ] && [ -n "$(physical "$e")" ]; }; }; then
+      ok="$ok $n"
+    fi
+  done <<<"$HOLD_ENTRIES"
+  for n in $all; do
+    case " $ok " in *" $n "*) continue ;; esac
+    echo "hold file $PRUNE_HOLD_FILE line $n: cannot resolve \"$(sed -n "${n}p" <<<"$hold_raw")\" to an existing absolute worktree path or a local branch: removing and stripping nothing" >&2
+    bad=1
+  done
+  [ "$bad" = 0 ] || exit 2
+}
+validate_holds
 
 # run_bounded SECONDS cmd...: runs cmd in its own process group and kills the group after SECONDS (exit 124);
 # a remote that accepts a connection and never answers would otherwise block every later repo.

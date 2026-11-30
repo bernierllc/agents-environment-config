@@ -689,6 +689,82 @@ def test_unset_or_empty_hold_file_changes_nothing(env, tmp_path):
     assert not wt.exists()
 
 
+def assert_rejected_before_any_removal(env, tmp_path: Path, entry: str, **extra: str) -> None:
+    """A hold entry the script cannot resolve must stop the run: nothing removed, nothing stripped, entry named."""
+    merged = merged_worktree(env, "would-go")
+    idle = add_worktree(env["repo"], "would-strip", push=False)
+    age(idle)
+    r = run_raw(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, "# a comment", entry)), **extra)
+    assert r.returncode != 0, r.stdout
+    assert merged.exists() and "would-go" in git(env["repo"], "branch", "--list", "would-go"), r.stdout
+    assert (idle / "node_modules").exists(), r.stdout
+    assert entry in r.stderr, r.stderr
+    assert "removed" not in r.stdout and "stripped" not in r.stdout, r.stdout
+
+
+def test_relative_path_to_an_existing_merged_worktree_is_rejected_not_ignored(env, tmp_path):
+    # the P1: this entry used to read as "not held" and the worktree it meant was removed
+    assert_rejected_before_any_removal(env, tmp_path, "app/.worktrees/would-go")
+
+
+def test_relative_path_is_rejected_even_when_it_resolves_from_the_working_directory(env, tmp_path):
+    held = merged_worktree(env, "relative-held")
+    r = subprocess.run(
+        ["bash", str(SCRIPT)],
+        env={**env["env"], "PRUNE_HOLD_FILE": str(hold_file(tmp_path, ".worktrees/relative-held"))},
+        cwd=env["repo"], capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode != 0 and held.exists(), r.stdout
+    assert ".worktrees/relative-held" in r.stderr
+
+
+def test_unknown_variable_root_is_rejected(env, tmp_path):
+    assert_rejected_before_any_removal(env, tmp_path, "${UNKNOWN_HOLD_ROOT}/.worktrees/would-go")
+
+
+def test_command_substitution_in_an_entry_is_rejected_and_never_run(env, tmp_path):
+    marker = tmp_path / "evaluated"
+    assert_rejected_before_any_removal(env, tmp_path, f"$(touch {marker})/x")
+    assert not marker.exists()
+
+
+def test_unresolved_symlink_path_is_rejected(env, tmp_path):
+    dangling = tmp_path / "dangling-link"
+    dangling.symlink_to(tmp_path / "gone")
+    assert_rejected_before_any_removal(env, tmp_path, str(dangling))
+
+
+def test_absolute_path_that_does_not_exist_is_rejected(env, tmp_path):
+    assert_rejected_before_any_removal(env, tmp_path, str(tmp_path / "no-such-worktree"))
+
+
+def test_branch_that_no_scanned_repo_has_is_rejected(env, tmp_path):
+    assert_rejected_before_any_removal(env, tmp_path, "no-such-branch")
+
+
+def test_tilde_path_is_rejected_because_nothing_expands_it(env, tmp_path):
+    assert_rejected_before_any_removal(env, tmp_path, "~/projects/app/.worktrees/would-go")
+
+
+def test_one_bad_line_rejects_the_whole_file_even_beside_good_ones(env, tmp_path):
+    good = merged_worktree(env, "good-hold")
+    bad = merged_worktree(env, "would-go")
+    r = run_raw(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(good), "good-hold", "${UNKNOWN_HOLD_ROOT}/x")))
+    assert r.returncode != 0 and good.exists() and bad.exists(), r.stdout
+    assert "line 3" in r.stderr and "${UNKNOWN_HOLD_ROOT}/x" in r.stderr
+    assert "line 1" not in r.stderr and "line 2" not in r.stderr
+
+
+def test_every_supported_entry_form_still_resolves(env, tmp_path):
+    # absolute path (also through a symlink), branch name, inline reason: none may be rejected
+    held = [merged_worktree(env, n) for n in ("form-path", "form-branch", "form-link")]
+    link = tmp_path / "link-to-app"
+    link.symlink_to(env["repo"])
+    lines = [f"{held[0]}  # reason one", "form-branch # reason two", str(link / ".worktrees" / "form-link")]
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, *lines)))
+    assert all(wt.exists() for wt in held), out
+
+
 def add_submodule(env, tmp_path: Path, path: str) -> Path:
     """A real, initialised submodule of the app repo at `path`; gh stub also names the default branch."""
     repo = env["repo"]
