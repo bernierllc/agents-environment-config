@@ -239,11 +239,12 @@ strip_node_modules() { # path label
   links="$(find "$1" -name '.env*' -type l -print -quit 2>/dev/null)" \
     || { echo "keep    node_modules of $1  ($2: could not scan for .env links)"; return 0; }
   [ -z "$links" ] || { echo "keep    node_modules of $1  ($2: a .env link exists)"; return 0; }
-  while IFS= read -r nm; do
+  while IFS= read -r -d '' nm; do
     # a node_modules inside another checkout (a nested worktree, clone or submodule) belongs to that checkout: its
     # own pass strips it, and its own hold protects it. Stripping it from here would bypass that hold.
     d="$nm"; nested=0
-    while d="${d%/*}"; [ -n "$d" ] && [ "$d" != "$1" ]; do
+    while [ "$d" != "${d%/*}" ]; do # a path with no slash left cannot shrink: stop, never spin
+      d="${d%/*}"; [ -n "$d" ] && [ "$d" != "$1" ] || break
       if [ -e "$d/.git" ] || [ -L "$d/.git" ]; then nested=1; break; fi
     done
     [ "$nested" = 0 ] || continue
@@ -259,7 +260,7 @@ strip_node_modules() { # path label
     kb="$(du -sk "$nm" 2>/dev/null | head -n1 | cut -f1)"
     if [ "$DRY_RUN" = 1 ]; then echo "would strip $nm  ($2, $(( ${kb:-0} / 1024 ))M)"; continue; fi
     rm -rf "$nm" && echo "stripped $nm  ($2, $(( ${kb:-0} / 1024 ))M)"
-  done < <(find "$1" -maxdepth 3 -name node_modules -type d -prune 2>/dev/null)
+  done < <(find "$1" -maxdepth 3 -name node_modules -type d -prune -print0 2>/dev/null)
 }
 
 SCANNED=""  # physical paths already scanned: a one-level-deep submodule is also found by the glob below

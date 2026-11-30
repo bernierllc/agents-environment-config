@@ -904,3 +904,17 @@ def test_hold_matches_a_worktree_directory_whose_name_contains_a_hash(env, tmp_p
     assert wt.exists() and "literal-hash" in git(repo, "branch", "--list", "literal-hash"), out
     if suffix.strip():
         assert "watched" in out, out
+
+
+def test_an_idle_worktree_whose_name_has_a_newline_is_stripped_without_hanging(env):
+    # find output is NUL-delimited: a newline in the path once split it into a fragment that spun the ancestor walk forever
+    wt = env["repo"] / ".worktrees" / "old\nfragment"
+    git(env["repo"], "worktree", "add", "-q", "-b", "oldfrag", str(wt), "main")
+    (env["repo"] / ".gitignore").write_text("node_modules\n")
+    (wt / ".gitignore").write_text("node_modules\n")
+    (wt / "node_modules").mkdir()
+    (wt / "node_modules" / "pkg.js").write_text("x")
+    age(wt)
+    env["open"].write_text(f"oldfrag {git(wt, 'rev-parse', 'HEAD')}\n")  # an open PR keeps the worktree, so only the strip pass touches it
+    out = run(env)  # a regression hangs here until run_raw's 60s timeout raises
+    assert wt.exists() and not (wt / "node_modules").exists(), out
