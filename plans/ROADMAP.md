@@ -17,7 +17,7 @@ unit of impact lives — not a contract.
 
 ## Review follow-ups awaiting prioritization
 
-- [Systems review 2026-11-30: EEA items](2026-11-30-systems-review-eea.md): Matt-approved P1 authority matrix as data, P15 less chatter (coordinator-claim ACK store), P16 cop-watch lock/re-fire floor/heartbeat and token fixes, P18 rule hygiene tests, P19 hashed scheduled-job prompts, plus the traffic-cop.md P2–P4 text. Targets 2026-12-01..07. Tracker: PLACE row pending.
+- [Systems review 2026-11-30: EEA items](2026-11-30-systems-review-eea.md): Matt-approved P1 authority matrix as data, P15 less chatter (coordinator-claim ACK store), P16 cop-watch lock/re-fire floor/heartbeat and token fixes, P18 rule hygiene tests, P19 hashed scheduled-job prompts, plus the traffic-cop.md P2–P4 text. Targets 2026-12-01..07. Tracker: [PLACE row](https://app.notion.com/p/4284efecc95a814e8b9efe94004995fa) (Needs-PM).
 - [MCP launcher catalog items](2026-11-27-mcp-launcher-catalog-item.md): the `mcp` item type installs no files, registers with
   Claude Code only, and no public command upgrades it on a version bump (`aec upgrade` copies it like a file tree, `plan_apply` skips the
   newer-version check for `mcp`), so a stdio launcher bridge cannot be managed by `aec upgrade` and a hand-run install script sat stale.

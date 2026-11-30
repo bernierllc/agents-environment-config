@@ -66,5 +66,5 @@ Back up to `~/.claude/references/.bak-2026-12-01-systems-review/` first.
 - **Done when:** every scheduled job's ledger row carries a hash, and a job with a missing tool fails loudly in a test run.
 
 ## Tracking
-- Tracker: `PLACE: 2026-11-30-systems-review-eea` (see ROADMAP entry).
+- Tracker: [PLACE row](https://app.notion.com/p/4284efecc95a814e8b9efe94004995fa).
 - ACK-log thread: `work:systems-review-2026-11-30` on the current ACK-log issue.
