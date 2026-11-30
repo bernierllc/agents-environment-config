@@ -816,3 +816,20 @@ def test_hold_matches_a_worktree_directory_that_ends_in_a_space(env, tmp_path, s
     env["merged"].write_text(f"spaced {git(wt, 'rev-parse', 'HEAD')}\n")
     out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, f"{wt}{suffix}")))
     assert wt.exists() and "spaced" in git(repo, "branch", "--list", "spaced"), out
+
+
+@pytest.mark.parametrize("suffix", ["", "  # watched", "\t# watched"], ids=["bare", "with-reason", "tab-reason"])
+def test_hold_matches_a_worktree_directory_whose_name_contains_a_hash(env, tmp_path, suffix):
+    repo = env["repo"]
+    wt = repo / ".worktrees" / "literal #hash"
+    git(repo, "worktree", "add", "-q", "-b", "literal-hash", str(wt), "main")
+    (wt / "literal.txt").write_text("x")
+    git(wt, "add", ".")
+    git(wt, "commit", "-qm", "literal")
+    git(wt, "push", "-q", "origin", "HEAD:refs/heads/literal-hash")
+    git(repo, "fetch", "-q", "origin")
+    env["merged"].write_text(f"literal-hash {git(wt, 'rev-parse', 'HEAD')}\n")
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, f"{wt}{suffix}")))
+    assert wt.exists() and "literal-hash" in git(repo, "branch", "--list", "literal-hash"), out
+    if suffix.strip():
+        assert "watched" in out, out

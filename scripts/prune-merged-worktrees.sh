@@ -52,18 +52,25 @@ echo "== $(date '+%F %T') prune-merged-worktrees (DRY_RUN=$DRY_RUN, ROOT=$ROOT, 
 HOLD_ENTRIES=""
 if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
   # Each step is in the condition: a failed read or parse must reach the else branch, never leave an empty list.
-  # A directory name may end in blanks, and blanks before an inline "# reason" cannot be told apart from the
-  # entry's own: every prefix of the trailing blank run is a candidate entry. The extra variants can only hold
-  # more, never less.
+  # Where an entry ends is ambiguous: a path may contain " #" or end in blanks, and blanks before an inline
+  # "# reason" cannot be told apart from the entry's own. So the parser guesses nothing: the whole line is a
+  # candidate, and so is every split at a blank-then-"#", each with every prefix of its trailing blank run. The
+  # extra candidates can only hold more, never less.
   if [ -f "$PRUNE_HOLD_FILE" ] && [ -r "$PRUNE_HOLD_FILE" ] && hold_raw="$(cat -- "$PRUNE_HOLD_FILE" 2>/dev/null)" \
-    && HOLD_ENTRIES="$(awk '{ line=$0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line)
+    && HOLD_ENTRIES="$(awk 'function emit(e, reason,   base, tail, j) {
+          base = e; sub(/[ \t]+$/, "", base); if (base == "") return
+          tail = substr(e, length(base) + 1)
+          for (j = 0; j <= length(tail); j++) print base substr(tail, 1, j) "\t" reason }
+        { line = $0; sub(/\r$/, "", line); sub(/^[ \t]+/, "", line)
         if (line == "" || line ~ /^#/) next
-        reason = ""
-        if (match(line, /[ \t]#/)) { reason = substr(line, RSTART + 1); sub(/^#[ \t]*/, "", reason); line = substr(line, 1, RSTART - 1) }
-        raw = line; sub(/[ \t]+$/, "", line)
-        if (line == "") next
-        tail = substr(raw, length(line) + 1)
-        for (j = 0; j <= length(tail); j++) print line substr(tail, 1, j) "\t" reason }' <<<"$hold_raw")"; then
+        emit(line, "")
+        rest = line; off = 0
+        while (match(rest, /[ \t]#/)) {
+          pos = off + RSTART
+          reason = substr(line, pos + 1); sub(/^#[ \t]*/, "", reason)
+          emit(substr(line, 1, pos - 1), reason)
+          off = pos; rest = substr(line, off + 1)
+        } }' <<<"$hold_raw")"; then
     :
   else
     echo "hold file $PRUNE_HOLD_FILE is missing or unreadable: removing and stripping nothing"
