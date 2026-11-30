@@ -2,43 +2,56 @@
 
 **Status:** approved plan work; every step proceeds (none is labeled Future or Backlog).
 **Priority:** assigned by the project's planning process.
-**Origin:** a weekly systems review concluded that (1) a hosted third-party scanner should be replaced by local skills and tools used as a *required* check, and (2) the worktree pruner must not remove a worktree that a scheduled task or watch still depends on.
+**Origin:** a weekly systems review concluded that (1) scanning must be done by local skills and tools as a *required* check, not a hosted third-party scanner, and (2) the worktree pruner must not remove a worktree that a scheduled task or watch still depends on.
 
 ## Incumbents (checked before any step builds anything)
 
 | Need | Already provides it | Gap |
 |---|---|---|
-| Security review of a change | a read-only security-review skill (installed as `nevar-security-review`):, proves each finding source to sink, tries to refute it, reports P0/P1/P2 and an explicit not-covered list | not part of the PR review loop |
-| PR review loop | the `adversarial-review` skill (lives in the `claude-skills` repo, vendored here) | no security pass; reviewer-shape change is owned there, not here |
-| Dependency vulnerabilities | the package manager's own audit (`npm audit`, `pip-audit`, `cargo audit`) | not run as a required check; no distinct failure states |
-| Review enforcement | the `review-gate` skill (`Review Gate` check) | re-fire on head move is owned by the `claude-skills` repo |
-| Forged check names | `scripts/check-forged-gate-names.py`, `plans/2026-11-16-unforgeable-required-checks.md` | unchanged; a required security check relies on it |
-| Worktree and branch pruning | `scripts/prune-merged-worktrees.sh` (merged-PR proof, pushed-tip proof, worktree-less branch pass, nested clone/submodule keep) | knows nothing about scheduled tasks or watches that depend on a worktree; does not scan worktrees of submodules |
+| Authenticated, required scan | the pinned skills submodule: `nevar-security-review/templates/security-scan/` (`scan.py` driving gitleaks, osv-scanner, zizmor and semgrep; scanner configs; `exceptions.json` with owner and expiry; the `review-gate-security-scan.yml` workflow) and `review-gate/scripts/check-security-scan.py` (the Review Gate security lane: trusted publisher, base-branch config tree, freshness, forged-name detection) | **not installed in this repo's workflows**; this repo has no dependency input the scanner recognises (see Step 1) |
+| Scan outcomes | the scan notice already emits `passed`, `not-applicable`, `findings`, `scanner-error`; the job fails for every outcome except the first two | no owner per outcome is documented; no hosted-service outcome exists because no hosted scanner is involved |
+| Security review of a change | the security-review skill (`nevar-security-review`): proves each finding source to sink, reports P0/P1/P2 and a not-covered list | advisory by design (a PR body is editable); the scanner lane is the enforced half |
+| PR review loop | the `adversarial-review` skill (in the `claude-skills` repo, vendored here) | its security pass and reviewer shape are changed in that repo, not here |
+| Review enforcement | the `review-gate` skill (`Review Gate` check; installer `install-workflow.py`) | re-fire on head move is owned by the `claude-skills` repo |
+| Forged check names | `scripts/check-forged-gate-names.py`, `plans/2026-11-16-unforgeable-required-checks.md` | unchanged; the existing lane already refuses a forged `Security Scan` |
+| Worktree and branch pruning | `scripts/prune-merged-worktrees.sh` (merged-PR proof, pushed-tip proof, worktree-less branch pass, nested clone/submodule keep, idle `node_modules` stripping) | no hold list; does not scan worktrees of submodules |
 
-## Step 1: the local security gate (replaces the hosted scanner)
+No new scanner script is written here. The job in `ci.yml` and a `scripts/security-gate.py` that an earlier draft proposed are dropped: a PR-controlled job cannot be a trusted required check, and the incumbent already is one.
 
-1. **What runs:** the repo's package-manager audit in required CI, plus the security pass of `adversarial-review` (the security-review skill on the diff; the skill edit lands in `claude-skills`). `review-gate` stays the enforcement point.
-2. **Three distinct states, each with an owner and a result that is never green:**
+## Step 1: adopt the existing local security gate (replaces any hosted scanner)
 
-   | State | Meaning | Check result | Owner | Recovery |
+This is initial adoption of an existing implementation; no hosted scanner is configured in this repo's workflows.
+
+1. **Dependency inputs first.** The repo declares dependencies in `pyproject.toml` only. `scan.py` recognises lockfiles (`uv.lock`, `poetry.lock`, `Pipfile.lock`, ...) and `requirements*.txt`, not `pyproject.toml`, so an adopted lane would report `not-applicable` and leave the real dependencies unaudited. Generate and commit a lockfile with the package manager the project already uses, and prove with a local `scan.py` run that osv-scanner reads it and reports packages. If the project cannot commit one, a pinned `requirements*.txt` generated by a script is the fallback; the lane is not required until one of them is read.
+2. **Install the lane.** Run the skills' own installers (`install-workflow.py` for `review-gate`, the scan template copy for `.github/workflows/review-gate-security-scan.yml` and `.github/security-scan/`). The `Security Scan` publisher, the base-branch config tree and the forged-name check come from the incumbent; this plan adds none of them.
+3. **Rollout order (nothing is required before it has passed for real):** (a) dependency inputs merged; (b) lane installed on `staging`, not yet required; (c) a real PR on `staging` shows `outcome=passed` with packages read; (d) require `Security Scan` through the Review Gate security lane on `staging`; (e) the same on `main`, through the next promotion.
+4. **Owners per non-green outcome** (documented in `docs/` beside the scan template notes, one table):
+
+   | Notice outcome | Meaning | Job result | Owner | Recovery |
    |---|---|---|---|---|
-   | `finding` | the scanner ran and reported a vulnerability | fail | PR author | fix, or a written and reviewed exception |
-   | `scanner-failed` | crash, timeout, unreadable or missing lockfile, audit database unreachable | fail | the repo's merge owner | rerun; if still failing, post a blocked line naming the tool |
-   | `vendor-quota` | a hosted service refused for quota or billing | fail | whoever owns spend | named in the failure; no silent downgrade |
+   | `findings` | a scanner ran and reported a vulnerability or secret | fail | PR author | fix, or a written exception in `exceptions.json` with owner and expiry |
+   | `scanner-error` | crash, timeout, unreadable input, a dependency file osv-scanner could not read, a capped file list | fail | the repo's merge owner | rerun; if still failing, post a blocked line naming the tool |
+   | hosted-service refusal (quota or billing) | only possible if a hosted scanner is ever added; the local scanners cannot produce it | fail | whoever owns spend | a hosted scanner must emit its own distinct outcome and never fold into `scanner-error` or `passed` |
 
-3. **Required, not advisory.** The check is required on `main` and `staging`. "Advisory plus logged" applies only to a check someone has explicitly made optional. Unavailable scanning is not a clean result.
-4. **Where:** `scripts/security-gate.py` (stdlib only; detects the ecosystem from lockfiles; emits one of the three states as the exit code and a one-line reason) and a job in `.github/workflows/ci.yml`. A repo with no recognised lockfile reports `scanner-failed: no lockfile`, not clean, unless it declares `security_gate: none` with a reason in `.aec.json`.
-5. **Tests (behavioural, real subprocess, no mocks of our own code):** one fixture project per state asserts exit code and message; a missing lockfile and an unreachable audit database are `scanner-failed`; the declared-none path passes only with a reason.
-6. **Done when:** the script, job and tests are merged here, the job is a required check on `main` and `staging`, and `claude-skills` has merged the matching `adversarial-review` security pass.
+   Unavailable scanning is never clean: the lane already fails closed on a missing or stale notice.
+5. **Opt-out:** none. A repo without dependency inputs gets `not-applicable` from the existing driver; no new `.aec.json` field is introduced.
+6. **Tests:** the incumbent has its own tests. Here: a test that the repo's committed dependency input is one `scan.py` recognises (guards the migration), and a doctor-level check that the installed workflow and config tree match the pinned skills revision.
+7. **claude-skills half:** the security pass of `adversarial-review` is planned and merged in `claude-skills`.
+8. **Done when:** items 1 to 3 are complete on `staging` and `main` with a real passing scan recorded, the owner table is documented, and `claude-skills` has merged the matching `adversarial-review` security pass.
 
 ## Step 2: prune holds and submodule worktrees
 
-1. **Hold list.** `prune-merged-worktrees.sh` reads `PRUNE_HOLD_FILE` (one worktree path or branch name per line, `#` comments). A listed worktree or branch is kept and reported as `keep  <path>  (held: <reason>)`; an unreadable hold file fails closed (nothing removed, non-zero exit). The caller builds the file from whatever knows about live dependents (scheduled tasks, watches); the script does not guess.
-2. **Submodule worktrees.** Extend the scan to worktrees whose repository is a submodule of a scanned checkout (for example `.claude/skills/.worktrees`), with the same merged-proof and clean-tree checks. Unreachable cases are reported, not skipped silently.
-3. **Tests:** a held worktree and a held branch survive a run; a missing or unreadable hold file removes nothing and exits non-zero; a submodule worktree on a merged PR is pruned and a dirty one is kept (extend `tests/test_prune*.py`).
-4. **Docs:** `CLAUDE.md`/`AGENTINFO.md` `## Scripts` entry gains the hold file and the submodule scan.
+1. **Hold list.** `prune-merged-worktrees.sh` reads `PRUNE_HOLD_FILE` (one worktree path or branch name per line, `#` comments). A held worktree or branch is kept and reported as `keep  <path>  (held: <reason>)`. **A hold bypasses every destructive action on the entry:** worktree removal, branch deletion *and* idle `node_modules` stripping, including under low-disk pressure. An unreadable hold file fails closed (nothing removed or stripped, non-zero exit). The caller builds the file from whatever knows about live dependents (scheduled tasks, watches); the script does not guess.
+2. **Submodule worktrees.** Extend the scan to worktrees whose repository is a submodule of a scanned checkout (for example `.claude/skills/.worktrees`), with the same merged-proof, clean-tree and hold checks. Unreachable cases are reported, not skipped silently.
+3. **Tests (extend `tests/test_prune_merged_worktrees_script.py`):** a held worktree and a held branch survive a run; an aged held worktree with `node_modules` keeps its dependencies (contrast with the existing `test_open_pr_branch_is_kept_and_stripped`), also with low-disk thresholds forced; a missing or unreadable hold file removes and strips nothing and exits non-zero; a merged submodule worktree is pruned, a dirty one is kept, and a held one found by the submodule pass survives with dependencies intact.
+4. **Docs:** the `## Scripts` entry in `CLAUDE.md`/`AGENTINFO.md` gains the hold file and the submodule scan. `CLAUDE.md` is generated, so the edit goes in its source and is regenerated with `scripts/generate-agent-files.py`.
 5. **Done when:** merged here with the tests above.
 
-## Sequence
+## Sequence and file ownership
 
-Step 1 touches `.github/workflows/ci.yml` and a new script; step 2 touches only the prune script and its tests. They share no file, so two authors can run in parallel. The `claude-skills` pieces (security pass, re-fire on head move, reviewer shape) are planned in that repo and tracked from here only as the dependency in step 1's done-when.
+| Step | Files |
+|---|---|
+| 1 | dependency lockfile or requirements file, `.github/workflows/review-gate-security-scan.yml`, `.github/security-scan/**`, `.github/workflows/review-gate.yml` (installer output), one docs page for the owner table, one guard test |
+| 2 | `scripts/prune-merged-worktrees.sh`, `tests/test_prune_merged_worktrees_script.py`, the `## Scripts` source for `CLAUDE.md`/`AGENTINFO.md` and their regenerated output |
+
+The two steps share no file, so two authors can run in parallel; step 2 owns the generated instruction files. The `claude-skills` pieces (security pass, re-fire on head move, reviewer shape) are planned in that repo and tracked from here only as the dependency in step 1's done-when.
