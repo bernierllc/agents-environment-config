@@ -104,7 +104,7 @@ jobs:
               pins_ok=0
             fi
           done <<'PINS'
-          15044e42b03aa9005ecda101e09f75814c913b091a3011e3b096fb471ab075ce  scripts/check-forged-gate-names.py
+          842398b6969d444707a1d37d1e70575d1b07c96e4ae054000251d4c2b89b18cd  scripts/check-forged-gate-names.py
           619bf0d13c5b8ba01bfcc23a611f890a6cfa12d1cb0cbefe05a9cf4942cc5bd2  scripts/check-main-source.sh
           37d0d031fb0742b7d1d23e418ec4f75d235fbe3d13a198b7d0d2eea7edb39659  scripts/check-slice-provenance.sh
           581e905e253299b7cd2aea781a53e149e88156d9e59e6976c30035472389a32b  scripts/replay-promote-slice.py
