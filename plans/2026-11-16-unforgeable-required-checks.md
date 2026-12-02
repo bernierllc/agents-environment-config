@@ -89,6 +89,11 @@ Facts that shape B, verified against GitHub's documented behaviour:
   matches `main` or `staging`; `pull_request_target` runs on the base ref and does. The token-minting job therefore
   runs under `pull_request_target`, and it must never check out or execute PR code: the guard scripts it runs come
   from the default branch (`github.sha`), as the rollout section above already requires.
+- **`pull_request_target` needs an Actions event policy.** GitHub's default policy (enforced from 2026-12-02) blocks
+  the event in public repositories unless an applicable Actions policy allows it. The repo's existing trusted
+  `pull_request_target` workflows (Review Gate) depend on the same policy, so it is a prerequisite of S2, not new
+  scope: confirm in each repo (Settings, Actions, event policies) that `pull_request_target` is allowed for the
+  workflows that must keep it, before the App-token job ships.
 - **Pin the action by full commit SHA**, not a tag: the job holds the App key, so a moved tag is a key leak.
 - **The key is never pasted into a chat, an issue or a file.** It goes from the App's settings page straight into the
   Environment secret.
@@ -353,7 +358,8 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
   create the Environment (branches `main` and `staging` only), the App id variable and the private-key secret, per the
   owner runbook. Done when each repo shows the Environment with the variable and secret and the App appears as an
   installed integration; the App's integration id is recorded for S2.
-- S2. Blocked on S1. Switch the guard to publish through the App token (`pull_request_target`, Environment-bound,
+- S2. Blocked on S1 and on the Actions event policy allowing `pull_request_target` in each repo (see the facts above;
+  check it first, since a blocked event publishes nothing). Switch the guard to publish through the App token (`pull_request_target`, Environment-bound,
   action pinned by SHA, PR code never checked out) and re-pin the required checks to the App's integration id. Order
   per repo: ship the guard that publishes with the App token first, see the App-published check on a promotion PR,
   then change the ruleset pin, so no merge window has a required check nobody publishes.
