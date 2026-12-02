@@ -28,6 +28,11 @@ unit of impact lives — not a contract.
   newer-version check for `mcp`), so a stdio launcher bridge cannot be managed by `aec upgrade` and a hand-run install script sat stale.
   One apply engine behind install/apply/upgrade, extended with files, scope-aware clients, a key gate and a full-spec fingerprint upgrade;
   a drift check that reaches the model at session start, then the owning repo retires its script. Scheduling pending.
+- [Synced global agent rule files](2026-12-02-synced-global-rule-files.md): the global rule file and the on-demand rule references are
+  hand-copied per machine, so an edit on one machine silently misses the other. Step 1: a user-owned source repo with a generated hash
+  manifest and `aec rules check`, run from the shared session-start hook, naming each differing file (an unreachable source never reads as
+  clean). Step 2: delivery through the org-config `files` section once that plan ships, then the check guards local edits. Tracker placement
+  row: see the plan's Notion row.
 
 - [Remove `installed` from `.aec.json`](2026-11-27-aecjson-installed-section-removal.md): `aec repo setup/sync` copies the GLOBAL
   manifest into each repo's `.aec.json` `installed` section, so it shows another scope's versions, while the v2 manifest already
