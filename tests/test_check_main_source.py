@@ -50,8 +50,23 @@ def _publish():
     return DOC["jobs"]["publish"]
 
 
-def test_the_workflow_has_exactly_the_guard_and_the_publish_job():
-    assert set(DOC["jobs"]) == {"guard", "publish"}
+def _begin():
+    return DOC["jobs"]["begin"]
+
+
+def _fake_gh(tmp_path, reply=""):
+    """A `gh` that logs its argv and prints `reply`; returns (bin dir, log path)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "gh.log"
+    gh = bin_dir / "gh"
+    gh.write_text(f'#!/bin/bash\nprintf "%s\\n" "$*" >> {log}\nprintf "%s" "{reply}"\n')
+    gh.chmod(0o755)
+    return bin_dir, log
+
+
+def test_the_workflow_has_exactly_the_guard_begin_and_publish_jobs():
+    assert set(DOC["jobs"]) == {"guard", "begin", "publish"}
 
 
 def test_the_job_itself_is_the_required_check():
@@ -82,14 +97,49 @@ def test_checkout_is_v7_pinned_to_the_event_sha_without_unsafe_pr_checkout():
 def test_only_the_publish_job_writes_a_check_run_and_the_guard_job_never_does():
     guard_text = json.dumps(_job())
     assert "-X POST" not in guard_text and "-X PATCH" not in guard_text and "check-runs\\\"" not in guard_text
-    (post,) = [s for s in _publish()["steps"] if "run" in s]
-    assert post["run"].count("-X POST") == 1 and "-X PATCH" not in post["run"]
-    assert 'repos/$REPO/check-runs"' in post["run"]
+    opener = [s for s in _begin()["steps"] if s.get("id") == "open"][0]["run"]
+    assert opener.count("-X POST") == 1 and "-X PATCH" not in opener
+    assert "status=in_progress" in opener and "conclusion" not in opener
+
+
+def test_the_begin_job_opens_the_check_before_the_guard_and_the_guard_does_not_wait_on_it():
+    begin = _begin()
+    assert "needs" not in begin  # starts alongside guard, so the pending check exists while guard evaluates
+    assert "needs" not in _job()  # a skipped guard (begin failed) would read as a pass of the legacy check
+    assert begin["environment"] == "guard-checks" and begin["permissions"] == {}
+    assert begin["name"] != CHECK_NAME
+    assert not any(str(s.get("uses", "")).startswith("actions/checkout") for s in begin["steps"])
+    assert begin["outputs"] == {"check_run_id": "${{ steps.open.outputs.check_run_id }}"}
+
+
+def test_the_begin_step_creates_an_in_progress_check_and_exports_its_id(tmp_path):
+    step = [s for s in _begin()["steps"] if s.get("id") == "open"][0]
+    assert "${{" not in step["run"]
+    bin_dir, log = _fake_gh(tmp_path, reply="4242")
+    out = tmp_path / "out"
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "REPO": "my-org/my-repo",
+           "HEAD_SHA": "deadbeef", "RUN_URL": "https://example.test/run/1", "GH_TOKEN": "unused",
+           "GITHUB_OUTPUT": str(out)}
+    proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert out.read_text() == "check_run_id=4242\n"
+    (call,) = log.read_text().splitlines()
+    assert call.startswith("api -X POST repos/my-org/my-repo/check-runs")
+    assert f"name={CHECK_NAME}" in call and "head_sha=deadbeef" in call and "status=in_progress" in call
+
+
+def test_the_begin_step_fails_when_the_app_returns_no_id(tmp_path):
+    step = [s for s in _begin()["steps"] if s.get("id") == "open"][0]
+    bin_dir, _ = _fake_gh(tmp_path, reply="")
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "REPO": "r/r", "HEAD_SHA": "x",
+           "RUN_URL": "u", "GH_TOKEN": "unused", "GITHUB_OUTPUT": str(tmp_path / "out")}
+    proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode != 0
 
 
 def test_the_publish_job_is_bound_to_the_environment_and_takes_nothing_from_the_pr():
     pub = _publish()
-    assert pub["needs"] == "guard"
+    assert pub["needs"] == ["begin", "guard"]
     assert pub["if"] == "${{ always() }}"  # a rejected promotion publishes red, never an absent check
     assert pub["environment"] == "guard-checks"
     assert pub["permissions"] == {}
@@ -97,8 +147,9 @@ def test_the_publish_job_is_bound_to_the_environment_and_takes_nothing_from_the_
     assert pub["name"] != CHECK_NAME  # the App publishes the required name; this job must not shadow it
 
 
-def test_the_app_token_action_is_pinned_by_full_sha_and_reads_the_environment_credentials():
-    (mint,) = [s for s in _publish()["steps"] if "create-github-app-token" in str(s.get("uses", ""))]
+@pytest.mark.parametrize("job", ["begin", "publish"])
+def test_the_app_token_action_is_pinned_by_full_sha_and_reads_the_environment_credentials(job):
+    (mint,) = [s for s in DOC["jobs"][job]["steps"] if "create-github-app-token" in str(s.get("uses", ""))]
     assert re.fullmatch(r"actions/create-github-app-token@[0-9a-f]{40}", mint["uses"])
     assert mint["with"]["app-id"] == "${{ vars.CHECKS_APP_ID }}"
     assert mint["with"]["private-key"] == "${{ secrets.CHECKS_APP_PRIVATE_KEY }}"
@@ -107,32 +158,41 @@ def test_the_app_token_action_is_pinned_by_full_sha_and_reads_the_environment_cr
 
 
 def test_the_publish_step_takes_pr_values_through_env_never_inline_in_the_script():
-    (post,) = [s for s in _publish()["steps"] if "run" in s]
+    post = [s for s in _publish()["steps"] if "run" in s][0]
     assert "${{" not in post["run"]
     assert post["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
     assert post["env"]["GUARD_RESULT"] == "${{ needs.guard.result }}"
+    assert post["env"]["CHECK_RUN_ID"] == "${{ needs.begin.outputs.check_run_id }}"
     assert post["env"]["GH_TOKEN"] == "${{ steps.app.outputs.token }}"
+
+
+def _run_publish(tmp_path, guard_result, check_run_id):
+    post = [s for s in _publish()["steps"] if "run" in s][0]
+    bin_dir, log = _fake_gh(tmp_path)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "REPO": "my-org/my-repo",
+           "HEAD_SHA": "deadbeef", "GUARD_RESULT": guard_result, "CHECK_RUN_ID": check_run_id,
+           "RUN_URL": "https://example.test/run/1", "GH_TOKEN": "unused"}
+    proc = subprocess.run(["bash", "-c", post["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    return log.read_text().splitlines()
 
 
 @pytest.mark.parametrize("guard_result,conclusion", [("success", "success"), ("failure", "failure"),
                                                       ("cancelled", "cancelled"), ("skipped", "failure"), ("", "failure")])
-def test_the_publish_step_maps_the_guard_result_to_the_check_conclusion(tmp_path, guard_result, conclusion):
-    (post,) = [s for s in _publish()["steps"] if "run" in s]
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    log = tmp_path / "gh.log"
-    gh = bin_dir / "gh"
-    gh.write_text(f'#!/bin/bash\nprintf "%s\\n" "$*" >> {log}\n')
-    gh.chmod(0o755)
-    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "REPO": "my-org/my-repo",
-           "HEAD_SHA": "deadbeef", "GUARD_RESULT": guard_result, "RUN_URL": "https://example.test/run/1",
-           "GH_TOKEN": "unused"}
-    proc = subprocess.run(["bash", "-c", post["run"]], env=env, capture_output=True, text=True)
-    assert proc.returncode == 0, proc.stderr
-    (call,) = log.read_text().splitlines()
+def test_the_publish_step_closes_the_opened_check_with_the_mapped_conclusion(tmp_path, guard_result, conclusion):
+    (call,) = _run_publish(tmp_path, guard_result, "4242")
+    assert call.startswith("api -X PATCH repos/my-org/my-repo/check-runs/4242")
+    assert "status=completed" in call and f"conclusion={conclusion}" in call
+    assert "-X POST" not in call  # never a second check run beside the one begin opened
+
+
+@pytest.mark.parametrize("guard_result", ["success", "failure", "cancelled"])
+def test_when_begin_opened_nothing_publish_posts_a_red_check_whatever_the_guard_said(tmp_path, guard_result):
+    # Prior App success at the same SHA must not survive a run whose check never opened.
+    (call,) = _run_publish(tmp_path, guard_result, "")
     assert call.startswith("api -X POST repos/my-org/my-repo/check-runs")
     assert f"name={CHECK_NAME}" in call and "head_sha=deadbeef" in call
-    assert "status=completed" in call and f"conclusion={conclusion}" in call
+    assert "status=completed" in call and "conclusion=failure" in call
 
 
 def test_permissions_are_minimal():
