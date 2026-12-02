@@ -139,7 +139,7 @@ def test_the_open_step_creates_an_in_progress_check_and_exports_its_id(tmp_path)
     out = tmp_path / "out"
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "REPO": "my-org/my-repo",
            "HEAD_SHA": "deadbeef", "RUN_URL": "https://example.test/run/1", "APP_TOKEN": "unused",
-           "GITHUB_OUTPUT": str(out)}
+           "RUN_ID": "777", "RUN_ATTEMPT": "3", "GITHUB_OUTPUT": str(out)}
     proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
     assert out.read_text() == "check_run_id=4242\n"
@@ -147,12 +147,17 @@ def test_the_open_step_creates_an_in_progress_check_and_exports_its_id(tmp_path)
     assert call.startswith("api -X POST repos/my-org/my-repo/check-runs")
     assert f"name={CHECK_NAME}" in call and "head_sha=deadbeef" in call and "status=in_progress" in call
     assert "conclusion" not in call
+    # the check names the run attempt that published it, so freshness is checkable at merge time
+    assert "external_id=777-3" in call
+    assert step["env"]["RUN_ID"] == "${{ github.run_id }}"
+    assert step["env"]["RUN_ATTEMPT"] == "${{ github.run_attempt }}"
 
 
 def test_the_open_step_fails_when_the_app_returns_no_id(tmp_path):
     bin_dir, _ = _fake_gh(tmp_path, reply="")
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "REPO": "r/r", "HEAD_SHA": "x",
-           "RUN_URL": "u", "APP_TOKEN": "unused", "GITHUB_OUTPUT": str(tmp_path / "out")}
+           "RUN_URL": "u", "APP_TOKEN": "unused", "RUN_ID": "1", "RUN_ATTEMPT": "1",
+           "GITHUB_OUTPUT": str(tmp_path / "out")}
     proc = subprocess.run(["bash", "-c", _step("open")["run"]], env=env, capture_output=True, text=True)
     assert proc.returncode != 0
 

@@ -30,8 +30,10 @@
 # there, restricted to main and staging); only the mint step reads the key, and the token reaches only the
 # open and close steps. The App check's details_url has no /job/ segment, so the forged-name detector below
 # does not mistake it for a PR job. Residual: if the mint or open step fails, this attempt has no App check
-# of its own, so an App success from an earlier attempt at the same SHA could still stand; the merging cop
-# re-reads the latest App check run for the head right before merging (plan S4).
+# of its own, so an App success from an earlier attempt at the same SHA could still stand. Each App check
+# carries external_id "<run_id>-<run_attempt>"; the merging cop compares the latest App check's external_id
+# with the latest guard run attempt for the head right before merging and treats a mismatch as not fresh
+# (plan S4). A workflow cannot supersede a check without the credential it failed to get.
 #
 # Default-branch rule: GitHub loads a pull_request_target workflow file from the
 # repository DEFAULT branch. In a staging-default repo this file on staging governs
@@ -98,12 +100,17 @@ jobs:
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -eu
+          # external_id names the workflow run attempt that published this check, so a reader can tell
+          # whether the latest App check is the one the latest guard attempt opened.
           id=$(GH_TOKEN="$APP_TOKEN" gh api -X POST "repos/$REPO/check-runs" \
             -f name="PRs into main must come from staging" \
             -f head_sha="$HEAD_SHA" \
             -f status=in_progress \
+            -f external_id="$RUN_ID-$RUN_ATTEMPT" \
             -f details_url="$RUN_URL" \
             --jq .id)
           [ -n "$id" ] || { echo "::error::the checks App returned no check run id"; exit 1; }
