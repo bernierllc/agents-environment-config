@@ -64,8 +64,8 @@ unit of impact lives — not a contract.
 
 - [Unforgeable required checks (SEC-MVS-01)](2026-11-16-unforgeable-required-checks.md): required checks
   match name + Actions app id, so a PR workflow can publish a protected name (as a job or through the Checks
-  API). Interim detector covers the job case; the permanent fix is an org required workflow or our own App.
-  Awaiting the maintainer's A/B choice.
+  API). Interim detector covers the job case; the permanent fix is our own GitHub App as the only publisher
+  (option B, chosen 2026-12-02). S1 (App and per-repo Environment setup) is the owner's; S2 to S4 wait on it.
 
 - [Stale skills fail loudly](2026-11-21-stale-skills-fail-loudly.md): `aec update` reports stale skills and exits 0,
   `aec upgrade` always exits 0, `run-script` silently runs an older repo copy, `doctor` ignores vendored versions, and

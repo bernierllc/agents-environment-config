@@ -1,6 +1,7 @@
 # Unforgeable required checks (SEC-MVS-01)
 
-**Status:** interim detector shipped; the permanent fix needs a repo/org owner to choose A or B below.
+**Status:** interim detector shipped; the owner chose **B** (own GitHub App) on 2026-12-02. S1 is the owner's App
+setup (a runbook kept outside this repo); S2 to S4 wait on it.
 **Priority:** assigned by the project's planning process.
 
 ## Root cause
@@ -47,7 +48,10 @@ Case 2. A check run published through the Checks API is indistinguishable from a
 one sha, so counting or id-matching would break legitimate promotions. No detection can close it. Only
 provenance can: A or B.
 
-## Correct fix (the repo/org owner picks one)
+## Correct fix (chosen: B, 2026-12-02)
+
+The owner chose B. A stays recorded below as the rejected alternative: it needs the CLI to hold the org-owner scope
+`admin:org`, which the owner declined to grant, and the org's plan was never confirmed to offer the `workflows` rule.
 
 **A. Org ruleset "Require workflows to pass"** (rule type `workflows`). GitHub runs the named workflow file from a
 trusted ref and a PR cannot substitute it. Availability depends on the GitHub plan (unverified for Team; a
@@ -63,9 +67,10 @@ repo-level create returned 422).
 5. The required workflow must fail its own job on rejection (it is matched by workflow, not check name).
 6. Drop the by-name required check once the required workflow is active.
 
-**B. Own GitHub App as the only publisher.**
-1. Create an org-owned App with only `Checks: Read and write` (add `Contents: Read and write` if it also pushes
-   release commits); webhooks off; installable on this account only; install on the repos that carry the guard.
+**B. Own GitHub App as the only publisher (CHOSEN).**
+1. Create an org-owned App with only `Checks: Read and write` (add `Contents: Read and write` only if it also pushes
+   release commits; the guard does not, so start without it); webhooks off; installable on this account only;
+   install on the repos that carry the guard.
 2. Store its App id (variable) and private key (secret) in an **Environment** restricted to
    the `main` and `staging` branches, never in repo secrets: a PR workflow runs on `refs/pull/N/merge`, which
    never matches that restriction.
@@ -75,7 +80,21 @@ repo-level create returned 422).
    (`required_status_checks: [{"context": "<name>", "integration_id": <app id>}]`), so a check published by Actions
    never satisfies them.
 
-Prefer A first when the plan offers it (smaller moving parts); B is the fallback.
+Facts that shape B, verified against GitHub's documented behaviour:
+
+- **Environments are per repository.** There is no org-level Environment, so steps 2 and 3 repeat in every repo that
+  publishes the guard check. An org-level secret is not a substitute: any PR workflow in a repo it is shared with can
+  read it, which is exactly the exposure B exists to remove.
+- **The branch restriction is evaluated on the workflow's ref.** `pull_request` runs on `refs/pull/N/merge` and never
+  matches `main` or `staging`; `pull_request_target` runs on the base ref and does. The token-minting job therefore
+  runs under `pull_request_target`, and it must never check out or execute PR code: the guard scripts it runs come
+  from the default branch (`github.sha`), as the rollout section above already requires.
+- **Pin the action by full commit SHA**, not a tag: the job holds the App key, so a moved tag is a key leak.
+- **The key is never pasted into a chat, an issue or a file.** It goes from the App's settings page straight into the
+  Environment secret.
+- **Who does what.** Creating the App, installing it and setting an Environment's branch restriction and secret are
+  owner actions (the App and the protection rule are outside what an automation agent may change). Workflow edits and
+  the ruleset re-pin follow once the App id exists.
 
 ## Affected surfaces
 
@@ -330,10 +349,18 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
 
 ## Steps
 
-- S1. Owner chooses A or B and runs it.
-- S2. Switch the guard (A: required workflow; B: App token) and re-pin the required checks.
+- S1. DONE (2026-12-02): owner chose B. REMAINING (owner): create the App, install it on the guard repos, and per repo
+  create the Environment (branches `main` and `staging` only), the App id variable and the private-key secret, per the
+  owner runbook. Done when each repo shows the Environment with the variable and secret and the App appears as an
+  installed integration; the App's integration id is recorded for S2.
+- S2. Blocked on S1. Switch the guard to publish through the App token (`pull_request_target`, Environment-bound,
+  action pinned by SHA, PR code never checked out) and re-pin the required checks to the App's integration id. Order
+  per repo: ship the guard that publishes with the App token first, see the App-published check on a promotion PR,
+  then change the ruleset pin, so no merge window has a required check nobody publishes.
 - S3. Probe PR: a branch that adds a same-name job AND a same-name Checks API call is blocked.
-- S4. Retire the detector or keep it as defence in depth.
+- S4. Decision: keep `check-forged-gate-names.py` as defence in depth. With the pin in place it can no longer be the
+  only control, but it still names a forged job at PR time, at no cost. Revisit only if it becomes a maintenance
+  burden.
 - S5. `review-gate.yml` (owned by the claude-skills repo, a separate PR after its in-flight 1.4.0 change lands)
   invokes `scripts/check-forged-gate-names.py` for PRs into every protected branch, so `Review Gate` forgery is
   detected at PR time on `staging` as well, not only by the merge-time step.
