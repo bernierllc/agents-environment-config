@@ -18,8 +18,14 @@
 # staging" and its exit code is the result (0 = allowed source, non-zero = rejected,
 # with the reason in the log). A pull_request_target job's check run lands on
 # pull_request.head.sha in this run's own check suite, the suite the required-status
-# rule reads; review-gate.yml's `Review Gate` job works the same way. No hand-made
-# Checks-API run is published (an API POST lands in the head's oldest suite).
+# rule reads; review-gate.yml's `Review Gate` job works the same way.
+#
+# The `publish` job additionally publishes the same name through the Checks API as the
+# org-owned checks App (plan step S2, `plans/2026-11-16-unforgeable-required-checks.md` in the aec repo). A
+# required check matches by name AND publisher, so once the `main promotion gate` ruleset pins that App, a
+# same-name job or Checks-API run from a PR no longer satisfies it. `publish` runs in the `guard-checks`
+# Environment (the App credentials live only there, restricted to main and staging), checks nothing out,
+# and reads only the guard job's result and the head SHA from the event; it never runs PR code.
 #
 # Default-branch rule: GitHub loads a pull_request_target workflow file from the
 # repository DEFAULT branch. In a staging-default repo this file on staging governs
@@ -136,3 +142,43 @@ jobs:
             exit 1
           fi
           echo "head '$HEAD_REF' from '$HEAD_REPO' is an allowed source for main of $REPO"
+  publish:
+    name: Publish the guard result as the checks App
+    needs: guard
+    # Publish a failure too: a rejected promotion must show a red required check, never an absent one.
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    # The App id (variable) and private key (secret) exist only in this Environment, limited to main and staging.
+    environment: guard-checks
+    # The App token does the write; this job's own GITHUB_TOKEN needs nothing.
+    permissions: {}
+    steps:
+      - name: Mint a checks-App token
+        id: app
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.CHECKS_APP_ID }}
+          private-key: ${{ secrets.CHECKS_APP_PRIVATE_KEY }}
+          permission-checks: write
+      - name: Publish the check run
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GUARD_RESULT: ${{ needs.guard.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -eu
+          case "$GUARD_RESULT" in
+            success) conclusion=success; summary="The head is an allowed source for main." ;;
+            cancelled) conclusion=cancelled; summary="The guard job was cancelled; re-run it." ;;
+            *) conclusion=failure; summary="The guard job rejected this PR or could not complete; see the linked run." ;;
+          esac
+          gh api -X POST "repos/$REPO/check-runs" \
+            -f name="PRs into main must come from staging" \
+            -f head_sha="$HEAD_SHA" \
+            -f status=completed \
+            -f conclusion="$conclusion" \
+            -f details_url="$RUN_URL" \
+            -f "output[title]=PRs into main must come from staging" \
+            -f "output[summary]=$summary"

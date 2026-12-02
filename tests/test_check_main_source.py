@@ -3,6 +3,7 @@ PR into main (the replay itself: test_replay_promote_slice.py)."""
 import hashlib
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -41,8 +42,16 @@ CHECK_NAME = "PRs into main must come from staging"
 
 
 def _job():
-    (job,) = DOC["jobs"].values()
-    return job
+    """The guard job (the legacy Actions-published check and the one that decides)."""
+    return DOC["jobs"]["guard"]
+
+
+def _publish():
+    return DOC["jobs"]["publish"]
+
+
+def test_the_workflow_has_exactly_the_guard_and_the_publish_job():
+    assert set(DOC["jobs"]) == {"guard", "publish"}
 
 
 def test_the_job_itself_is_the_required_check():
@@ -70,10 +79,60 @@ def test_checkout_is_v7_pinned_to_the_event_sha_without_unsafe_pr_checkout():
     assert "Never add allow-unsafe-pr-checkout" in WORKFLOW
 
 
-def test_no_step_publishes_a_hand_made_check_run():
-    assert "/check-runs\"" not in WORKFLOW and "check-runs/" not in WORKFLOW
-    assert "-X POST" not in WORKFLOW and "-X PATCH" not in WORKFLOW
-    assert "publish-guard-result" not in WORKFLOW
+def test_only_the_publish_job_writes_a_check_run_and_the_guard_job_never_does():
+    guard_text = json.dumps(_job())
+    assert "-X POST" not in guard_text and "-X PATCH" not in guard_text and "check-runs\\\"" not in guard_text
+    (post,) = [s for s in _publish()["steps"] if "run" in s]
+    assert post["run"].count("-X POST") == 1 and "-X PATCH" not in post["run"]
+    assert 'repos/$REPO/check-runs"' in post["run"]
+
+
+def test_the_publish_job_is_bound_to_the_environment_and_takes_nothing_from_the_pr():
+    pub = _publish()
+    assert pub["needs"] == "guard"
+    assert pub["if"] == "${{ always() }}"  # a rejected promotion publishes red, never an absent check
+    assert pub["environment"] == "guard-checks"
+    assert pub["permissions"] == {}
+    assert not any(str(s.get("uses", "")).startswith("actions/checkout") for s in pub["steps"])
+    assert pub["name"] != CHECK_NAME  # the App publishes the required name; this job must not shadow it
+
+
+def test_the_app_token_action_is_pinned_by_full_sha_and_reads_the_environment_credentials():
+    (mint,) = [s for s in _publish()["steps"] if "create-github-app-token" in str(s.get("uses", ""))]
+    assert re.fullmatch(r"actions/create-github-app-token@[0-9a-f]{40}", mint["uses"])
+    assert mint["with"]["app-id"] == "${{ vars.CHECKS_APP_ID }}"
+    assert mint["with"]["private-key"] == "${{ secrets.CHECKS_APP_PRIVATE_KEY }}"
+    assert mint["with"]["permission-checks"] == "write"
+    assert not any(k.startswith("permission-") and k != "permission-checks" for k in mint["with"])
+
+
+def test_the_publish_step_takes_pr_values_through_env_never_inline_in_the_script():
+    (post,) = [s for s in _publish()["steps"] if "run" in s]
+    assert "${{" not in post["run"]
+    assert post["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    assert post["env"]["GUARD_RESULT"] == "${{ needs.guard.result }}"
+    assert post["env"]["GH_TOKEN"] == "${{ steps.app.outputs.token }}"
+
+
+@pytest.mark.parametrize("guard_result,conclusion", [("success", "success"), ("failure", "failure"),
+                                                      ("cancelled", "cancelled"), ("skipped", "failure"), ("", "failure")])
+def test_the_publish_step_maps_the_guard_result_to_the_check_conclusion(tmp_path, guard_result, conclusion):
+    (post,) = [s for s in _publish()["steps"] if "run" in s]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "gh.log"
+    gh = bin_dir / "gh"
+    gh.write_text(f'#!/bin/bash\nprintf "%s\\n" "$*" >> {log}\n')
+    gh.chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "REPO": "my-org/my-repo",
+           "HEAD_SHA": "deadbeef", "GUARD_RESULT": guard_result, "RUN_URL": "https://example.test/run/1",
+           "GH_TOKEN": "unused"}
+    proc = subprocess.run(["bash", "-c", post["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    (call,) = log.read_text().splitlines()
+    assert call.startswith("api -X POST repos/my-org/my-repo/check-runs")
+    assert f"name={CHECK_NAME}" in call and "head_sha=deadbeef" in call
+    assert "status=completed" in call and f"conclusion={conclusion}" in call
 
 
 def test_permissions_are_minimal():
