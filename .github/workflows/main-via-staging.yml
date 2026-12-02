@@ -18,8 +18,22 @@
 # staging" and its exit code is the result (0 = allowed source, non-zero = rejected,
 # with the reason in the log). A pull_request_target job's check run lands on
 # pull_request.head.sha in this run's own check suite, the suite the required-status
-# rule reads; review-gate.yml's `Review Gate` job works the same way. No hand-made
-# Checks-API run is published (an API POST lands in the head's oldest suite).
+# rule reads; review-gate.yml's `Review Gate` job works the same way.
+#
+# The same job also publishes that name through the Checks API as the org-owned checks App: its first steps
+# open an in_progress App check, its last step (always) closes that exact check run with the job's result.
+# Every attempt, a selective rerun of this one job included, opens its own pending check, so a prior App
+# success at the same SHA never stands in for a newer evaluation. Plan step S2,
+# `plans/2026-11-16-unforgeable-required-checks.md` in the aec repo. A required check matches by name AND
+# publisher, so once the `main promotion gate` ruleset pins that App, a same-name job or Checks-API run from
+# a PR no longer satisfies it. The job runs in the `guard-checks` Environment (the App credentials live only
+# there, restricted to main and staging); only the mint step reads the key, and the token reaches only the
+# open and close steps. The App check's details_url has no /job/ segment, so the forged-name detector below
+# does not mistake it for a PR job. Residual: if the mint or open step fails, this attempt has no App check
+# of its own, so an App success from an earlier attempt at the same SHA could still stand. Each App check
+# carries external_id "<run_id>-<run_attempt>"; the merging cop compares the latest App check's external_id
+# with the latest guard run attempt for the head right before merging and treats a mismatch as not fresh
+# (plan S4). A workflow cannot supersede a check without the credential it failed to get.
 #
 # Default-branch rule: GitHub loads a pull_request_target workflow file from the
 # repository DEFAULT branch. In a staging-default repo this file on staging governs
@@ -66,7 +80,41 @@ jobs:
     # This job IS the required check: its exit code is the guard result.
     name: PRs into main must come from staging
     runs-on: ubuntu-latest
+    # The App id (variable) and private key (secret) exist only in this Environment, limited to main and staging.
+    environment: guard-checks
     steps:
+      # Every attempt of this job, a selective rerun included, opens its own in_progress App check first and
+      # closes that exact check run last, so a prior App success at the same SHA never stands in for a newer
+      # evaluation. A failed mint or open fails the job (the steps below are skipped): fail closed.
+      - name: Mint a checks-App token
+        id: app
+        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        with:
+          app-id: ${{ vars.CHECKS_APP_ID }}
+          private-key: ${{ secrets.CHECKS_APP_PRIVATE_KEY }}
+          permission-checks: write
+      - name: Open the App check as in progress
+        id: open
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -eu
+          # external_id names the workflow run attempt that published this check, so a reader can tell
+          # whether the latest App check is the one the latest guard attempt opened.
+          id=$(GH_TOKEN="$APP_TOKEN" gh api -X POST "repos/$REPO/check-runs" \
+            -f name="PRs into main must come from staging" \
+            -f head_sha="$HEAD_SHA" \
+            -f status=in_progress \
+            -f external_id="$RUN_ID-$RUN_ATTEMPT" \
+            -f details_url="$RUN_URL" \
+            --jq .id)
+          [ -n "$id" ] || { echo "::error::the checks App returned no check run id"; exit 1; }
+          echo "check_run_id=$id" >> "$GITHUB_OUTPUT"
       - name: Checkout trusted default-branch commit (not PR head)
         # actions/checkout@v7 refuses to fetch fork PR code under pull_request_target. This step selects
         # the commit this run loaded the workflow from (github.sha), so it is unaffected. Never add allow-unsafe-pr-checkout.
@@ -75,6 +123,7 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Check head branch and scan for forged same-name checks
+        id: decide
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
@@ -136,3 +185,26 @@ jobs:
             exit 1
           fi
           echo "head '$HEAD_REF' from '$HEAD_REPO' is an allowed source for main of $REPO"
+      - name: Close the App check with this attempt's result
+        # Runs after success, failure and cancellation alike, and closes exactly the check run this attempt opened.
+        # If the open step never produced an id there is nothing of this attempt's to close.
+        if: ${{ always() && steps.open.outputs.check_run_id != '' }}
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          CHECK_RUN_ID: ${{ steps.open.outputs.check_run_id }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -eu
+          case "$JOB_STATUS" in
+            success) conclusion=success; summary="The head is an allowed source for main." ;;
+            cancelled) conclusion=cancelled; summary="The guard job was cancelled; re-run it." ;;
+            *) conclusion=failure; summary="The guard job rejected this PR or could not complete; see the linked run." ;;
+          esac
+          GH_TOKEN="$APP_TOKEN" gh api -X PATCH "repos/$REPO/check-runs/$CHECK_RUN_ID" \
+            -f status=completed \
+            -f conclusion="$conclusion" \
+            -f details_url="$RUN_URL" \
+            -f "output[title]=PRs into main must come from staging" \
+            -f "output[summary]=$summary"
