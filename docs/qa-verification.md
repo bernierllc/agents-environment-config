@@ -169,3 +169,4 @@ Use a second scratch repo holding `.agent-rules/team/example-rule.md` (`name: ex
 7. Step 2 with `--gate ci_green=pass` given twice: prints `matt` and "given twice"; exit 1.
 8. Step 2 prints only the four answer lines: no update notice, org warning or prompt.
 9. Compile a copy of the example with `*.*.*` set to `agent`: exit 1 (a non-matt catch-all would make a missing rule fail open).
+10. With `AEC_AUTHORITY_FILE` set to a valid policy, run `check` with `--policy ""`; then unset the flag and set `AEC_AUTHORITY_FILE=""`. Both answer `matt`, exit 1 (an empty selection never falls through).

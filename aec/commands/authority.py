@@ -129,7 +129,7 @@ def load_yaml(path: Path) -> Dict[str, dict]:
 def load_json(path: Path) -> Dict[str, dict]:
     try:
         data = json.loads(_read(path), object_pairs_hook=_json_no_duplicates)
-    except json.JSONDecodeError as e:
+    except (ValueError, RecursionError) as e:  # ValueError covers JSONDecodeError and int-size limits
         raise PolicyError(f"{path}: not valid JSON: {e}") from e
     return validate(data)
 
@@ -144,14 +144,23 @@ def compile_policy(src: Path, out: Optional[Path] = None) -> Path:
     return out
 
 
+def _expand(raw: str, what: str) -> Path:
+    if not raw:
+        raise PolicyError(f"{what} is set but empty")
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError as e:  # ~user that does not exist
+        raise PolicyError(f"{what}: {e}") from e
+
+
 def policy_path(explicit: Optional[str]) -> Path:
-    """The one policy file to read. The first one named wins; no fallthrough."""
-    if explicit:
-        return Path(explicit).expanduser()
+    """The one policy file to read. The first one named wins, even if empty; no fallthrough."""
+    if explicit is not None:
+        return _expand(explicit, "--policy")
     env = os.environ.get("AEC_AUTHORITY_FILE")
-    if env:
-        return Path(env).expanduser()
-    return DEFAULT_POLICY.expanduser()
+    if env is not None:
+        return _expand(env, "AEC_AUTHORITY_FILE")
+    return _expand(str(DEFAULT_POLICY), "default policy path")
 
 
 def candidates(key: str):
@@ -218,8 +227,9 @@ def run_compile(src: str, out: Optional[str]) -> int:
 def run_check(key: str, actor: str, gate: List[str], policy: Optional[str], as_json: bool) -> int:
     import sys
 
-    path = policy_path(policy)
+    path = None
     try:
+        path = policy_path(policy)
         gates = parse_gates(gate)
         parse_key(key, query=True)
         if not actor:
@@ -228,7 +238,7 @@ def run_check(key: str, actor: str, gate: List[str], policy: Optional[str], as_j
     except (PolicyError, OSError) as e:
         print(f"authority check: {e}; answering matt", file=sys.stderr)
         result = {"level": "matt", "matched": None, "source": None, "reason": str(e)}
-    result = {"key": key, "actor": actor, "policy": str(path), **result}
+    result = {"key": key, "actor": actor, "policy": str(path) if path else None, **result}
     if as_json:
         print(json.dumps(result, indent=2))
     else:

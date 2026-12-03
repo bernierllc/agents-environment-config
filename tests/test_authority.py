@@ -140,6 +140,33 @@ def test_env_pointing_at_missing_file_does_not_fall_through(isolated, compiled, 
     assert r.exit_code == 1
 
 
+def test_empty_policy_flag_does_not_fall_through_to_env(isolated, compiled, monkeypatch):
+    monkeypatch.setenv("AEC_AUTHORITY_FILE", str(compiled))
+    r = check("merge.main.prod", "--actor", "traffic_cop", *gate_args(), "--policy", "")
+    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
+
+
+def test_empty_env_does_not_fall_through_to_default(isolated, compiled, monkeypatch):
+    default = isolated / "home" / ".config" / "aec" / "authority.json"
+    default.parent.mkdir(parents=True)
+    default.write_text(compiled.read_text())
+    monkeypatch.setenv("AEC_AUTHORITY_FILE", "")
+    r = check("merge.main.prod", "--actor", "traffic_cop", *gate_args())
+    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
+
+
+def test_unknown_tilde_user_answers_matt(isolated):
+    r = check("a.b.c", "--actor", "x", "--policy", "~aec-no-such-user-xyz/p.json")
+    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
+
+
+def test_oversized_int_in_policy_answers_matt(isolated):
+    bad = isolated / "big.json"
+    bad.write_text('{"a.b.c": ' + "9" * 5000 + "}")
+    r = check("a.b.c", "--actor", "x", "--policy", str(bad))
+    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
+
+
 def test_default_path_used_when_nothing_named(isolated, compiled):
     default = isolated / "home" / ".config" / "aec" / "authority.json"
     default.parent.mkdir(parents=True)
