@@ -116,6 +116,7 @@ def test_compile_writes_json_next_to_yaml(tmp_path):
     "2026-99-99: {level: agent, owner: o, source: s}\n",  # PyYAML raises ValueError, not YAMLError
     "!!int " + "9" * 5000 + ": {level: agent, owner: o, source: s}\n",
     "a.b.c: " + "[" * 600 + "]" * 600 + "\n",  # RecursionError
+    "a.b.c: {level: agent, owner: o, source: !!timestamp garbage}\n",  # AttributeError from the constructor
 ])
 def test_compile_rejects(tmp_path, text):
     with pytest.raises(authority.PolicyError):

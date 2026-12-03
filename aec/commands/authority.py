@@ -129,7 +129,7 @@ def _json_no_duplicates(pairs):
 def load_yaml(path: Path) -> Dict[str, dict]:
     try:
         data = yaml.load(_read(path), Loader=_NoDuplicatesLoader)
-    except (yaml.YAMLError, ValueError, RecursionError) as e:  # bad dates, huge ints and deep nesting raise these
+    except Exception as e:  # PyYAML constructors raise arbitrary types (AttributeError for !!timestamp garbage); any loader failure is a policy error
         raise PolicyError(f"{path}: not valid YAML: {type(e).__name__}: {str(e)[:200]}") from e
     return validate(data)
 
