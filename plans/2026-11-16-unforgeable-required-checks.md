@@ -406,12 +406,23 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
      server-side. The Actions job is no longer the trust anchor (the App check is, and a forged Actions job is still
      named at PR time by `check-forged-gate-names.py`); it only guarantees that a newer attempt cannot be ignored.
      The App-only ruleset waits until a server-side gate that is atomic with the merge exists, as a separate plan.
-     Test: a probe PR whose metadata is edited while the first run's App success exists, with the second run held
-     queued, is refused by GitHub's own merge check, not by the cop.
+     Limit (Codex P1 on 66121d16): the liveness context is scoped to the commit, not to the PR, and GitHub reads the
+     latest check suite per workflow on that SHA. If two open PRs share one head SHA, the target's newer attempt can
+     fail minting and a later successful suite for the other PR can displace it. Distinct context names do not change
+     that. The merge path therefore refuses (in the cop script of step 3, before the merge) whenever more than one
+     open PR has the target's head SHA, and the S2b script of step 1 keeps binding to the target PR. A direct
+     merge by a human outside the cop path is not covered by that refusal; it stays open until the server-side
+     atomic gate exists.
+     Probes, each run on a probe PR, not argued from documentation: (a) a metadata edit while the first run's App
+     success exists, with the second run held queued, is refused by GitHub's own merge check, not by the cop;
+     (b) the same-name case: with the App check and the Actions job both required for one context name, failing or
+     removing either alone blocks the merge, so both publisher pins are enforced independently; (c) two open PRs
+     sharing one head SHA, the cop refuses.
   Done when the script, the reconcile and the guard wiring are merged AND deployed to the path that actually
-  merges: the claude-skills change reaches this repo's pinned skills and the merging cop's installed hook, and a
-  fixture of a stale App success followed by a newer failed attempt is shown to be refused there. A merged PR in
-  another repo does not count. Only then change the ruleset pin.
+  merges: the claude-skills change reaches this repo's pinned skills and the merging cop's installed hook, a
+  fixture of a stale App success followed by a newer failed attempt is shown to be refused there, AND probes (a)
+  and (b) show GitHub's own merge check refusing. A merged PR in another repo does not count. Only then change the
+  ruleset pin.
 - S3. Probe PR: a branch that adds a same-name job AND a same-name Checks API call is blocked.
 - S4. Decision: keep `check-forged-gate-names.py` as defence in depth. With the pin in place it can no longer be the
   only control, but it still names a forged job at PR time, at no cost. Revisit only if it becomes a maintenance
