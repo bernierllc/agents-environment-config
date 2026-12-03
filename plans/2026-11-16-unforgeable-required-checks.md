@@ -78,7 +78,7 @@ repo-level create returned 422).
    and publish the named check with it.
 4. Pin the required checks to the App's integration_id in the ruleset
    (`required_status_checks: [{"context": "<name>", "integration_id": <app id>}]`), so a check published by Actions
-   never satisfies them.
+   never satisfies them. Only after step S2b (freshness enforcement, below) is deployed to the merge path.
 
 Facts that shape B, verified against GitHub's documented behaviour:
 
@@ -99,7 +99,7 @@ Facts that shape B, verified against GitHub's documented behaviour:
   Environment secret.
 - **Who does what.** Creating the App, installing it and setting an Environment's branch restriction and secret are
   owner actions (the App and the protection rule are outside what an automation agent may change). Workflow edits and
-  the ruleset re-pin follow once the App id exists.
+  the ruleset re-pin follow once the App id exists and step S2b (freshness enforcement) is deployed to the merge path.
 
 ## Affected surfaces
 
@@ -371,13 +371,17 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
   new App check supersedes the old success. Once the ruleset requires only the App's check, that stale success still
   satisfies the context although the latest guard attempt never evaluated the PR. A workflow cannot close this
   itself (it fails exactly where it has no credential). Build and test, in this order:
-  1. A script `scripts/check-guard-freshness.py` that takes the head's check runs and workflow runs and exits
-     non-zero unless the latest `main via staging` run attempt for the head (failed, cancelled or still pending
-     attempts included) has an App-published check (app id 6029937) whose `external_id` equals
+  1. A script `scripts/check-guard-freshness.py` that takes the target PR number, the head's check runs and the
+     workflow runs and exits non-zero unless the latest run attempt of the trusted guard workflow for that PR
+     (identified by the pinned workflow path `.github/workflows/main-via-staging.yml`, event `pull_request_target`
+     and the PR association, never by workflow name and head SHA alone, because check runs are shared by SHA and a
+     rejected promotion from another branch can share its head with an authorized one; failed, cancelled or still
+     pending attempts included) has an App-published check (app id 6029937) whose `external_id` equals
      `<run_id>-<run_attempt>` and whose status is completed with conclusion success. Missing or malformed
      `external_id` is not fresh. Fails closed on empty or unreadable input. Tests cover: stale success then failed
      mint, stale success then cancelled run, stranded in_progress App check, missing external_id, a check by another
-     app, the fresh case.
+     app, two PRs sharing one head SHA (one rejected, one authorized: the authorized PR's fresh check must not
+     satisfy the rejected one), a same-named workflow at another path, the fresh case.
   2. Reconcile the stranded check (Codex P2 on #219): the close step finds its App check by `external_id`, not only
      by the open step's output, so a cancel between the POST and the output write cannot leave an `in_progress`
      check; tests for the cancel and API-failure windows.
@@ -386,7 +390,10 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
      exact head.
   Alternative that needs no new code: keep requiring the Actions-published job (integration 15368) for this context in
   addition to the App check. Rejected as the default because it leaves the forgeable publisher in the ruleset.
-  Done when the script, the reconcile and the guard wiring are merged; only then change the ruleset pin.
+  Done when the script, the reconcile and the guard wiring are merged AND deployed to the path that actually
+  merges: the claude-skills change reaches this repo's pinned skills and the merging cop's installed hook, and a
+  fixture of a stale App success followed by a newer failed attempt is shown to be refused there. A merged PR in
+  another repo does not count. Only then change the ruleset pin.
 - S3. Probe PR: a branch that adds a same-name job AND a same-name Checks API call is blocked.
 - S4. Decision: keep `check-forged-gate-names.py` as defence in depth. With the pin in place it can no longer be the
   only control, but it still names a forged job at PR time, at no cost. Revisit only if it becomes a maintenance
