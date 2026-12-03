@@ -410,14 +410,21 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
      latest check suite per workflow on that SHA. If two open PRs share one head SHA, the target's newer attempt can
      fail minting and a later successful suite for the other PR can displace it. Distinct context names do not change
      that. The merge path therefore refuses (in the cop script of step 3, before the merge) whenever more than one
-     open PR has the target's head SHA, and the S2b script of step 1 keeps binding to the target PR. A direct
-     merge by a human outside the cop path is not covered by that refusal; it stays open until the server-side
-     atomic gate exists.
+     open PR has the target's head SHA, and the S2b script of step 1 keeps binding to the target PR. That refusal
+     narrows the window; it does not close it (Codex P1 on da1614a3): a second PR can acquire the SHA after the
+     refusal check and before GitHub evaluates the merge, and its later successful suite displaces the target's
+     failed attempt. The cop path and a direct human merge therefore both keep this residual until a merge-atomic
+     gate exists. No step in this plan claims to close it. It is tracked in
+     `2026-12-02-merge-atomic-gate.md`, and S2b's ruleset change stays blocked on that plan landing or on the
+     owner recording, in this file, that the residual is accepted.
      Probes, each run on a probe PR, not argued from documentation: (a) a metadata edit while the first run's App
      success exists, with the second run held queued, is refused by GitHub's own merge check, not by the cop;
      (b) the same-name case: with the App check and the Actions job both required for one context name, failing or
      removing either alone blocks the merge, so both publisher pins are enforced independently; (c) two open PRs
-     sharing one head SHA, the cop refuses.
+     sharing one head SHA, the cop refuses; (d) the interleaving the refusal cannot see: the second PR is opened
+     on the target's head after the cop's refusal check and before the merge request, and its successful suite is
+     observed displacing the target's failed attempt. Probe (d) measures the residual and is the acceptance test of
+     the merge-atomic gate plan; it is not expected to pass under this plan.
   Done when the script, the reconcile and the guard wiring are merged AND deployed to the path that actually
   merges: the claude-skills change reaches this repo's pinned skills and the merging cop's installed hook, a
   fixture of a stale App success followed by a newer failed attempt is shown to be refused there, AND probes (a)

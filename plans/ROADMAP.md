@@ -72,6 +72,10 @@ unit of impact lives — not a contract.
   API). Interim detector covers the job case; the permanent fix is our own GitHub App as the only publisher
   (option B, chosen 2026-12-02). S1 (App and per-repo Environment setup) is the owner's; S2 to S4 wait on it.
 
+- [Merge-atomic required checks](2026-12-02-merge-atomic-gate.md): checks are scoped to the commit, so a second
+  PR on the same head SHA can displace the target's failed attempt after any cop-side check. Merge queue or a
+  PR-bound server-side check; probe (d) of S2b step 4 is the acceptance test. Not started.
+
 - [Stale skills fail loudly](2026-11-21-stale-skills-fail-loudly.md): `aec update` reports stale skills and exits 0,
   `aec upgrade` always exits 0, `run-script` silently runs an older repo copy, `doctor` ignores vendored versions, and
   re-vendoring from a stale source ships old checkers. Exit-code contract (14 = work remains), `run-script` and `doctor`
