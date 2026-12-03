@@ -122,6 +122,10 @@ def _cli_callback(
     if debug:
         from .lib.debug import enable_debug
         enable_debug()
+    if ctx.invoked_subcommand == "authority":
+        # Guards call `aec authority check` and parse its stdout: it must never prompt,
+        # print org warnings, or register the exit-time update check (a network call).
+        return
     _apply_prompt_globals(answers, non_interactive, defaults)
     _load_org_prompt_answers()
     if ctx.invoked_subcommand is None:

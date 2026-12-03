@@ -166,3 +166,6 @@ Use a second scratch repo holding `.agent-rules/team/example-rule.md` (`name: ex
 4. Same as 2 with `--gate ci_green=fail`, then with the `ci_green` gate left out; each prints `matt` naming `ci_green`; exit 1.
 5. From an empty directory with `AEC_AUTHORITY_FILE` unset and no `~/.config/aec/authority.json`: step 2 without `--policy` prints the missing-file reason on stderr and `matt`; exit 1. Set `AEC_AUTHORITY_FILE` to a missing path while `~/.config/aec/authority.json` exists: still `matt` (no fallthrough).
 6. Add a duplicate key to a copy of the example and compile it; exit 1 naming the key and line.
+7. Step 2 with `--gate ci_green=pass` given twice: prints `matt` and "given twice"; exit 1.
+8. Step 2 prints only the four answer lines: no update notice, org warning or prompt.
+9. Compile a copy of the example with `*.*.*` set to `agent`: exit 1 (a non-matt catch-all would make a missing rule fail open).

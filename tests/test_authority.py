@@ -105,6 +105,8 @@ def test_compile_writes_json_next_to_yaml(tmp_path):
     "a.b.c: {level: agent, owner: o, source: s, requires: [ci, '']}\n",
     '"*.*.*": {level: agent, owner: o, source: s}\n',
     "[]\n",
+    '"a.b.c\\n": {level: agent, owner: o, source: s}\n',
+    "a.b.c: {level: \"agent\\n\", owner: o, source: s}\n",
 ])
 def test_compile_rejects(tmp_path, text):
     with pytest.raises(authority.PolicyError):
@@ -198,3 +200,69 @@ def test_malformed_gate_answers_matt(isolated, compiled, bad):
 
 def test_wildcard_query_answers_matt(isolated, compiled):
     assert check("push.*.dev", "--actor", "x", "--policy", str(compiled)).exit_code == 1
+
+
+# --- review round 1 (Codex) ---
+
+def test_duplicate_gate_answers_matt(isolated, compiled):
+    for order in (["head_matches=fail", "head_matches=pass"], ["head_matches=pass", "head_matches=fail"]):
+        extra = gate_args(head_matches=None) + ["--gate", order[0], "--gate", order[1]]
+        r = check("merge.main.prod", "--actor", "traffic_cop", "--policy", str(compiled), *extra)
+        assert r.exit_code == 1, r.output
+        assert "given twice" in r.output
+
+
+def test_json_duplicate_keys_rejected_at_check(isolated):
+    bad = isolated / "dup.json"
+    bad.write_text('{"a.b.c": {"level": "agent", "owner": "o", "source": "s", '
+                   '"requires": ["ci"], "requires": []}}')
+    r = check("a.b.c", "--actor", "x", "--policy", str(bad))
+    assert r.exit_code == 1
+    assert "duplicate key 'requires'" in r.output
+
+
+def test_trailing_newline_key_in_json_rejected(isolated):
+    bad = isolated / "nl.json"
+    bad.write_text(json.dumps({"a.b.c\n": _entry()}))
+    assert check("a.b.c", "--actor", "x", "--policy", str(bad)).exit_code == 1
+
+
+def test_non_utf8_policy_answers_matt(isolated):
+    bad = isolated / "bin.json"
+    bad.write_bytes(b"\xff\xfe")
+    r = check("a.b.c", "--actor", "x", "--policy", str(bad), "--json")
+    assert r.exit_code == 1
+    assert '"level": "matt"' in r.output
+
+
+def test_compile_refuses_to_overwrite_source(tmp_path):
+    src = tmp_path / "authority.json"  # a YAML source with the default output name
+    src.write_text("a.b.c: {level: agent, owner: o, source: s}\n")
+    with pytest.raises(authority.PolicyError):
+        authority.compile_policy(src)
+    other = tmp_path / "p.yaml"
+    other.write_text("a.b.c: {level: agent, owner: o, source: s}\n")
+    link = tmp_path / "link.yaml"
+    link.symlink_to(other)
+    with pytest.raises(authority.PolicyError):
+        authority.compile_policy(other, link)
+    assert other.read_text().startswith("a.b.c")
+
+
+def test_check_runs_no_ambient_hooks(isolated, compiled, monkeypatch):
+    """No prompts, org gate or exit-time update check (network) for authority."""
+    import atexit
+
+    from aec import cli
+
+    registered = []
+    monkeypatch.setattr(atexit, "register", lambda fn, *a, **k: registered.append(fn))
+
+    def boom(*a, **k):
+        raise AssertionError("ambient hook ran")
+
+    monkeypatch.setattr(cli, "_run_org_config_gate", boom)
+    monkeypatch.setattr(cli, "_load_org_prompt_answers", boom)
+    r = check("merge.main.prod", "--actor", "traffic_cop", "--policy", str(compiled), *gate_args())
+    assert r.exit_code == 0, r.output
+    assert registered == []

@@ -14,6 +14,9 @@ A policy is a YAML map keyed ``action.target.env`` (each segment lowercase
 ``aec authority check`` answers one key for one actor and set of gate results.
 It never calls the network. Anything it cannot prove answers ``matt``.
 
+A ``*.*.*`` entry, when present, must be ``matt``: it catches every action no
+other entry names, so anything else would make a missing rule fail open.
+
 Lookup: the exact key first, then wildcards from most to least specific:
 fewest wildcards first, and on a tie a wildcard further right beats one
 further left (merge.main.* beats merge.*.prod beats *.main.prod).
@@ -28,8 +31,8 @@ from typing import Dict, List, Optional, Tuple
 
 import yaml
 
-SEGMENT = re.compile(r"^([a-z0-9][a-z0-9-]*|\*)$")
-LEVEL = re.compile(r"^(matt|agent|agent\+notify|veto-window:[1-9][0-9]*)$")
+SEGMENT = re.compile(r"[a-z0-9-]+|\*")  # used with fullmatch: `$` would accept a trailing newline
+LEVEL = re.compile(r"matt|agent|agent\+notify|veto-window:[1-9][0-9]*")
 FIELDS = {"level", "owner", "source", "actors", "requires"}
 DEFAULT_POLICY = Path("~/.config/aec/authority.json")
 
@@ -61,7 +64,7 @@ _NoDuplicatesLoader.add_constructor(
 
 def parse_key(key: str, query: bool = False) -> List[str]:
     parts = key.split(".") if isinstance(key, str) else []
-    if len(parts) != 3 or not all(SEGMENT.match(p) for p in parts):
+    if len(parts) != 3 or not all(SEGMENT.fullmatch(p) for p in parts):
         raise PolicyError(f"bad key {key!r}: want action.target.env, each [a-z0-9-] or '*'")
     if query and "*" in parts:
         raise PolicyError(f"bad query {key!r}: name a concrete action, no '*'")
@@ -82,7 +85,7 @@ def validate(policy) -> Dict[str, dict]:
         extra = set(entry) - FIELDS
         if extra:
             raise PolicyError(f"{key}: unknown fields {sorted(extra)}")
-        if not isinstance(entry.get("level"), str) or not LEVEL.match(entry["level"]):
+        if not isinstance(entry.get("level"), str) or not LEVEL.fullmatch(entry["level"]):
             raise PolicyError(
                 f"{key}: level must be matt, agent, agent+notify or veto-window:<hours>; "
                 f"got {entry.get('level')!r}"
@@ -99,9 +102,25 @@ def validate(policy) -> Dict[str, dict]:
     return policy
 
 
+def _read(path: Path) -> str:
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except UnicodeDecodeError as e:
+        raise PolicyError(f"{path}: not UTF-8 text: {e}") from e
+
+
+def _json_no_duplicates(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise PolicyError(f"duplicate key {key!r}")
+        out[key] = value
+    return out
+
+
 def load_yaml(path: Path) -> Dict[str, dict]:
     try:
-        data = yaml.load(Path(path).read_text(), Loader=_NoDuplicatesLoader)
+        data = yaml.load(_read(path), Loader=_NoDuplicatesLoader)
     except yaml.YAMLError as e:
         raise PolicyError(f"{path}: not valid YAML: {e}") from e
     return validate(data)
@@ -109,7 +128,7 @@ def load_yaml(path: Path) -> Dict[str, dict]:
 
 def load_json(path: Path) -> Dict[str, dict]:
     try:
-        data = json.loads(Path(path).read_text())
+        data = json.loads(_read(path), object_pairs_hook=_json_no_duplicates)
     except json.JSONDecodeError as e:
         raise PolicyError(f"{path}: not valid JSON: {e}") from e
     return validate(data)
@@ -118,6 +137,8 @@ def load_json(path: Path) -> Dict[str, dict]:
 def compile_policy(src: Path, out: Optional[Path] = None) -> Path:
     policy = load_yaml(src)
     out = Path(out) if out else Path(src).with_name("authority.json")
+    if out.exists() and out.samefile(src):  # samefile also catches symlinks and hard links
+        raise PolicyError(f"output {out} is the source file; pass a different --out")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(policy, indent=2, sort_keys=True) + "\n")
     return out
@@ -176,6 +197,8 @@ def parse_gates(raw: List[str]) -> Dict[str, str]:
         name, sep, state = item.partition("=")
         if not sep or not name or state not in ("pass", "fail"):
             raise PolicyError(f"bad --gate {item!r}: want <name>=pass|fail")
+        if name in gates:
+            raise PolicyError(f"--gate {name} given twice")
         gates[name] = state
     return gates
 
