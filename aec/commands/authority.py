@@ -317,6 +317,8 @@ def _diagnose(message: str) -> None:
     """Best-effort stderr note: escaped to ascii, and never raised, because a raise here prints no answer."""
     import sys
 
+    if sys.stderr is None:  # stderr closed before start: print(file=None) would write to stdout
+        return
     try:
         print(f"authority check: {_ascii(message)}; answering human", file=sys.stderr)
     except (OSError, ValueError):  # stderr closed or broken; the answer on stdout carries the reason

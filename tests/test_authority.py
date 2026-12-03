@@ -369,15 +369,17 @@ def test_unprintable_policy_text_answers_human(monkeypatch, capsys, isolated, as
     assert ('"level": "human"' in out) if as_json else out.splitlines()[0] == "human"
 
 
+@pytest.mark.parametrize("stream", ["closed", "none"])
 @pytest.mark.parametrize("args", [("--gate", "g=pass", "--gate", "g=pass"), ("--actor", "c\udcffp")])
-def test_closed_stderr_still_answers_human(monkeypatch, capsys, agent_policy, args):
-    # Both diagnostics (parse error, unprintable answer) run before stdout; a closed stderr must not stop the answer.
+def test_closed_stderr_still_answers_human(monkeypatch, capsys, agent_policy, args, stream):
+    # Both diagnostics (parse error, unprintable answer) run before stdout: a stderr closed later must not stop the
+    # answer, and one closed before start (sys.stderr is None, so print would go to stdout) must not prefix it.
     import io
     import sys
 
     closed = io.StringIO()
     closed.close()
-    monkeypatch.setattr(sys, "stderr", closed)
+    monkeypatch.setattr(sys, "stderr", closed if stream == "closed" else None)
     code, out = main_check(monkeypatch, capsys, "authority", "check", "a.b.c", "--actor", "cop",
                            "--policy", str(agent_policy), *args)
     assert code == 1
