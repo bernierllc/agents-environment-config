@@ -415,8 +415,9 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
      refusal check and before GitHub evaluates the merge, and its later successful suite displaces the target's
      failed attempt. The cop path and a direct human merge therefore both keep this residual until a merge-atomic
      gate exists. No step in this plan claims to close it. It is tracked in
-     `2026-12-02-merge-atomic-gate.md`, and S2b's ruleset change stays blocked on that plan landing or on the
-     owner recording, in this file, that the residual is accepted.
+     `2026-12-02-merge-atomic-gate.md`, and S2b's ruleset change stays blocked until that plan's gate is
+     deployed and probe (d) shows GitHub's own merge check refusing, or the owner records, in this file, that the
+     residual is accepted. Merging the plan document alone unblocks nothing.
      Probes, each run on a probe PR, not argued from documentation: (a) a metadata edit while the first run's App
      success exists, with the second run held queued, is refused by GitHub's own merge check, not by the cop;
      (b) the same-name case: with the App check and the Actions job both required for one context name, failing or
@@ -428,7 +429,9 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
   Done when the script, the reconcile and the guard wiring are merged AND deployed to the path that actually
   merges: the claude-skills change reaches this repo's pinned skills and the merging cop's installed hook, a
   fixture of a stale App success followed by a newer failed attempt is shown to be refused there, AND probes (a)
-  and (b) show GitHub's own merge check refusing. A merged PR in another repo does not count. Only then change the
+  and (b) show GitHub's own merge check refusing, AND either the merge-atomic gate of
+  `2026-12-02-merge-atomic-gate.md` is deployed with probe (d) refused by GitHub's own merge check, or the owner has
+  recorded in this file that the shared-head residual is accepted. A merged PR in another repo does not count. Only then change the
   ruleset pin.
 - S3. Probe PR: a branch that adds a same-name job AND a same-name Checks API call is blocked.
 - S4. Decision: keep `check-forged-gate-names.py` as defence in depth. With the pin in place it can no longer be the
