@@ -296,6 +296,21 @@ def run_check_argv(argv: List[str]) -> int:
     return run_check(ns.key, ns.actor, ns.gate, ns.policy, ns.as_json)
 
 
+def _printable(result: dict, encoding: Optional[str]) -> bool:
+    """True when every value is valid text (no lone surrogates) the terminal's encoding can print."""
+    text = json.dumps(result, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+        text.encode(encoding or "utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _ascii(value: Optional[str]) -> Optional[str]:
+    return None if value is None else value.encode("ascii", "backslashreplace").decode("ascii")
+
+
 def run_check(key: Optional[str], actor: Optional[str], gate: List[str], policy: Optional[str],
               as_json: bool, error: Optional[PolicyError] = None) -> int:
     import sys
@@ -314,6 +329,12 @@ def run_check(key: Optional[str], actor: Optional[str], gate: List[str], policy:
         print(f"authority check: {e}; answering matt", file=sys.stderr)
         result = {"level": "matt", "matched": None, "source": None, "reason": str(e)}
     result = {"key": key, "actor": actor, "policy": str(path) if path else None, **result}
+    if not _printable(result, sys.stdout.encoding):
+        # An answer that cannot be printed is unproven: decide before printing anything, so no partial answer.
+        print("authority check: policy or argument text cannot be printed; answering matt", file=sys.stderr)
+        safe = {k: _ascii(result[k]) for k in ("key", "actor", "policy")}
+        result = {**safe, "level": "matt", "matched": None, "source": None,
+                  "reason": "policy or argument text cannot be printed"}
     if as_json:
         print(json.dumps(result, indent=2))
     else:

@@ -350,6 +350,15 @@ def test_main_answers_agent(monkeypatch, capsys, agent_policy):
     assert (code, out.splitlines()[0]) == (0, "agent")
 
 
+@pytest.mark.parametrize("as_json", [[], ["--json"]])
+def test_unprintable_policy_text_answers_matt(monkeypatch, capsys, isolated, as_json):
+    p = isolated / "surrogate.json"
+    p.write_text('{"a.b.c": {"level": "agent", "owner": "o", "source": "\\ud800", "actors": ["cop"]}}')
+    code, out = main_check(monkeypatch, capsys, "authority", "check", "a.b.c", "--actor", "cop", "--policy", str(p), *as_json)
+    assert code == 1
+    assert ('"level": "matt"' in out) if as_json else out.splitlines()[0] == "matt"
+
+
 @pytest.mark.parametrize("argv", [
     ["--version", "authority", "check"], ["--json", "authority", "check"], ["-V", "authority", "check"],
     ["--answers", "x", "authority", "check"], ["--answers=x", "authority", "check"],
