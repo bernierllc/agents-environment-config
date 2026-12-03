@@ -3,6 +3,7 @@ PR into main (the replay itself: test_replay_promote_slice.py)."""
 import hashlib
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -41,13 +42,40 @@ CHECK_NAME = "PRs into main must come from staging"
 
 
 def _job():
-    (job,) = DOC["jobs"].values()
-    return job
+    """The guard job: the legacy Actions-published check, the one that decides, and the App check's lifecycle."""
+    return DOC["jobs"]["guard"]
+
+
+def _step(step_id):
+    (step,) = [s for s in _job()["steps"] if s.get("id") == step_id]
+    return step
+
+
+def _close():
+    (step,) = [s for s in _job()["steps"] if s.get("name", "").startswith("Close the App check")]
+    return step
+
+
+def _fake_gh(tmp_path, reply=""):
+    """A `gh` that logs its argv and prints `reply`; returns (bin dir, log path)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "gh.log"
+    gh = bin_dir / "gh"
+    gh.write_text(f'#!/bin/bash\nprintf "%s\\n" "$*" >> {log}\nprintf "%s" "{reply}"\n')
+    gh.chmod(0o755)
+    return bin_dir, log
+
+
+def test_the_workflow_has_exactly_the_guard_job():
+    # One job, so every attempt (a selective rerun of it included) opens and closes its own App check.
+    assert set(DOC["jobs"]) == {"guard"}
 
 
 def test_the_job_itself_is_the_required_check():
     # Mirrors review-gate.yml's `Review Gate`: a pull_request_target job's check run lands on the PR head.
     assert _job()["name"] == CHECK_NAME
+    assert "needs" not in _job()
 
 
 def test_no_concurrency_group_so_a_cancelled_run_cannot_strand_the_required_check():
@@ -70,10 +98,95 @@ def test_checkout_is_v7_pinned_to_the_event_sha_without_unsafe_pr_checkout():
     assert "Never add allow-unsafe-pr-checkout" in WORKFLOW
 
 
-def test_no_step_publishes_a_hand_made_check_run():
-    assert "/check-runs\"" not in WORKFLOW and "check-runs/" not in WORKFLOW
-    assert "-X POST" not in WORKFLOW and "-X PATCH" not in WORKFLOW
-    assert "publish-guard-result" not in WORKFLOW
+def test_the_job_runs_in_the_guard_checks_environment():
+    assert _job()["environment"] == "guard-checks"
+
+
+def test_the_app_steps_wrap_the_decision_open_first_and_close_last_always():
+    names = [s.get("id") or s["name"] for s in _job()["steps"]]
+    assert names[:2] == ["app", "open"]  # mint then open, before anything can fail or hang
+    assert names[-1] == _close()["name"]
+    assert names.index("decide") > names.index("open")
+    assert _close()["if"] == "${{ always() && steps.open.outputs.check_run_id != '' }}"
+
+
+def test_the_app_token_action_is_pinned_by_full_sha_and_reads_the_environment_credentials():
+    (mint,) = [s for s in _job()["steps"] if "create-github-app-token" in str(s.get("uses", ""))]
+    assert re.fullmatch(r"actions/create-github-app-token@[0-9a-f]{40}", mint["uses"])
+    assert mint["with"]["app-id"] == "${{ vars.CHECKS_APP_ID }}"
+    assert mint["with"]["private-key"] == "${{ secrets.CHECKS_APP_PRIVATE_KEY }}"
+    assert mint["with"]["permission-checks"] == "write"
+    assert not any(k.startswith("permission-") and k != "permission-checks" for k in mint["with"])
+
+
+def test_only_the_mint_step_references_the_key_and_only_open_and_close_receive_the_token():
+    holders = [s.get("id") or s["name"] for s in _job()["steps"] if "CHECKS_APP_PRIVATE_KEY" in json.dumps(s)]
+    assert holders == ["app"]
+    users = [s.get("id") or s["name"] for s in _job()["steps"] if "steps.app.outputs.token" in json.dumps(s)]
+    assert users == ["open", _close()["name"]]
+
+
+def test_the_decision_step_never_sees_the_app_token_or_writes_a_check_run():
+    decide = json.dumps(_step("decide"))
+    assert "steps.app" not in decide and "-X POST" not in decide and "-X PATCH" not in decide
+
+
+def test_the_open_step_creates_an_in_progress_check_and_exports_its_id(tmp_path):
+    step = _step("open")
+    assert "${{" not in step["run"]
+    assert step["env"]["APP_TOKEN"] == "${{ steps.app.outputs.token }}"
+    bin_dir, log = _fake_gh(tmp_path, reply="4242")
+    out = tmp_path / "out"
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "REPO": "my-org/my-repo",
+           "HEAD_SHA": "deadbeef", "RUN_URL": "https://example.test/run/1", "APP_TOKEN": "unused",
+           "RUN_ID": "777", "RUN_ATTEMPT": "3", "GITHUB_OUTPUT": str(out)}
+    proc = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert out.read_text() == "check_run_id=4242\n"
+    (call,) = log.read_text().splitlines()
+    assert call.startswith("api -X POST repos/my-org/my-repo/check-runs")
+    assert f"name={CHECK_NAME}" in call and "head_sha=deadbeef" in call and "status=in_progress" in call
+    assert "conclusion" not in call
+    # the check names the run attempt that published it, so freshness is checkable at merge time
+    assert "external_id=777-3" in call
+    assert step["env"]["RUN_ID"] == "${{ github.run_id }}"
+    assert step["env"]["RUN_ATTEMPT"] == "${{ github.run_attempt }}"
+
+
+def test_the_open_step_fails_when_the_app_returns_no_id(tmp_path):
+    bin_dir, _ = _fake_gh(tmp_path, reply="")
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "REPO": "r/r", "HEAD_SHA": "x",
+           "RUN_URL": "u", "APP_TOKEN": "unused", "RUN_ID": "1", "RUN_ATTEMPT": "1",
+           "GITHUB_OUTPUT": str(tmp_path / "out")}
+    proc = subprocess.run(["bash", "-c", _step("open")["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode != 0
+
+
+def test_the_close_step_takes_its_inputs_through_env_never_inline_in_the_script():
+    close = _close()
+    assert "${{" not in close["run"]
+    assert close["env"]["CHECK_RUN_ID"] == "${{ steps.open.outputs.check_run_id }}"
+    assert close["env"]["JOB_STATUS"] == "${{ job.status }}"
+    assert close["env"]["APP_TOKEN"] == "${{ steps.app.outputs.token }}"
+
+
+def _run_close(tmp_path, job_status, check_run_id="4242"):
+    bin_dir, log = _fake_gh(tmp_path)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "REPO": "my-org/my-repo",
+           "JOB_STATUS": job_status, "CHECK_RUN_ID": check_run_id, "RUN_URL": "https://example.test/run/1",
+           "APP_TOKEN": "unused"}
+    proc = subprocess.run(["bash", "-c", _close()["run"]], env=env, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    return log.read_text().splitlines()
+
+
+@pytest.mark.parametrize("job_status,conclusion", [("success", "success"), ("failure", "failure"),
+                                                    ("cancelled", "cancelled"), ("", "failure")])
+def test_the_close_step_closes_the_opened_check_with_the_mapped_conclusion(tmp_path, job_status, conclusion):
+    (call,) = _run_close(tmp_path, job_status, "9001")
+    assert call.startswith("api -X PATCH repos/my-org/my-repo/check-runs/9001")
+    assert "status=completed" in call and f"conclusion={conclusion}" in call
+    assert "-X POST" not in call  # never a second check run beside the one this attempt opened
 
 
 def test_permissions_are_minimal():
@@ -88,7 +201,7 @@ GUARD_SCRIPTS = ("check-forged-gate-names.py", "check-main-source.sh", "check-sl
 
 
 def _pins():
-    (step,) = [s for s in _job()["steps"] if "run" in s]
+    step = _step("decide")
     body = step["run"].split("<<'PINS'\n", 1)[1].split("\nPINS\n", 1)[0]
     return {path: want for want, path in (line.split() for line in body.splitlines())}
 
@@ -107,7 +220,7 @@ def test_the_workflow_pins_every_guard_script_it_runs_at_its_current_hash():
 
 
 def test_the_job_passes_the_replay_its_event_shas_and_a_named_tool_version():
-    env = [s for s in _job()["steps"] if "run" in s][0]["env"]
+    env = _step("decide")["env"]
     assert env["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
     assert env["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
     assert env["SLICE_REPLAY_TOOL_VERSION"] == "${{ github.sha }}"
@@ -129,7 +242,7 @@ def _run_workflow_step(tmp_path, head_ref, list_fails=False, list_json=OWN_JOB_O
                        run_path_event=".github/workflows/main-via-staging.yml\tpull_request_target",
                        head_repo="my-org/my-repo", drop_script=None, stale_script=None):
     """Run the guard step's shell body with a fake `gh`; return (exit code, combined output)."""
-    (step,) = [s for s in _job()["steps"] if "run" in s]
+    step = _step("decide")
     root = Path(__file__).resolve().parent.parent
     work = tmp_path / "repo"
     (work / "scripts").mkdir(parents=True)

@@ -28,6 +28,11 @@ unit of impact lives — not a contract.
   newer-version check for `mcp`), so a stdio launcher bridge cannot be managed by `aec upgrade` and a hand-run install script sat stale.
   One apply engine behind install/apply/upgrade, extended with files, scope-aware clients, a key gate and a full-spec fingerprint upgrade;
   a drift check that reaches the model at session start, then the owning repo retires its script. Scheduling pending.
+- [Synced global agent rule files](2026-12-02-synced-global-rule-files.md): the global rule file and the on-demand rule references are
+  hand-copied per machine, so an edit on one machine silently misses the other. Step 1: a user-owned source repo with a generated hash
+  manifest and `aec rules check`, run from the shared session-start hook, naming each differing file (an unreachable source never reads as
+  clean). Step 2: delivery through the org-config `files` section once that plan ships, then the check guards local edits. Tracker placement
+  row: see the plan's Notion row.
 
 - [Remove `installed` from `.aec.json`](2026-11-27-aecjson-installed-section-removal.md): `aec repo setup/sync` copies the GLOBAL
   manifest into each repo's `.aec.json` `installed` section, so it shows another scope's versions, while the v2 manifest already
@@ -64,8 +69,12 @@ unit of impact lives — not a contract.
 
 - [Unforgeable required checks (SEC-MVS-01)](2026-11-16-unforgeable-required-checks.md): required checks
   match name + Actions app id, so a PR workflow can publish a protected name (as a job or through the Checks
-  API). Interim detector covers the job case; the permanent fix is an org required workflow or our own App.
-  Awaiting the maintainer's A/B choice.
+  API). Interim detector covers the job case; the permanent fix is our own GitHub App as the only publisher
+  (option B, chosen 2026-12-02). S1 (App and per-repo Environment setup) is the owner's; S2 to S4 wait on it.
+
+- [Merge-atomic required checks](2026-12-02-merge-atomic-gate.md): checks are scoped to the commit, so a second
+  PR on the same head SHA can displace the target's failed attempt after any cop-side check. Merge queue or a
+  PR-bound server-side check; probe (d) of S2b step 4 is the acceptance test. Not started.
 
 - [Stale skills fail loudly](2026-11-21-stale-skills-fail-loudly.md): `aec update` reports stale skills and exits 0,
   `aec upgrade` always exits 0, `run-script` silently runs an older repo copy, `doctor` ignores vendored versions, and
