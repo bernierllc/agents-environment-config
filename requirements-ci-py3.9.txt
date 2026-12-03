@@ -2,7 +2,7 @@
 #    scripts/pin-requirements.sh
 annotated-doc==0.0.5
 attrs==26.1.0
-cffi==2.0.0
+cffi==2.1.1
 click==8.1.8
 coverage==7.10.7
 exceptiongroup==1.3.2
