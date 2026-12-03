@@ -277,8 +277,9 @@ def _routes_to_check(args: List[str]) -> bool:
     # accessor (Group.invoke reads it the same way). tests/test_authority.py pins the routing.
     routed = [*ctx._protected_args, *ctx.args]
     if not routed:
-        # Click could not parse the root options, so it will exit 2; any mention of the check is one.
-        return any(args[k:k + 2] == ["authority", "check"] for k in range(len(args)))
+        # Click could not parse the root options, so it picks no command and cannot prove this is
+        # not a check: `authority` anywhere before `check` answers matt (anything unproven does).
+        return args.index("authority") < len(args) - 1 - args[::-1].index("check")
     name, _cmd, rest = root.resolve_command(ctx, routed)
     if name != "authority":
         return False

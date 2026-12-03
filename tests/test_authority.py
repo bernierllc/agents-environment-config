@@ -357,6 +357,8 @@ def test_main_answers_agent(monkeypatch, capsys, agent_policy):
     ["authority", "--help", "check"], ["authority", "--bogus", "check"], ["authority", "--", "check"],
     ["--", "authority", "--help", "check"], ["--", "authority", "--bogus", "check"],
     ["--", "authority", "--", "check"], ["--", "--debug", "authority", "check"], ["--bogus", "authority", "check"],
+    ["--bogus", "authority", "--", "check"], ["--bogus", "authority", "--help", "check"],
+    ["--bogus", "info", "authority", "check"],
 ])
 def test_options_before_check_answer_matt(monkeypatch, capsys, agent_policy, argv):
     code, out = main_check(monkeypatch, capsys, *argv, "a.b.c", "--actor", "cop", "--policy", str(agent_policy))
