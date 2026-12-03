@@ -157,3 +157,12 @@ Use a second scratch repo holding `.agent-rules/team/example-rule.md` (`name: ex
 4. Run `aec feedback opt-out aec:aec` and repeat step 3. Verify no new entry is added.
 5. With the entry due and `AEC_NO_UPDATE_CHECK` unset, run any command twice. Verify the
    "aec has feedback due" line prints after the first run only.
+
+## Authority policy (`aec authority`)
+
+1. `aec authority compile examples/authority/authority.example.yaml --out /tmp/authority.json`; exit 0, prints the path.
+2. `aec authority check merge.main.prod --actor traffic_cop --policy /tmp/authority.json --gate adversarial_review=pass --gate review_gate_green=pass --gate ci_green=pass --gate head_matches=pass`; prints `agent`, the matched key `merge.main.*` and its source; exit 0.
+3. Same with `--actor author`; prints `matt` and "actor 'author' is not listed"; exit 1.
+4. Same as 2 with `--gate ci_green=fail`, then with the `ci_green` gate left out; each prints `matt` naming `ci_green`; exit 1.
+5. From an empty directory with `AEC_AUTHORITY_FILE` unset and no `~/.config/aec/authority.json`: step 2 without `--policy` prints the missing-file reason on stderr and `matt`; exit 1. Set `AEC_AUTHORITY_FILE` to a missing path while `~/.config/aec/authority.json` exists: still `matt` (no fallthrough).
+6. Add a duplicate key to a copy of the example and compile it; exit 1 naming the key and line.

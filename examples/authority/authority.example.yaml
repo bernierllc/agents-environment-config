@@ -1,0 +1,41 @@
+# Example authority policy for `aec authority`. Replace with your own rules.
+# Keys are action.target.env; each segment is lowercase [a-z0-9-] or '*'.
+# Levels: matt (the human owner decides) | agent | agent+notify | veto-window:<hours>
+"*.*.*":
+  level: matt
+  owner: policy-maintainer
+  source: "Fail closed: an action with no entry needs the human owner."
+
+merge.main.*:
+  level: agent
+  owner: policy-maintainer
+  source: "Team handbook > Merging: the merge bot merges into main after review and CI."
+  actors: [traffic_cop]
+  requires: [adversarial_review, review_gate_green, ci_green, head_matches]
+
+merge.staging.*:
+  level: agent
+  owner: policy-maintainer
+  source: "Team handbook > Merging: the merge bot merges into staging after review and CI."
+  actors: [traffic_cop]
+  requires: [adversarial_review, review_gate_green, ci_green, head_matches]
+
+push.feature.*:
+  level: agent
+  owner: policy-maintainer
+  source: "Team handbook > Branches: anyone pushes feature branches."
+
+deploy.*.prod:
+  level: matt
+  owner: policy-maintainer
+  source: "Team handbook > Deploys: production deploys need the human owner."
+
+rule-edit.handbook.*:
+  level: veto-window:24
+  owner: policy-maintainer
+  source: "Team handbook > Changes: handbook edits land after a 24 h veto window."
+
+notify.chat.*:
+  level: agent+notify
+  owner: policy-maintainer
+  source: "Team handbook > Chat: agents post status and say so in the log."

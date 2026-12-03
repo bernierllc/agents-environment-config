@@ -452,6 +452,31 @@ def ports_validate_cmd():
     from .commands.ports import run_ports_validate
     run_ports_validate()
 
+# --- authority subcommands ---
+authority_app = typer.Typer(help="Check who may take an action without the human owner")
+app.add_typer(authority_app, name="authority")
+
+@authority_app.command("compile")
+def authority_compile_cmd(
+    policy: str = typer.Argument(..., help="Policy YAML to validate and compile"),
+    out: Optional[str] = typer.Option(None, "--out", help="Output path (default: authority.json next to the YAML)"),
+):
+    """Validate a policy YAML and write it as JSON."""
+    from .commands.authority import run_compile
+    raise typer.Exit(run_compile(policy, out))
+
+@authority_app.command("check")
+def authority_check_cmd(
+    key: str = typer.Argument(..., help="action.target.env, no wildcards"),
+    actor: str = typer.Option(..., "--actor", help="Role asking"),
+    gate: List[str] = typer.Option([], "--gate", help="<name>=pass|fail; repeatable"),
+    policy: Optional[str] = typer.Option(None, "--policy", help="Policy JSON (else $AEC_AUTHORITY_FILE, else ~/.config/aec/authority.json)"),
+    as_json: bool = typer.Option(False, "--json", help="Print the answer as JSON"),
+):
+    """Answer one action: exit 0 agent, 1 matt, 2 veto window."""
+    from .commands.authority import run_check
+    raise typer.Exit(run_check(key, actor, gate, policy, as_json))
+
 # --- test ---
 test_app = typer.Typer(help="Manage test suites, scheduling, and reports")
 app.add_typer(test_app, name="test")

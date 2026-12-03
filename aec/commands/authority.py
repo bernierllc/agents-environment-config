@@ -1,0 +1,216 @@
+"""Authority policy: who may take an action without the human owner.
+
+A policy is a YAML map keyed ``action.target.env`` (each segment lowercase
+``[a-z0-9-]`` or ``*``). Each entry has:
+
+  level     matt | agent | agent+notify | veto-window:<hours>
+            (``matt`` means the human owner decides)
+  owner     who maintains the entry
+  source    the rule the entry comes from (required)
+  actors    optional list of roles the level applies to
+  requires  optional list of gates that must each pass
+
+``aec authority compile`` validates the YAML and writes JSON.
+``aec authority check`` answers one key for one actor and set of gate results.
+It never calls the network. Anything it cannot prove answers ``matt``.
+
+Lookup: the exact key first, then wildcards from most to least specific:
+fewest wildcards first, and on a tie a wildcard further right beats one
+further left (merge.main.* beats merge.*.prod beats *.main.prod).
+"""
+
+import itertools
+import json
+import os
+import re
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import yaml
+
+SEGMENT = re.compile(r"^([a-z0-9][a-z0-9-]*|\*)$")
+LEVEL = re.compile(r"^(matt|agent|agent\+notify|veto-window:[1-9][0-9]*)$")
+FIELDS = {"level", "owner", "source", "actors", "requires"}
+DEFAULT_POLICY = Path("~/.config/aec/authority.json")
+
+EXIT_AGENT, EXIT_MATT, EXIT_VETO = 0, 1, 2
+
+
+class PolicyError(Exception):
+    pass
+
+
+class _NoDuplicatesLoader(yaml.SafeLoader):
+    """SafeLoader that rejects duplicate mapping keys (PyYAML keeps the last one)."""
+
+
+def _construct_mapping(loader, node, deep=False):
+    seen = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in seen:
+            raise PolicyError(f"duplicate key {key!r} (line {key_node.start_mark.line + 1})")
+        seen.add(key)
+    return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+
+
+_NoDuplicatesLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping
+)
+
+
+def parse_key(key: str, query: bool = False) -> List[str]:
+    parts = key.split(".") if isinstance(key, str) else []
+    if len(parts) != 3 or not all(SEGMENT.match(p) for p in parts):
+        raise PolicyError(f"bad key {key!r}: want action.target.env, each [a-z0-9-] or '*'")
+    if query and "*" in parts:
+        raise PolicyError(f"bad query {key!r}: name a concrete action, no '*'")
+    return parts
+
+
+def _names(value) -> bool:
+    return isinstance(value, list) and all(isinstance(x, str) and x for x in value)
+
+
+def validate(policy) -> Dict[str, dict]:
+    if not isinstance(policy, dict) or not policy:
+        raise PolicyError("policy must be a non-empty map of action.target.env keys")
+    for key, entry in policy.items():
+        parse_key(key)
+        if not isinstance(entry, dict):
+            raise PolicyError(f"{key}: entry must be a map")
+        extra = set(entry) - FIELDS
+        if extra:
+            raise PolicyError(f"{key}: unknown fields {sorted(extra)}")
+        if not isinstance(entry.get("level"), str) or not LEVEL.match(entry["level"]):
+            raise PolicyError(
+                f"{key}: level must be matt, agent, agent+notify or veto-window:<hours>; "
+                f"got {entry.get('level')!r}"
+            )
+        for field in ("source", "owner"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                raise PolicyError(f"{key}: {field} is required")
+        for field in ("actors", "requires"):
+            if field in entry and not _names(entry[field]):
+                raise PolicyError(f"{key}: {field} must be a list of names")
+    fallback = policy.get("*.*.*")
+    if fallback is not None and fallback["level"] != "matt":
+        raise PolicyError("'*.*.*' must have level matt (fail closed)")
+    return policy
+
+
+def load_yaml(path: Path) -> Dict[str, dict]:
+    try:
+        data = yaml.load(Path(path).read_text(), Loader=_NoDuplicatesLoader)
+    except yaml.YAMLError as e:
+        raise PolicyError(f"{path}: not valid YAML: {e}") from e
+    return validate(data)
+
+
+def load_json(path: Path) -> Dict[str, dict]:
+    try:
+        data = json.loads(Path(path).read_text())
+    except json.JSONDecodeError as e:
+        raise PolicyError(f"{path}: not valid JSON: {e}") from e
+    return validate(data)
+
+
+def compile_policy(src: Path, out: Optional[Path] = None) -> Path:
+    policy = load_yaml(src)
+    out = Path(out) if out else Path(src).with_name("authority.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(policy, indent=2, sort_keys=True) + "\n")
+    return out
+
+
+def policy_path(explicit: Optional[str]) -> Path:
+    """The one policy file to read. The first one named wins; no fallthrough."""
+    if explicit:
+        return Path(explicit).expanduser()
+    env = os.environ.get("AEC_AUTHORITY_FILE")
+    if env:
+        return Path(env).expanduser()
+    return DEFAULT_POLICY.expanduser()
+
+
+def candidates(key: str):
+    parts = parse_key(key, query=True)
+    masks = sorted(itertools.product((0, 1), repeat=3), key=lambda m: (sum(m), m))
+    for mask in masks:
+        yield ".".join("*" if w else p for p, w in zip(parts, mask))
+
+
+def decide(policy: Dict[str, dict], key: str, actor: str, gates: Dict[str, str]) -> dict:
+    """Answer one key. Returns level, matched key, source and reason."""
+    for cand in candidates(key):
+        if cand in policy:
+            entry = policy[cand]
+            break
+    else:
+        return {"level": "matt", "matched": None, "source": None,
+                "reason": f"no entry matches {key}"}
+    out = {"matched": cand, "source": entry["source"]}
+    actors = entry.get("actors")
+    if actors is not None and actor not in actors:
+        return {**out, "level": "matt",
+                "reason": f"actor {actor!r} is not listed ({', '.join(actors) or 'none'})"}
+    for gate in entry.get("requires", []):
+        state = gates.get(gate)
+        if state != "pass":
+            why = "not supplied" if state is None else state
+            return {**out, "level": "matt", "reason": f"gate {gate} {why}"}
+    return {**out, "level": entry["level"], "reason": "entry matched; actor and gates satisfied"}
+
+
+def exit_code(level: str) -> int:
+    if level in ("agent", "agent+notify"):
+        return EXIT_AGENT
+    if level.startswith("veto-window:"):
+        return EXIT_VETO
+    return EXIT_MATT
+
+
+def parse_gates(raw: List[str]) -> Dict[str, str]:
+    gates = {}
+    for item in raw:
+        name, sep, state = item.partition("=")
+        if not sep or not name or state not in ("pass", "fail"):
+            raise PolicyError(f"bad --gate {item!r}: want <name>=pass|fail")
+        gates[name] = state
+    return gates
+
+
+def run_compile(src: str, out: Optional[str]) -> int:
+    from ..lib import Console
+
+    try:
+        written = compile_policy(Path(src).expanduser(), Path(out).expanduser() if out else None)
+    except (PolicyError, OSError) as e:
+        Console.error(f"authority compile: {e}")
+        return 1
+    Console.success(f"wrote {written}")
+    return 0
+
+
+def run_check(key: str, actor: str, gate: List[str], policy: Optional[str], as_json: bool) -> int:
+    import sys
+
+    path = policy_path(policy)
+    try:
+        gates = parse_gates(gate)
+        parse_key(key, query=True)
+        if not actor:
+            raise PolicyError("--actor must name a role")
+        result = decide(load_json(path), key, actor, gates)
+    except (PolicyError, OSError) as e:
+        print(f"authority check: {e}; answering matt", file=sys.stderr)
+        result = {"level": "matt", "matched": None, "source": None, "reason": str(e)}
+    result = {"key": key, "actor": actor, "policy": str(path), **result}
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(result["level"])
+        print(f"  matched: {result['matched'] or '-'}")
+        print(f"  source:  {result['source'] or '-'}")
+        print(f"  reason:  {result['reason']}")
+    return exit_code(result["level"])
