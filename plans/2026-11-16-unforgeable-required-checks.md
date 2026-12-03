@@ -78,7 +78,7 @@ repo-level create returned 422).
    and publish the named check with it.
 4. Pin the required checks to the App's integration_id in the ruleset
    (`required_status_checks: [{"context": "<name>", "integration_id": <app id>}]`), so a check published by Actions
-   never satisfies them.
+   never satisfies them. Only after step S2b (freshness enforcement, below) is deployed to the merge path.
 
 Facts that shape B, verified against GitHub's documented behaviour:
 
@@ -98,8 +98,9 @@ Facts that shape B, verified against GitHub's documented behaviour:
 - **The key is never pasted into a chat, an issue or a file.** It goes from the App's settings page straight into the
   Environment secret.
 - **Who does what.** Creating the App, installing it and setting an Environment's branch restriction and secret are
-  owner actions (the App and the protection rule are outside what an automation agent may change). Workflow edits and
-  the ruleset re-pin follow once the App id exists.
+  owner actions (the App and the protection rule are outside what an automation agent may change). Workflow edits
+  follow once the App id exists. The ruleset re-pin follows only after step S2b (freshness enforcement, which itself
+  includes a workflow edit) is deployed to the merge path.
 
 ## Affected surfaces
 
@@ -360,9 +361,78 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
   installed integration; the App's integration id is recorded for S2.
 - S2. Blocked on S1 and on the Actions event policy allowing `pull_request_target` in each repo (see the facts above;
   check it first, since a blocked event publishes nothing). Switch the guard to publish through the App token (`pull_request_target`, Environment-bound,
-  action pinned by SHA, PR code never checked out) and re-pin the required checks to the App's integration id. Order
+  action pinned by SHA, PR code never checked out) and require the App's check for the guard context, while the
+  Actions-published guard job stays required as a liveness context (S2b step 4). Order
   per repo: ship the guard that publishes with the App token first, see the App-published check on a promotion PR,
-  then change the ruleset pin, so no merge window has a required check nobody publishes.
+  then change the ruleset pin, so no merge window has a required check nobody publishes. The ruleset pin is the
+  LAST action of S2 and waits on S2b: re-pinning to the App before freshness is enforced lets a stale App success
+  satisfy the required context (see S2b).
+- S2b. Freshness enforcement, a hard prerequisite of the ruleset re-pin (Codex P1 on aec #219, 2026-12-03; nothing
+  implements it today, the workflow comment that named it was a description of intent). Gap: an earlier attempt at a
+  head SHA has an App-published success, a later attempt fails while minting the token or opening its check, and no
+  new App check supersedes the old success. Once the ruleset requires only the App's check, that stale success still
+  satisfies the context although the latest guard attempt never evaluated the PR. A workflow cannot close this
+  itself (it fails exactly where it has no credential). Build and test, in this order:
+  1. A script `scripts/check-guard-freshness.py` that takes the target PR number, the head's check runs and the
+     workflow runs and exits non-zero unless the latest run attempt of the trusted guard workflow for that PR
+     (identified by the pinned workflow path `.github/workflows/main-via-staging.yml`, event `pull_request_target`
+     and the PR association, never by workflow name and head SHA alone, because check runs are shared by SHA and a
+     rejected promotion from another branch can share its head with an authorized one; failed, cancelled or still
+     pending attempts included). "Latest" is the greatest `run_started_at` of any attempt across every run of that
+     workflow for the PR, where each attempt is the run's `run_attempt` at its own start time: a rerun of an older
+     run is a newer attempt than a distinct later run, so it is read from the attempt's own timestamps and never
+     from run id or run creation time. Two attempts with equal or missing timestamps are ambiguous and fail closed.
+     Runs are bound to the immutable run `head_sha`, not the PR's nested head, which can move while the run's
+     `head_sha` stays fixed. The selected attempt must have an App-published check (app id 6029937) whose `external_id` equals
+     `<run_id>-<run_attempt>` and whose status is completed with conclusion success. Missing or malformed
+     `external_id` is not fresh. Fails closed on empty or unreadable input. Tests cover: stale success then failed
+     mint, stale success then cancelled run, stranded in_progress App check, missing external_id, a check by another
+     app, two PRs sharing one head SHA (one rejected, one authorized: the authorized PR's fresh check must not
+     satisfy the rejected one), a same-named workflow at another path, run A succeeds then newer run B succeeds then
+     A is rerun and fails minting (refused although B's success has the greater run id), equal or missing attempt
+     timestamps (refused), a run whose nested PR head moved after its `head_sha` was fixed, the fresh case.
+  2. Reconcile the stranded check (Codex P2 on #219): the close step finds its App check by `external_id`, not only
+     by the open step's output, so a cancel between the POST and the output write cannot leave an `in_progress`
+     check; tests for the cancel and API-failure windows.
+  3. Wire the script into the cop's merge-time path (the repo's `pr-merge-flow` guard, owned by the claude-skills
+     repo, a separate PR) so a merge into `main` is refused on a non-fresh App check, right before the merge, on the
+     exact head.
+  4. Close the race the script cannot (Codex P1 on #220). Steps 1 to 3 are not atomic with the merge: a PR metadata
+     edit after the script returns but before the merge request reaches GitHub starts a newer guard run on the same
+     head, and while that run is queued or if minting fails no newer App check supersedes the old success. Only a
+     check GitHub itself evaluates at merge time closes that. So the ruleset keeps requiring the guard's own
+     Actions-published job (integration 15368) as a liveness context IN ADDITION to the App-published check: a
+     queued, running or failed newer run shows as a pending or failed 15368 check on the head and blocks the merge
+     server-side. The Actions job is no longer the trust anchor (the App check is, and a forged Actions job is still
+     named at PR time by `check-forged-gate-names.py`); it only guarantees that a newer attempt cannot be ignored.
+     The App-only ruleset waits until a server-side gate that is atomic with the merge exists, as a separate plan.
+     Limit (Codex P1 on 66121d16): the liveness context is scoped to the commit, not to the PR, and GitHub reads the
+     latest check suite per workflow on that SHA. If two open PRs share one head SHA, the target's newer attempt can
+     fail minting and a later successful suite for the other PR can displace it. Distinct context names do not change
+     that. The merge path therefore refuses (in the cop script of step 3, before the merge) whenever more than one
+     open PR has the target's head SHA, and the S2b script of step 1 keeps binding to the target PR. That refusal
+     narrows the window; it does not close it (Codex P1 on da1614a3): a second PR can acquire the SHA after the
+     refusal check and before GitHub evaluates the merge, and its later successful suite displaces the target's
+     failed attempt. The cop path and a direct human merge therefore both keep this residual until a merge-atomic
+     gate exists. No step in this plan claims to close it. It is tracked in
+     `2026-12-02-merge-atomic-gate.md`, and S2b's ruleset change stays blocked until that plan's gate is
+     deployed and probe (d) shows GitHub's own merge check refusing, or the owner records, in this file, that the
+     residual is accepted. Merging the plan document alone unblocks nothing.
+     Probes, each run on a probe PR, not argued from documentation: (a) a metadata edit while the first run's App
+     success exists, with the second run held queued, is refused by GitHub's own merge check, not by the cop;
+     (b) the same-name case: with the App check and the Actions job both required for one context name, failing or
+     removing either alone blocks the merge, so both publisher pins are enforced independently; (c) two open PRs
+     sharing one head SHA, the cop refuses; (d) the interleaving the refusal cannot see: the second PR is opened
+     on the target's head after the cop's refusal check and before the merge request, and its successful suite is
+     observed displacing the target's failed attempt. Probe (d) measures the residual and is the acceptance test of
+     the merge-atomic gate plan; it is not expected to pass under this plan.
+  Done when the script, the reconcile and the guard wiring are merged AND deployed to the path that actually
+  merges: the claude-skills change reaches this repo's pinned skills and the merging cop's installed hook, a
+  fixture of a stale App success followed by a newer failed attempt is shown to be refused there, AND probes (a)
+  and (b) show GitHub's own merge check refusing, AND either the merge-atomic gate of
+  `2026-12-02-merge-atomic-gate.md` is deployed with probe (d) refused by GitHub's own merge check, or the owner has
+  recorded in this file that the shared-head residual is accepted. A merged PR in another repo does not count. Only then change the
+  ruleset pin.
 - S3. Probe PR: a branch that adds a same-name job AND a same-name Checks API call is blocked.
 - S4. Decision: keep `check-forged-gate-names.py` as defence in depth. With the pin in place it can no longer be the
   only control, but it still names a forged job at PR time, at no cost. Revisit only if it becomes a maintenance

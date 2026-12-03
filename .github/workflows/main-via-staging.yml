@@ -31,9 +31,11 @@
 # open and close steps. The App check's details_url has no /job/ segment, so the forged-name detector below
 # does not mistake it for a PR job. Residual: if the mint or open step fails, this attempt has no App check
 # of its own, so an App success from an earlier attempt at the same SHA could still stand. Each App check
-# carries external_id "<run_id>-<run_attempt>"; the merging cop compares the latest App check's external_id
-# with the latest guard run attempt for the head right before merging and treats a mismatch as not fresh
-# (plan S4). A workflow cannot supersede a check without the credential it failed to get.
+# carries external_id "<run_id>-<run_attempt>" so a freshness check can compare the latest App check with the
+# latest guard run attempt for the head. That check is NOT implemented yet (plan step S2b,
+# `plans/2026-11-16-unforgeable-required-checks.md`): the ruleset must not be re-pinned to the App before it
+# lands, because until then a stale App success can satisfy the context. A workflow cannot supersede a check
+# without the credential it failed to get.
 #
 # Default-branch rule: GitHub loads a pull_request_target workflow file from the
 # repository DEFAULT branch. In a staging-default repo this file on staging governs
