@@ -71,7 +71,7 @@ def test_exact_beats_wildcard_and_right_wildcard_beats_left():
     assert authority.decide(policy, "merge.main.prod", "x", {})["source"] == "right"
 
 
-def test_unmatched_key_answers_matt():
+def test_unmatched_key_answers_human():
     res = authority.decide({"a.b.c": _entry()}, "launch.rocket.prod", "x", {})
     assert res["level"] == "human" and res["matched"] is None
 
@@ -113,6 +113,9 @@ def test_compile_writes_json_next_to_yaml(tmp_path):
     "? [a, b]\n: {level: agent, owner: o, source: s}\n",
     "a.b.c: {level: agent, owner: o, source: s, {x: 1}: y}\n",
     "1: {level: agent, owner: o, source: s}\n",
+    "2026-99-99: {level: agent, owner: o, source: s}\n",  # PyYAML raises ValueError, not YAMLError
+    "!!int " + "9" * 5000 + ": {level: agent, owner: o, source: s}\n",
+    "a.b.c: " + "[" * 600 + "]" * 600 + "\n",  # RecursionError
 ])
 def test_compile_rejects(tmp_path, text):
     with pytest.raises(authority.PolicyError):
@@ -131,7 +134,7 @@ def test_example_policy_compiles(compiled):
 
 # --- policy discovery (fail closed, no fallthrough) ---
 
-def test_missing_policy_answers_matt(isolated):
+def test_missing_policy_answers_human(isolated):
     r = check("merge.main.prod", "--actor", "traffic_cop", *gate_args())
     assert r.exit_code == 1
     assert r.stdout.splitlines()[0] == "human"
@@ -161,19 +164,19 @@ def test_empty_env_does_not_fall_through_to_default(isolated, compiled, monkeypa
     assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "human")
 
 
-def test_unknown_tilde_user_answers_matt(isolated):
+def test_unknown_tilde_user_answers_human(isolated):
     r = check("a.b.c", "--actor", "x", "--policy", "~aec-no-such-user-xyz/p.json")
     assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "human")
 
 
-def test_oversized_int_in_policy_answers_matt(isolated):
+def test_oversized_int_in_policy_answers_human(isolated):
     bad = isolated / "big.json"
     bad.write_text('{"a.b.c": ' + "9" * 5000 + "}")
     r = check("a.b.c", "--actor", "x", "--policy", str(bad))
     assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "human")
 
 
-def test_oversized_policy_answers_matt_without_reading_it_all(isolated):
+def test_oversized_policy_answers_human_without_reading_it_all(isolated):
     big = isolated / "huge.json"
     with open(big, "wb") as f:  # sparse: 1 PiB apparent size, no disk used
         f.truncate(1 << 50)
@@ -192,7 +195,7 @@ def test_oversized_policy_answers_matt_without_reading_it_all(isolated):
     ["a.b.c", "--act", "x"],                      # abbreviations are not accepted
     ["--help"],                                   # help never answers agent or veto
 ])
-def test_usage_errors_answer_matt_not_veto(isolated, compiled, args):
+def test_usage_errors_answer_human_not_veto(isolated, compiled, args):
     r = check(*args, "--policy", str(compiled))
     assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "human")
 
@@ -215,7 +218,7 @@ def test_env_honored(isolated, compiled, monkeypatch):
     assert check("merge.main.prod", "--actor", "traffic_cop", *gate_args()).exit_code == 0
 
 
-def test_invalid_policy_answers_matt(isolated):
+def test_invalid_policy_answers_human(isolated):
     bad = isolated / "bad.json"
     bad.write_text('{"a.b.c": {"level": "agent"}}')
     assert check("a.b.c", "--actor", "x", "--policy", str(bad)).exit_code == 1
@@ -231,7 +234,7 @@ def test_cop_with_all_gates_answers_agent(isolated, compiled):
     assert out["source"].startswith("Team handbook > Merging")
 
 
-def test_unlisted_actor_answers_matt(isolated, compiled):
+def test_unlisted_actor_answers_human(isolated, compiled):
     r = check("merge.main.prod", "--actor", "author", "--policy", str(compiled), *gate_args(), "--json")
     assert r.exit_code == 1
     assert "actor 'author' is not listed" in json.loads(r.stdout)["reason"]
@@ -239,7 +242,7 @@ def test_unlisted_actor_answers_matt(isolated, compiled):
 
 @pytest.mark.parametrize("gate", GATES)
 @pytest.mark.parametrize("state", ["fail", None])
-def test_each_gate_failed_or_missing_answers_matt(isolated, compiled, gate, state):
+def test_each_gate_failed_or_missing_answers_human(isolated, compiled, gate, state):
     r = check("merge.main.prod", "--actor", "traffic_cop", "--policy", str(compiled),
               *gate_args(**{gate: state}), "--json")
     assert r.exit_code == 1
@@ -251,23 +254,23 @@ def test_veto_window_exit_2_and_notify_exit_0(isolated, compiled):
     assert check("notify.chat.team", "--actor", "x", "--policy", str(compiled)).exit_code == 0
 
 
-def test_unlisted_action_and_prod_deploy_answer_matt(isolated, compiled):
+def test_unlisted_action_and_prod_deploy_answer_human(isolated, compiled):
     assert check("launch.rocket.prod", "--actor", "traffic_cop", "--policy", str(compiled)).exit_code == 1
     assert check("deploy.railway.prod", "--actor", "traffic_cop", "--policy", str(compiled)).exit_code == 1
 
 
 @pytest.mark.parametrize("bad", [["--gate", "ci_green"], ["--gate", "ci_green=maybe"]])
-def test_malformed_gate_answers_matt(isolated, compiled, bad):
+def test_malformed_gate_answers_human(isolated, compiled, bad):
     assert check("push.feature.dev", "--actor", "x", "--policy", str(compiled), *bad).exit_code == 1
 
 
-def test_wildcard_query_answers_matt(isolated, compiled):
+def test_wildcard_query_answers_human(isolated, compiled):
     assert check("push.*.dev", "--actor", "x", "--policy", str(compiled)).exit_code == 1
 
 
 # --- review round 1 (Codex) ---
 
-def test_duplicate_gate_answers_matt(isolated, compiled):
+def test_duplicate_gate_answers_human(isolated, compiled):
     for order in (["head_matches=fail", "head_matches=pass"], ["head_matches=pass", "head_matches=fail"]):
         extra = gate_args(head_matches=None) + ["--gate", order[0], "--gate", order[1]]
         r = check("merge.main.prod", "--actor", "traffic_cop", "--policy", str(compiled), *extra)
@@ -290,7 +293,7 @@ def test_trailing_newline_key_in_json_rejected(isolated):
     assert check("a.b.c", "--actor", "x", "--policy", str(bad)).exit_code == 1
 
 
-def test_non_utf8_policy_answers_matt(isolated):
+def test_non_utf8_policy_answers_human(isolated):
     bad = isolated / "bin.json"
     bad.write_bytes(b"\xff\xfe")
     r = check("a.b.c", "--actor", "x", "--policy", str(bad), "--json")
@@ -357,7 +360,7 @@ def test_main_answers_agent(monkeypatch, capsys, agent_policy):
 
 
 @pytest.mark.parametrize("as_json", [[], ["--json"]])
-def test_unprintable_policy_text_answers_matt(monkeypatch, capsys, isolated, as_json):
+def test_unprintable_policy_text_answers_human(monkeypatch, capsys, isolated, as_json):
     p = isolated / "surrogate.json"
     p.write_text('{"a.b.c": {"level": "agent", "owner": "o", "source": "\\ud800", "actors": ["cop"]}}')
     code, out = main_check(monkeypatch, capsys, "authority", "check", "a.b.c", "--actor", "cop", "--policy", str(p), *as_json)
@@ -379,7 +382,7 @@ def test_unprintable_policy_text_answers_matt(monkeypatch, capsys, isolated, as_
     ["--help", "info", "authority", "check"], ["info", "authority", "check"],
     ["--answers", "authority", "check"], ["authority", "compile", "check"],
 ])
-def test_options_before_check_answer_matt(monkeypatch, capsys, agent_policy, argv):
+def test_options_before_check_answer_human(monkeypatch, capsys, agent_policy, argv):
     code, out = main_check(monkeypatch, capsys, *argv, "a.b.c", "--actor", "cop", "--policy", str(agent_policy))
     assert code == 1
     assert "human" in out
