@@ -170,3 +170,5 @@ Use a second scratch repo holding `.agent-rules/team/example-rule.md` (`name: ex
 8. Step 2 prints only the four answer lines: no update notice, org warning or prompt.
 9. Compile a copy of the example with `*.*.*` set to `agent`: exit 1 (a non-matt catch-all would make a missing rule fail open).
 10. With `AEC_AUTHORITY_FILE` set to a valid policy, run `check` with `--policy ""`; then unset the flag and set `AEC_AUTHORITY_FILE=""`. Both answer `matt`, exit 1 (an empty selection never falls through).
+11. Run `check a.b.c --policy /tmp/authority.json` with no `--actor`, then with a trailing bare `--gate`, then with an unknown option. Each prints `matt` with a `bad arguments` or `--actor` reason and exits 1, never 2 (2 means veto).
+12. Point `--policy` at a file over 4 MiB (`truncate -s 5M /tmp/big.json`). It answers `matt` at once ("larger than"), exit 1.

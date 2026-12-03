@@ -22,6 +22,7 @@ fewest wildcards first, and on a tie a wildcard further right beats one
 further left (merge.main.* beats merge.*.prod beats *.main.prod).
 """
 
+import argparse
 import itertools
 import json
 import os
@@ -35,6 +36,7 @@ SEGMENT = re.compile(r"[a-z0-9-]+|\*")  # used with fullmatch: `$` would accept 
 LEVEL = re.compile(r"matt|agent|agent\+notify|veto-window:[1-9][0-9]*")
 FIELDS = {"level", "owner", "source", "actors", "requires"}
 DEFAULT_POLICY = Path("~/.config/aec/authority.json")
+MAX_POLICY_BYTES = 4 * 1024 * 1024  # real policies are a few KB; a bigger file is not a policy
 
 EXIT_AGENT, EXIT_MATT, EXIT_VETO = 0, 1, 2
 
@@ -103,8 +105,12 @@ def validate(policy) -> Dict[str, dict]:
 
 
 def _read(path: Path) -> str:
+    with open(path, "rb") as f:
+        data = f.read(MAX_POLICY_BYTES + 1)
+    if len(data) > MAX_POLICY_BYTES:
+        raise PolicyError(f"{path}: larger than {MAX_POLICY_BYTES} bytes")
     try:
-        return Path(path).read_text(encoding="utf-8")
+        return data.decode("utf-8")
     except UnicodeDecodeError as e:
         raise PolicyError(f"{path}: not UTF-8 text: {e}") from e
 
@@ -224,11 +230,41 @@ def run_compile(src: str, out: Optional[str]) -> int:
     return 0
 
 
-def run_check(key: str, actor: str, gate: List[str], policy: Optional[str], as_json: bool) -> int:
+class _CheckArgs(argparse.ArgumentParser):
+    """Parses `check` itself so a usage error answers matt instead of a bare exit 2 (2 means veto)."""
+
+    def error(self, message):
+        raise PolicyError(f"bad arguments: {message}")
+
+
+def _check_parser() -> argparse.ArgumentParser:
+    p = _CheckArgs(prog="aec authority check", add_help=False, allow_abbrev=False)
+    p.add_argument("key")
+    p.add_argument("--actor", default=None)
+    p.add_argument("--gate", action="append", default=[])
+    p.add_argument("--policy", default=None)
+    p.add_argument("--json", dest="as_json", action="store_true")
+    return p
+
+
+def run_check_argv(argv: List[str]) -> int:
+    """Entry point for the CLI: any argument it cannot parse answers matt."""
+    try:
+        ns = _check_parser().parse_args(argv)
+    except PolicyError as e:
+        as_json = "--json" in argv
+        return run_check(None, None, [], None, as_json, error=e)
+    return run_check(ns.key, ns.actor, ns.gate, ns.policy, ns.as_json)
+
+
+def run_check(key: Optional[str], actor: Optional[str], gate: List[str], policy: Optional[str],
+              as_json: bool, error: Optional[PolicyError] = None) -> int:
     import sys
 
     path = None
     try:
+        if error is not None:
+            raise error
         path = policy_path(policy)
         gates = parse_gates(gate)
         parse_key(key, query=True)

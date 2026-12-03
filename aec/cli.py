@@ -469,17 +469,20 @@ def authority_compile_cmd(
     from .commands.authority import run_compile
     raise typer.Exit(run_compile(policy, out))
 
-@authority_app.command("check")
-def authority_check_cmd(
-    key: str = typer.Argument(..., help="action.target.env, no wildcards"),
-    actor: str = typer.Option(..., "--actor", help="Role asking"),
-    gate: List[str] = typer.Option([], "--gate", help="<name>=pass|fail; repeatable"),
-    policy: Optional[str] = typer.Option(None, "--policy", help="Policy JSON (else $AEC_AUTHORITY_FILE, else ~/.config/aec/authority.json)"),
-    as_json: bool = typer.Option(False, "--json", help="Print the answer as JSON"),
-):
-    """Answer one action: exit 0 agent, 1 matt, 2 veto window."""
-    from .commands.authority import run_check
-    raise typer.Exit(run_check(key, actor, gate, policy, as_json))
+@authority_app.command(
+    "check",
+    context_settings={"ignore_unknown_options": True, "allow_extra_args": True, "help_option_names": []},
+)
+def authority_check_cmd(ctx: typer.Context):
+    """Answer one action: exit 0 agent, 1 matt, 2 veto window.
+
+    aec authority check <action.target.env> --actor <role> [--gate <name>=pass|fail]...
+    [--policy <file>] [--json]. The policy is --policy, else $AEC_AUTHORITY_FILE, else
+    ~/.config/aec/authority.json. Arguments it cannot parse answer matt.
+    """
+    # The command parses its own arguments: a click usage error would exit 2, which means veto.
+    from .commands.authority import run_check_argv
+    raise typer.Exit(run_check_argv(list(ctx.args)))
 
 # --- test ---
 test_app = typer.Typer(help="Manage test suites, scheduling, and reports")

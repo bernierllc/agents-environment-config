@@ -167,6 +167,36 @@ def test_oversized_int_in_policy_answers_matt(isolated):
     assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
 
 
+def test_oversized_policy_answers_matt_without_reading_it_all(isolated):
+    big = isolated / "huge.json"
+    with open(big, "wb") as f:  # sparse: 1 PiB apparent size, no disk used
+        f.truncate(1 << 50)
+    r = check("a.b.c", "--actor", "x", "--policy", str(big))
+    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
+    assert "larger than" in r.stdout
+
+
+@pytest.mark.parametrize("args", [
+    ["a.b.c"],                                    # no --actor
+    ["a.b.c", "--actor", "x", "--gate"],          # --gate with no value
+    ["a.b.c", "--actor"],                         # --actor with no value
+    ["--actor", "x"],                             # no key
+    ["a.b.c", "extra", "--actor", "x"],           # stray positional
+    ["a.b.c", "--actor", "x", "--bogus"],         # unknown option
+    ["a.b.c", "--act", "x"],                      # abbreviations are not accepted
+    ["--help"],                                   # help never answers agent or veto
+])
+def test_usage_errors_answer_matt_not_veto(isolated, compiled, args):
+    r = check(*args, "--policy", str(compiled))
+    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
+
+
+def test_usage_error_with_json_prints_json(isolated, compiled):
+    r = check("a.b.c", "--json", "--bogus", "--policy", str(compiled))
+    assert r.exit_code == 1
+    assert json.loads(r.stdout)["level"] == "matt"
+
+
 def test_default_path_used_when_nothing_named(isolated, compiled):
     default = isolated / "home" / ".config" / "aec" / "authority.json"
     default.parent.mkdir(parents=True)
