@@ -237,14 +237,38 @@ class _CheckArgs(argparse.ArgumentParser):
         raise PolicyError(f"bad arguments: {message}")
 
 
+class _Once(argparse.Action):
+    """A singleton option given twice is ambiguous (`--policy "" --policy x` must not pick x)."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"{option_string} given more than once")
+        setattr(namespace, self.dest, values)
+
+
 def _check_parser() -> argparse.ArgumentParser:
     p = _CheckArgs(prog="aec authority check", add_help=False, allow_abbrev=False)
     p.add_argument("key")
-    p.add_argument("--actor", default=None)
+    p.add_argument("--actor", default=None, action=_Once)
     p.add_argument("--gate", action="append", default=[])
-    p.add_argument("--policy", default=None)
+    p.add_argument("--policy", default=None, action=_Once)
     p.add_argument("--json", dest="as_json", action="store_true")
     return p
+
+
+def check_shortcut(argv: List[str]) -> Optional[int]:
+    """Answer `aec authority check` from the raw argv, before Click sees it.
+
+    Click would turn a top-level usage error into exit 2 (veto), `--version` into exit 0
+    (agent), and strip `--` before a key that starts with `-`. Returns None for any other command.
+    """
+    rest = argv[1:]
+    if rest[:2] == ["authority", "check"]:
+        return run_check_argv(rest[2:])
+    if rest and rest[0].startswith("-") and any(rest[i:i + 2] == ["authority", "check"] for i in range(len(rest))):
+        err = PolicyError("bad arguments: global options are not accepted before `authority check`")
+        return run_check(None, None, [], None, "--json" in rest, error=err)
+    return None
 
 
 def run_check_argv(argv: List[str]) -> int:

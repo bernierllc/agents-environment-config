@@ -480,7 +480,8 @@ def authority_check_cmd(ctx: typer.Context):
     [--policy <file>] [--json]. The policy is --policy, else $AEC_AUTHORITY_FILE, else
     ~/.config/aec/authority.json. Arguments it cannot parse answer matt.
     """
-    # The command parses its own arguments: a click usage error would exit 2, which means veto.
+    # main() answers `aec authority check` before Click runs (check_shortcut); this command is
+    # what `aec authority --help` lists and what app()-level callers reach.
     from .commands.authority import run_check_argv
     raise typer.Exit(run_check_argv(list(ctx.args)))
 
@@ -873,6 +874,11 @@ def main():
     With --debug or AEC_DEBUG=1: write a redacted report to the debug log
     and re-print the traceback so it can be copied into a GitHub issue.
     """
+    from .commands.authority import check_shortcut
+
+    rc = check_shortcut(sys.argv)
+    if rc is not None:
+        sys.exit(rc)
     from .lib import debug as _debug
 
     if _debug.debug_from_env_or_argv():

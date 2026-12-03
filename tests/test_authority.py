@@ -323,3 +323,53 @@ def test_check_runs_no_ambient_hooks(isolated, compiled, monkeypatch):
     r = check("merge.main.prod", "--actor", "traffic_cop", "--policy", str(compiled), *gate_args())
     assert r.exit_code == 0, r.output
     assert registered == []
+
+
+# --- the real entry point (aec.cli.main), ahead of Click ---
+
+def main_check(monkeypatch, capsys, *argv):
+    from aec import cli
+    monkeypatch.setattr("sys.argv", ["aec", *argv])
+    with pytest.raises(SystemExit) as e:
+        cli.main()
+    return e.value.code, capsys.readouterr().out
+
+
+AGENT_POLICY = {"a.b.c": _entry(actors=["cop"]), "-a.b.c": _entry(actors=["cop"])}
+
+
+@pytest.fixture
+def agent_policy(isolated):
+    p = isolated / "agent.json"
+    p.write_text(json.dumps(AGENT_POLICY))
+    return p
+
+
+def test_main_answers_agent(monkeypatch, capsys, agent_policy):
+    code, out = main_check(monkeypatch, capsys, "authority", "check", "a.b.c", "--actor", "cop", "--policy", str(agent_policy))
+    assert (code, out.splitlines()[0]) == (0, "agent")
+
+
+@pytest.mark.parametrize("prefix", [["--version"], ["--json"], ["-V"], ["--debug"], ["--answers", "x"]])
+def test_global_options_before_check_answer_matt(monkeypatch, capsys, agent_policy, prefix):
+    code, out = main_check(monkeypatch, capsys, *prefix, "authority", "check", "a.b.c", "--actor", "cop",
+                           "--policy", str(agent_policy))
+    assert code == 1
+    assert "matt" in out
+
+
+@pytest.mark.parametrize("dup", [
+    ["--policy", "", "--policy", "{p}"],
+    ["--policy", "{p}", "--policy", "{p}"],
+    ["--policy", "{p}", "--actor", "author"],
+])
+def test_repeated_singletons_answer_matt(monkeypatch, capsys, agent_policy, dup):
+    args = [a.format(p=agent_policy) for a in dup]
+    code, out = main_check(monkeypatch, capsys, "authority", "check", "a.b.c", "--actor", "cop", *args)
+    assert (code, out.splitlines()[0]) == (1, "matt")
+
+
+def test_double_dash_key(monkeypatch, capsys, agent_policy):
+    code, out = main_check(monkeypatch, capsys, "authority", "check", "--actor", "cop", "--policy", str(agent_policy),
+                           "--", "-a.b.c")
+    assert (code, out.splitlines()[0]) == (0, "agent")
