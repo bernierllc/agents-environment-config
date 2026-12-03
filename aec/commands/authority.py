@@ -256,17 +256,45 @@ def _check_parser() -> argparse.ArgumentParser:
     return p
 
 
+# Root options of `aec` that consume the next token as their value; tests/test_authority.py
+# derives this set from the Typer app so a new value option cannot be missed.
+ROOT_VALUE_OPTIONS = frozenset({"--answers"})
+
+
+def _command_path(tokens: List[str], depth: int) -> List[str]:
+    """The first `depth` command names Click would select from `tokens`.
+
+    Options are skipped (a root option in ROOT_VALUE_OPTIONS also skips its value; the
+    `authority` group has no options but --help). After `--` every token is positional.
+    """
+    path: List[str] = []
+    i, options_done = 0, False
+    while i < len(tokens) and len(path) < depth:
+        t = tokens[i]
+        if not options_done and t == "--":
+            options_done = True
+        elif not options_done and t.startswith("-") and t != "-":
+            if not path and t in ROOT_VALUE_OPTIONS:
+                i += 1
+        else:
+            path.append(t)
+        i += 1
+    return path
+
+
 def check_shortcut(argv: List[str]) -> Optional[int]:
     """Answer `aec authority check` from the raw argv, before Click sees it.
 
-    Click would turn a top-level usage error into exit 2 (veto), `--version` into exit 0
-    (agent), and strip `--` before a key that starts with `-`. Returns None for any other command.
+    Click would turn a usage error into exit 2 (veto), `--help`/`--version` into exit 0
+    (agent), and strip `--` before a key that starts with `-`. So the only accepted form is
+    `aec authority check ...`; any other argv whose command is `authority check` (an option
+    before or between the command names) answers matt. Returns None for every other command.
     """
     rest = argv[1:]
     if rest[:2] == ["authority", "check"]:
         return run_check_argv(rest[2:])
-    if rest and rest[0].startswith("-") and any(rest[i:i + 2] == ["authority", "check"] for i in range(len(rest))):
-        err = PolicyError("bad arguments: global options are not accepted before `authority check`")
+    if _command_path(rest, 2) == ["authority", "check"]:
+        err = PolicyError("bad arguments: no options are accepted before `check`; use `aec authority check ...`")
         return run_check(None, None, [], None, "--json" in rest, error=err)
     return None
 

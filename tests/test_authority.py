@@ -350,12 +350,36 @@ def test_main_answers_agent(monkeypatch, capsys, agent_policy):
     assert (code, out.splitlines()[0]) == (0, "agent")
 
 
-@pytest.mark.parametrize("prefix", [["--version"], ["--json"], ["-V"], ["--debug"], ["--answers", "x"]])
-def test_global_options_before_check_answer_matt(monkeypatch, capsys, agent_policy, prefix):
-    code, out = main_check(monkeypatch, capsys, *prefix, "authority", "check", "a.b.c", "--actor", "cop",
-                           "--policy", str(agent_policy))
+@pytest.mark.parametrize("argv", [
+    ["--version", "authority", "check"], ["--json", "authority", "check"], ["-V", "authority", "check"],
+    ["--debug", "authority", "check"], ["--answers", "x", "authority", "check"], ["--answers=x", "authority", "check"],
+    ["--help", "authority", "check"], ["--", "authority", "check"],
+    ["authority", "--help", "check"], ["authority", "--bogus", "check"], ["authority", "--", "check"],
+])
+def test_options_before_check_answer_matt(monkeypatch, capsys, agent_policy, argv):
+    code, out = main_check(monkeypatch, capsys, *argv, "a.b.c", "--actor", "cop", "--policy", str(agent_policy))
     assert code == 1
     assert "matt" in out
+
+
+@pytest.mark.parametrize("argv", [
+    ["--help", "info", "authority", "check"],
+    ["info", "authority", "check"],
+    ["--answers", "authority", "check"],
+    ["authority", "compile", "check"],
+])
+def test_other_commands_are_not_checks(argv):
+    from aec.commands.authority import check_shortcut
+    assert check_shortcut(["aec", *argv]) is None
+
+
+def test_root_value_options_match_the_app():
+    import typer
+    from aec.cli import app
+    from aec.commands.authority import ROOT_VALUE_OPTIONS
+    root = typer.main.get_command(app)
+    takes_value = {o for p in root.params if not getattr(p, "is_flag", False) for o in p.opts + p.secondary_opts}
+    assert takes_value == ROOT_VALUE_OPTIONS
 
 
 @pytest.mark.parametrize("dup", [
