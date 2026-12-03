@@ -98,8 +98,9 @@ Facts that shape B, verified against GitHub's documented behaviour:
 - **The key is never pasted into a chat, an issue or a file.** It goes from the App's settings page straight into the
   Environment secret.
 - **Who does what.** Creating the App, installing it and setting an Environment's branch restriction and secret are
-  owner actions (the App and the protection rule are outside what an automation agent may change). Workflow edits and
-  the ruleset re-pin follow once the App id exists and step S2b (freshness enforcement) is deployed to the merge path.
+  owner actions (the App and the protection rule are outside what an automation agent may change). Workflow edits
+  follow once the App id exists. The ruleset re-pin follows only after step S2b (freshness enforcement, which itself
+  includes a workflow edit) is deployed to the merge path.
 
 ## Affected surfaces
 
@@ -376,12 +377,19 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
      (identified by the pinned workflow path `.github/workflows/main-via-staging.yml`, event `pull_request_target`
      and the PR association, never by workflow name and head SHA alone, because check runs are shared by SHA and a
      rejected promotion from another branch can share its head with an authorized one; failed, cancelled or still
-     pending attempts included) has an App-published check (app id 6029937) whose `external_id` equals
+     pending attempts included). "Latest" is the greatest `run_started_at` of any attempt across every run of that
+     workflow for the PR, where each attempt is the run's `run_attempt` at its own start time: a rerun of an older
+     run is a newer attempt than a distinct later run, so it is read from the attempt's own timestamps and never
+     from run id or run creation time. Two attempts with equal or missing timestamps are ambiguous and fail closed.
+     Runs are bound to the immutable run `head_sha`, not the PR's nested head, which can move while the run's
+     `head_sha` stays fixed. The selected attempt must have an App-published check (app id 6029937) whose `external_id` equals
      `<run_id>-<run_attempt>` and whose status is completed with conclusion success. Missing or malformed
      `external_id` is not fresh. Fails closed on empty or unreadable input. Tests cover: stale success then failed
      mint, stale success then cancelled run, stranded in_progress App check, missing external_id, a check by another
      app, two PRs sharing one head SHA (one rejected, one authorized: the authorized PR's fresh check must not
-     satisfy the rejected one), a same-named workflow at another path, the fresh case.
+     satisfy the rejected one), a same-named workflow at another path, run A succeeds then newer run B succeeds then
+     A is rerun and fails minting (refused although B's success has the greater run id), equal or missing attempt
+     timestamps (refused), a run whose nested PR head moved after its `head_sha` was fixed, the fresh case.
   2. Reconcile the stranded check (Codex P2 on #219): the close step finds its App check by `external_id`, not only
      by the open step's output, so a cancel between the POST and the output write cannot leave an `in_progress`
      check; tests for the cancel and API-failure windows.
