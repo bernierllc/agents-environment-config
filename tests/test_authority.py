@@ -369,6 +369,23 @@ def test_unprintable_policy_text_answers_human(monkeypatch, capsys, isolated, as
     assert ('"level": "human"' in out) if as_json else out.splitlines()[0] == "human"
 
 
+@pytest.mark.parametrize("stream", ["closed", "none"])
+@pytest.mark.parametrize("args", [("--gate", "g=pass", "--gate", "g=pass"), ("--actor", "c\udcffp")])
+def test_closed_stderr_still_answers_human(monkeypatch, capsys, agent_policy, args, stream):
+    # Both diagnostics (parse error, unprintable answer) run before stdout: a stderr closed later must not stop the
+    # answer, and one closed before start (sys.stderr is None, so print would go to stdout) must not prefix it.
+    import io
+    import sys
+
+    closed = io.StringIO()
+    closed.close()
+    monkeypatch.setattr(sys, "stderr", closed if stream == "closed" else None)
+    code, out = main_check(monkeypatch, capsys, "authority", "check", "a.b.c", "--actor", "cop",
+                           "--policy", str(agent_policy), *args)
+    assert code == 1
+    assert out.splitlines()[0] == "human"
+
+
 @pytest.mark.parametrize("argv", [
     ["--version", "authority", "check"], ["--json", "authority", "check"], ["-V", "authority", "check"],
     ["--answers", "x", "authority", "check"], ["--answers=x", "authority", "check"],
@@ -401,3 +418,14 @@ def test_debug_before_canonical_check_still_answers(monkeypatch, capsys, agent_p
     code, out = main_check(monkeypatch, capsys, "--debug", "authority", "check", "a.b.c", "--actor", "cop",
                            "--policy", str(agent_policy))
     assert (code, out.splitlines()[0]) == (0, "agent")
+
+
+@pytest.mark.parametrize("as_json", [[], ["--json"]])
+def test_unprintable_error_text_still_answers_human(monkeypatch, capsys, agent_policy, as_json):
+    # A duplicated --gate name with a surrogate-escaped byte (undecodable argv) puts unencodable text in the
+    # parse error: the stderr diagnostic must not raise before the human answer is printed (#228 Codex P2).
+    gate = "g\udcff=pass"
+    code, out = main_check(monkeypatch, capsys, "authority", "check", "a.b.c", "--actor", "cop",
+                           "--policy", str(agent_policy), "--gate", gate, "--gate", gate, *as_json)
+    assert code == 1
+    assert ('"level": "human"' in out) if as_json else out.splitlines()[0] == "human"
