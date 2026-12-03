@@ -95,8 +95,8 @@ aec ports list | check | register | unregister | validate
 # Authority (who may act without the human owner)
 aec authority compile policy.yaml [--out PATH]   # validate, write authority.json
 aec authority check <action.target.env> --actor <role> [--gate <name>=pass|fail]...
-                             # exit 0 agent, 1 matt (human), 2 veto window; example: examples/authority/
-                             # anything unproven answers matt; a *.*.* entry must be matt
+                             # exit 0 agent, 1 human, 2 veto window; example: examples/authority/
+                             # anything unproven answers human; a *.*.* entry must be human
 
 # Tests
 aec test run [-g]            # local / scheduled cross-project

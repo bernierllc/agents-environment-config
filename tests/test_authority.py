@@ -61,10 +61,10 @@ def test_candidate_order():
 
 def test_exact_beats_wildcard_and_right_wildcard_beats_left():
     policy = {
-        "deploy.*.prod": _entry(level="matt"),
+        "deploy.*.prod": _entry(level="human"),
         "deploy.pipeline.prod": _entry(),
         "merge.main.*": _entry(source="right"),
-        "*.main.prod": _entry(level="matt", source="left"),
+        "*.main.prod": _entry(level="human", source="left"),
     }
     assert authority.decide(policy, "deploy.pipeline.prod", "x", {})["matched"] == "deploy.pipeline.prod"
     assert authority.decide(policy, "deploy.manual.prod", "x", {})["matched"] == "deploy.*.prod"
@@ -73,7 +73,7 @@ def test_exact_beats_wildcard_and_right_wildcard_beats_left():
 
 def test_unmatched_key_answers_matt():
     res = authority.decide({"a.b.c": _entry()}, "launch.rocket.prod", "x", {})
-    assert res["level"] == "matt" and res["matched"] is None
+    assert res["level"] == "human" and res["matched"] is None
 
 
 def test_query_rejects_wildcards():
@@ -90,13 +90,13 @@ def _compile_text(tmp_path, text):
 
 
 def test_compile_writes_json_next_to_yaml(tmp_path):
-    out = _compile_text(tmp_path, '"*.*.*": {level: matt, owner: o, source: s}\n')
+    out = _compile_text(tmp_path, '"*.*.*": {level: human, owner: o, source: s}\n')
     assert out == tmp_path / "authority.json"
-    assert json.loads(out.read_text())["*.*.*"]["level"] == "matt"
+    assert json.loads(out.read_text())["*.*.*"]["level"] == "human"
 
 
 @pytest.mark.parametrize("text", [
-    "a.b.c: {level: agent, owner: o, source: s}\na.b.c: {level: matt, owner: o, source: s}\n",
+    "a.b.c: {level: agent, owner: o, source: s}\na.b.c: {level: human, owner: o, source: s}\n",
     "a.b.c: {level: sometimes, owner: o, source: s}\n",
     "a.b.c: {level: veto-window:0, owner: o, source: s}\n",
     "a.b.c: {level: agent, owner: o}\n",
@@ -110,6 +110,9 @@ def test_compile_writes_json_next_to_yaml(tmp_path):
     "[]\n",
     '"a.b.c\\n": {level: agent, owner: o, source: s}\n',
     "a.b.c: {level: \"agent\\n\", owner: o, source: s}\n",
+    "? [a, b]\n: {level: agent, owner: o, source: s}\n",
+    "a.b.c: {level: agent, owner: o, source: s, {x: 1}: y}\n",
+    "1: {level: agent, owner: o, source: s}\n",
 ])
 def test_compile_rejects(tmp_path, text):
     with pytest.raises(authority.PolicyError):
@@ -131,7 +134,7 @@ def test_example_policy_compiles(compiled):
 def test_missing_policy_answers_matt(isolated):
     r = check("merge.main.prod", "--actor", "traffic_cop", *gate_args())
     assert r.exit_code == 1
-    assert r.stdout.splitlines()[0] == "matt"
+    assert r.stdout.splitlines()[0] == "human"
 
 
 def test_env_pointing_at_missing_file_does_not_fall_through(isolated, compiled, monkeypatch):
@@ -146,7 +149,7 @@ def test_env_pointing_at_missing_file_does_not_fall_through(isolated, compiled, 
 def test_empty_policy_flag_does_not_fall_through_to_env(isolated, compiled, monkeypatch):
     monkeypatch.setenv("AEC_AUTHORITY_FILE", str(compiled))
     r = check("merge.main.prod", "--actor", "traffic_cop", *gate_args(), "--policy", "")
-    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
+    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "human")
 
 
 def test_empty_env_does_not_fall_through_to_default(isolated, compiled, monkeypatch):
@@ -155,19 +158,19 @@ def test_empty_env_does_not_fall_through_to_default(isolated, compiled, monkeypa
     default.write_text(compiled.read_text())
     monkeypatch.setenv("AEC_AUTHORITY_FILE", "")
     r = check("merge.main.prod", "--actor", "traffic_cop", *gate_args())
-    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
+    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "human")
 
 
 def test_unknown_tilde_user_answers_matt(isolated):
     r = check("a.b.c", "--actor", "x", "--policy", "~aec-no-such-user-xyz/p.json")
-    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
+    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "human")
 
 
 def test_oversized_int_in_policy_answers_matt(isolated):
     bad = isolated / "big.json"
     bad.write_text('{"a.b.c": ' + "9" * 5000 + "}")
     r = check("a.b.c", "--actor", "x", "--policy", str(bad))
-    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
+    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "human")
 
 
 def test_oversized_policy_answers_matt_without_reading_it_all(isolated):
@@ -175,7 +178,7 @@ def test_oversized_policy_answers_matt_without_reading_it_all(isolated):
     with open(big, "wb") as f:  # sparse: 1 PiB apparent size, no disk used
         f.truncate(1 << 50)
     r = check("a.b.c", "--actor", "x", "--policy", str(big))
-    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
+    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "human")
     assert "larger than" in r.stdout
 
 
@@ -191,13 +194,13 @@ def test_oversized_policy_answers_matt_without_reading_it_all(isolated):
 ])
 def test_usage_errors_answer_matt_not_veto(isolated, compiled, args):
     r = check(*args, "--policy", str(compiled))
-    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "matt")
+    assert (r.exit_code, r.stdout.splitlines()[0]) == (1, "human")
 
 
 def test_usage_error_with_json_prints_json(isolated, compiled):
     r = check("a.b.c", "--json", "--bogus", "--policy", str(compiled))
     assert r.exit_code == 1
-    assert json.loads(r.stdout)["level"] == "matt"
+    assert json.loads(r.stdout)["level"] == "human"
 
 
 def test_default_path_used_when_nothing_named(isolated, compiled):
@@ -292,7 +295,7 @@ def test_non_utf8_policy_answers_matt(isolated):
     bad.write_bytes(b"\xff\xfe")
     r = check("a.b.c", "--actor", "x", "--policy", str(bad), "--json")
     assert r.exit_code == 1
-    assert '"level": "matt"' in r.output
+    assert '"level": "human"' in r.output
 
 
 def test_compile_refuses_to_overwrite_source(tmp_path):
@@ -359,7 +362,7 @@ def test_unprintable_policy_text_answers_matt(monkeypatch, capsys, isolated, as_
     p.write_text('{"a.b.c": {"level": "agent", "owner": "o", "source": "\\ud800", "actors": ["cop"]}}')
     code, out = main_check(monkeypatch, capsys, "authority", "check", "a.b.c", "--actor", "cop", "--policy", str(p), *as_json)
     assert code == 1
-    assert ('"level": "matt"' in out) if as_json else out.splitlines()[0] == "matt"
+    assert ('"level": "human"' in out) if as_json else out.splitlines()[0] == "human"
 
 
 @pytest.mark.parametrize("argv", [
@@ -372,14 +375,14 @@ def test_unprintable_policy_text_answers_matt(monkeypatch, capsys, isolated, as_
     ["--bogus", "authority", "--", "check"], ["--bogus", "authority", "--help", "check"],
     ["--bogus", "info", "authority", "check"],
     ["bogus", "authority", "check"], ["authority", "bogus", "check"],
-    # accepted tradeoff: any other command whose argv names authority before check answers matt
+    # accepted tradeoff: any other command whose argv names authority before check answers human
     ["--help", "info", "authority", "check"], ["info", "authority", "check"],
     ["--answers", "authority", "check"], ["authority", "compile", "check"],
 ])
 def test_options_before_check_answer_matt(monkeypatch, capsys, agent_policy, argv):
     code, out = main_check(monkeypatch, capsys, *argv, "a.b.c", "--actor", "cop", "--policy", str(agent_policy))
     assert code == 1
-    assert "matt" in out
+    assert "human" in out
 
 
 @pytest.mark.parametrize("argv", [

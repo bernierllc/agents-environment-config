@@ -3,8 +3,8 @@
 A policy is a YAML map keyed ``action.target.env`` (each segment lowercase
 ``[a-z0-9-]`` or ``*``). Each entry has:
 
-  level     matt | agent | agent+notify | veto-window:<hours>
-            (``matt`` means the human owner decides)
+  level     human | agent | agent+notify | veto-window:<hours>
+            (``human`` means the human owner decides)
   owner     who maintains the entry
   source    the rule the entry comes from (required)
   actors    optional list of roles the level applies to
@@ -12,9 +12,9 @@ A policy is a YAML map keyed ``action.target.env`` (each segment lowercase
 
 ``aec authority compile`` validates the YAML and writes JSON.
 ``aec authority check`` answers one key for one actor and set of gate results.
-It never calls the network. Anything it cannot prove answers ``matt``.
+It never calls the network. Anything it cannot prove answers ``human``.
 
-A ``*.*.*`` entry, when present, must be ``matt``: it catches every action no
+A ``*.*.*`` entry, when present, must be ``human``: it catches every action no
 other entry names, so anything else would make a missing rule fail open.
 
 Lookup: the exact key first, then wildcards from most to least specific:
@@ -33,12 +33,12 @@ from typing import Dict, List, Optional, Tuple
 import yaml
 
 SEGMENT = re.compile(r"[a-z0-9-]+|\*")  # used with fullmatch: `$` would accept a trailing newline
-LEVEL = re.compile(r"matt|agent|agent\+notify|veto-window:[1-9][0-9]*")
+LEVEL = re.compile(r"human|agent|agent\+notify|veto-window:[1-9][0-9]*")
 FIELDS = {"level", "owner", "source", "actors", "requires"}
 DEFAULT_POLICY = Path("~/.config/aec/authority.json")
 MAX_POLICY_BYTES = 4 * 1024 * 1024  # real policies are a few KB; a bigger file is not a policy
 
-EXIT_AGENT, EXIT_MATT, EXIT_VETO = 0, 1, 2
+EXIT_AGENT, EXIT_HUMAN, EXIT_VETO = 0, 1, 2
 
 
 class PolicyError(Exception):
@@ -53,6 +53,8 @@ def _construct_mapping(loader, node, deep=False):
     seen = set()
     for key_node, _ in node.value:
         key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, str):  # a list or mapping key is unhashable; any non-string key is invalid
+            raise PolicyError(f"line {key_node.start_mark.line + 1}: key is not a string")
         if key in seen:
             raise PolicyError(f"duplicate key {key!r} (line {key_node.start_mark.line + 1})")
         seen.add(key)
@@ -89,7 +91,7 @@ def validate(policy) -> Dict[str, dict]:
             raise PolicyError(f"{key}: unknown fields {sorted(extra)}")
         if not isinstance(entry.get("level"), str) or not LEVEL.fullmatch(entry["level"]):
             raise PolicyError(
-                f"{key}: level must be matt, agent, agent+notify or veto-window:<hours>; "
+                f"{key}: level must be human, agent, agent+notify or veto-window:<hours>; "
                 f"got {entry.get('level')!r}"
             )
         for field in ("source", "owner"):
@@ -99,8 +101,8 @@ def validate(policy) -> Dict[str, dict]:
             if field in entry and not _names(entry[field]):
                 raise PolicyError(f"{key}: {field} must be a list of names")
     fallback = policy.get("*.*.*")
-    if fallback is not None and fallback["level"] != "matt":
-        raise PolicyError("'*.*.*' must have level matt (fail closed)")
+    if fallback is not None and fallback["level"] != "human":
+        raise PolicyError("'*.*.*' must have level human (fail closed)")
     return policy
 
 
@@ -183,18 +185,18 @@ def decide(policy: Dict[str, dict], key: str, actor: str, gates: Dict[str, str])
             entry = policy[cand]
             break
     else:
-        return {"level": "matt", "matched": None, "source": None,
+        return {"level": "human", "matched": None, "source": None,
                 "reason": f"no entry matches {key}"}
     out = {"matched": cand, "source": entry["source"]}
     actors = entry.get("actors")
     if actors is not None and actor not in actors:
-        return {**out, "level": "matt",
+        return {**out, "level": "human",
                 "reason": f"actor {actor!r} is not listed ({', '.join(actors) or 'none'})"}
     for gate in entry.get("requires", []):
         state = gates.get(gate)
         if state != "pass":
             why = "not supplied" if state is None else state
-            return {**out, "level": "matt", "reason": f"gate {gate} {why}"}
+            return {**out, "level": "human", "reason": f"gate {gate} {why}"}
     return {**out, "level": entry["level"], "reason": "entry matched; actor and gates satisfied"}
 
 
@@ -203,7 +205,7 @@ def exit_code(level: str) -> int:
         return EXIT_AGENT
     if level.startswith("veto-window:"):
         return EXIT_VETO
-    return EXIT_MATT
+    return EXIT_HUMAN
 
 
 def parse_gates(raw: List[str]) -> Dict[str, str]:
@@ -231,7 +233,7 @@ def run_compile(src: str, out: Optional[str]) -> int:
 
 
 class _CheckArgs(argparse.ArgumentParser):
-    """Parses `check` itself so a usage error answers matt instead of a bare exit 2 (2 means veto)."""
+    """Parses `check` itself so a usage error answers human instead of a bare exit 2 (2 means veto)."""
 
     def error(self, message):
         raise PolicyError(f"bad arguments: {message}")
@@ -261,8 +263,8 @@ def _routes_to_check(args: List[str]) -> bool:
 
     Deliberately not Click's routing: three review rounds found argv shapes (option values, `--`,
     unknown commands) where Click's resolution and the contract disagreed. Any non-canonical argv
-    naming `authority` before `check` answers matt, including an unrelated command whose arguments
-    happen to contain both words; anything unproven answers matt.
+    naming `authority` before `check` answers human, including an unrelated command whose arguments
+    happen to contain both words; anything unproven answers human.
     """
     if "authority" not in args or "check" not in args:
         return False
@@ -274,7 +276,7 @@ def check_shortcut(argv: List[str]) -> Optional[int]:
 
     Click would turn a usage error into exit 2 (veto), `--help`/`--version` into exit 0 (agent),
     and strip `--` before a key that starts with `-`. So the only accepted form is
-    `aec authority check ...`; any other argv naming `authority` before `check` answers matt.
+    `aec authority check ...`; any other argv naming `authority` before `check` answers human.
     Returns None for every other command.
     """
     rest = argv[1:]
@@ -287,7 +289,7 @@ def check_shortcut(argv: List[str]) -> Optional[int]:
 
 
 def run_check_argv(argv: List[str]) -> int:
-    """Entry point for the CLI: any argument it cannot parse answers matt."""
+    """Entry point for the CLI: any argument it cannot parse answers human."""
     try:
         ns = _check_parser().parse_args(argv)
     except PolicyError as e:
@@ -326,14 +328,14 @@ def run_check(key: Optional[str], actor: Optional[str], gate: List[str], policy:
             raise PolicyError("--actor must name a role")
         result = decide(load_json(path), key, actor, gates)
     except (PolicyError, OSError) as e:
-        print(f"authority check: {e}; answering matt", file=sys.stderr)
-        result = {"level": "matt", "matched": None, "source": None, "reason": str(e)}
+        print(f"authority check: {e}; answering human", file=sys.stderr)
+        result = {"level": "human", "matched": None, "source": None, "reason": str(e)}
     result = {"key": key, "actor": actor, "policy": str(path) if path else None, **result}
     if not _printable(result, sys.stdout.encoding):
         # An answer that cannot be printed is unproven: decide before printing anything, so no partial answer.
-        print("authority check: policy or argument text cannot be printed; answering matt", file=sys.stderr)
+        print("authority check: policy or argument text cannot be printed; answering human", file=sys.stderr)
         safe = {k: _ascii(result[k]) for k in ("key", "actor", "policy")}
-        result = {**safe, "level": "matt", "matched": None, "source": None,
+        result = {**safe, "level": "human", "matched": None, "source": None,
                   "reason": "policy or argument text cannot be printed"}
     if as_json:
         print(json.dumps(result, indent=2))

@@ -1,8 +1,8 @@
 # Example authority policy for `aec authority`. Replace with your own rules.
 # Keys are action.target.env; each segment is lowercase [a-z0-9-] or '*'.
-# Levels: matt (the human owner decides) | agent | agent+notify | veto-window:<hours>
+# Levels: human (the human owner decides) | agent | agent+notify | veto-window:<hours>
 "*.*.*":
-  level: matt
+  level: human
   owner: policy-maintainer
   source: "Fail closed: an action with no entry needs the human owner."
 
@@ -26,7 +26,7 @@ push.feature.*:
   source: "Team handbook > Branches: anyone pushes feature branches."
 
 deploy.*.prod:
-  level: matt
+  level: human
   owner: policy-maintainer
   source: "Team handbook > Deploys: production deploys need the human owner."
 

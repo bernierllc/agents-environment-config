@@ -474,11 +474,11 @@ def authority_compile_cmd(
     context_settings={"ignore_unknown_options": True, "allow_extra_args": True, "help_option_names": []},
 )
 def authority_check_cmd(ctx: typer.Context):
-    """Answer one action: exit 0 agent, 1 matt, 2 veto window.
+    """Answer one action: exit 0 agent, 1 human, 2 veto window.
 
     aec authority check <action.target.env> --actor <role> [--gate <name>=pass|fail]...
     [--policy <file>] [--json]. The policy is --policy, else $AEC_AUTHORITY_FILE, else
-    ~/.config/aec/authority.json. Arguments it cannot parse answer matt.
+    ~/.config/aec/authority.json. Arguments it cannot parse answer human.
     """
     # main() answers `aec authority check` before Click runs (check_shortcut); this command is
     # what `aec authority --help` lists and what app()-level callers reach.

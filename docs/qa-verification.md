@@ -162,13 +162,13 @@ Use a second scratch repo holding `.agent-rules/team/example-rule.md` (`name: ex
 
 1. `aec authority compile examples/authority/authority.example.yaml --out /tmp/authority.json`; exit 0, prints the path.
 2. `aec authority check merge.main.prod --actor traffic_cop --policy /tmp/authority.json --gate adversarial_review=pass --gate review_gate_green=pass --gate ci_green=pass --gate head_matches=pass`; prints `agent`, the matched key `merge.main.*` and its source; exit 0.
-3. Same with `--actor author`; prints `matt` and "actor 'author' is not listed"; exit 1.
-4. Same as 2 with `--gate ci_green=fail`, then with the `ci_green` gate left out; each prints `matt` naming `ci_green`; exit 1.
-5. From an empty directory with `AEC_AUTHORITY_FILE` unset and no `~/.config/aec/authority.json`: step 2 without `--policy` prints the missing-file reason on stderr and `matt`; exit 1. Set `AEC_AUTHORITY_FILE` to a missing path while `~/.config/aec/authority.json` exists: still `matt` (no fallthrough).
+3. Same with `--actor author`; prints `human` and "actor 'author' is not listed"; exit 1.
+4. Same as 2 with `--gate ci_green=fail`, then with the `ci_green` gate left out; each prints `human` naming `ci_green`; exit 1.
+5. From an empty directory with `AEC_AUTHORITY_FILE` unset and no `~/.config/aec/authority.json`: step 2 without `--policy` prints the missing-file reason on stderr and `human`; exit 1. Set `AEC_AUTHORITY_FILE` to a missing path while `~/.config/aec/authority.json` exists: still `human` (no fallthrough).
 6. Add a duplicate key to a copy of the example and compile it; exit 1 naming the key and line.
-7. Step 2 with `--gate ci_green=pass` given twice: prints `matt` and "given twice"; exit 1.
+7. Step 2 with `--gate ci_green=pass` given twice: prints `human` and "given twice"; exit 1.
 8. Step 2 prints only the four answer lines: no update notice, org warning or prompt.
-9. Compile a copy of the example with `*.*.*` set to `agent`: exit 1 (a non-matt catch-all would make a missing rule fail open).
-10. With `AEC_AUTHORITY_FILE` set to a valid policy, run `check` with `--policy ""`; then unset the flag and set `AEC_AUTHORITY_FILE=""`. Both answer `matt`, exit 1 (an empty selection never falls through).
-11. Run `check a.b.c --policy /tmp/authority.json` with no `--actor`, then with a trailing bare `--gate`, then with an unknown option. Each prints `matt` with a `bad arguments` or `--actor` reason and exits 1, never 2 (2 means veto).
-12. Point `--policy` at a file over 4 MiB (`truncate -s 5M /tmp/big.json`). It answers `matt` at once ("larger than"), exit 1.
+9. Compile a copy of the example with `*.*.*` set to `agent`: exit 1 (a non-human catch-all would make a missing rule fail open).
+10. With `AEC_AUTHORITY_FILE` set to a valid policy, run `check` with `--policy ""`; then unset the flag and set `AEC_AUTHORITY_FILE=""`. Both answer `human`, exit 1 (an empty selection never falls through).
+11. Run `check a.b.c --policy /tmp/authority.json` with no `--actor`, then with a trailing bare `--gate`, then with an unknown option. Each prints `human` with a `bad arguments` or `--actor` reason and exits 1, never 2 (2 means veto).
+12. Point `--policy` at a file over 4 MiB (`truncate -s 5M /tmp/big.json`). It answers `human` at once ("larger than"), exit 1.
