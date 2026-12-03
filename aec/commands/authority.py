@@ -328,7 +328,8 @@ def run_check(key: Optional[str], actor: Optional[str], gate: List[str], policy:
             raise PolicyError("--actor must name a role")
         result = decide(load_json(path), key, actor, gates)
     except (PolicyError, OSError) as e:
-        print(f"authority check: {e}; answering human", file=sys.stderr)
+        # ascii-escaped: error text can hold argv bytes stderr cannot encode, and a raise here prints no answer
+        print(f"authority check: {_ascii(str(e))}; answering human", file=sys.stderr)
         result = {"level": "human", "matched": None, "source": None, "reason": str(e)}
     result = {"key": key, "actor": actor, "policy": str(path) if path else None, **result}
     if not _printable(result, sys.stdout.encoding):

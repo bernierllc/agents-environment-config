@@ -401,3 +401,14 @@ def test_debug_before_canonical_check_still_answers(monkeypatch, capsys, agent_p
     code, out = main_check(monkeypatch, capsys, "--debug", "authority", "check", "a.b.c", "--actor", "cop",
                            "--policy", str(agent_policy))
     assert (code, out.splitlines()[0]) == (0, "agent")
+
+
+@pytest.mark.parametrize("as_json", [[], ["--json"]])
+def test_unprintable_error_text_still_answers_human(monkeypatch, capsys, agent_policy, as_json):
+    # A duplicated --gate name with a surrogate-escaped byte (undecodable argv) puts unencodable text in the
+    # parse error: the stderr diagnostic must not raise before the human answer is printed (#228 Codex P2).
+    gate = "g\udcff=pass"
+    code, out = main_check(monkeypatch, capsys, "authority", "check", "a.b.c", "--actor", "cop",
+                           "--policy", str(agent_policy), "--gate", gate, "--gate", gate, *as_json)
+    assert code == 1
+    assert ('"level": "human"' in out) if as_json else out.splitlines()[0] == "human"
