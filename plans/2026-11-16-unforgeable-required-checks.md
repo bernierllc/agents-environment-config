@@ -362,7 +362,31 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
   check it first, since a blocked event publishes nothing). Switch the guard to publish through the App token (`pull_request_target`, Environment-bound,
   action pinned by SHA, PR code never checked out) and re-pin the required checks to the App's integration id. Order
   per repo: ship the guard that publishes with the App token first, see the App-published check on a promotion PR,
-  then change the ruleset pin, so no merge window has a required check nobody publishes.
+  then change the ruleset pin, so no merge window has a required check nobody publishes. The ruleset pin is the
+  LAST action of S2 and waits on S2b: re-pinning to the App before freshness is enforced lets a stale App success
+  satisfy the required context (see S2b).
+- S2b. Freshness enforcement, a hard prerequisite of the ruleset re-pin (Codex P1 on aec #219, 2026-12-03; nothing
+  implements it today, the workflow comment that named it was a description of intent). Gap: an earlier attempt at a
+  head SHA has an App-published success, a later attempt fails while minting the token or opening its check, and no
+  new App check supersedes the old success. Once the ruleset requires only the App's check, that stale success still
+  satisfies the context although the latest guard attempt never evaluated the PR. A workflow cannot close this
+  itself (it fails exactly where it has no credential). Build and test, in this order:
+  1. A script `scripts/check-guard-freshness.py` that takes the head's check runs and workflow runs and exits
+     non-zero unless the latest `main via staging` run attempt for the head (failed, cancelled or still pending
+     attempts included) has an App-published check (app id 6029937) whose `external_id` equals
+     `<run_id>-<run_attempt>` and whose status is completed with conclusion success. Missing or malformed
+     `external_id` is not fresh. Fails closed on empty or unreadable input. Tests cover: stale success then failed
+     mint, stale success then cancelled run, stranded in_progress App check, missing external_id, a check by another
+     app, the fresh case.
+  2. Reconcile the stranded check (Codex P2 on #219): the close step finds its App check by `external_id`, not only
+     by the open step's output, so a cancel between the POST and the output write cannot leave an `in_progress`
+     check; tests for the cancel and API-failure windows.
+  3. Wire the script into the cop's merge-time path (the repo's `pr-merge-flow` guard, owned by the claude-skills
+     repo, a separate PR) so a merge into `main` is refused on a non-fresh App check, right before the merge, on the
+     exact head.
+  Alternative that needs no new code: keep requiring the Actions-published job (integration 15368) for this context in
+  addition to the App check. Rejected as the default because it leaves the forgeable publisher in the ruleset.
+  Done when the script, the reconcile and the guard wiring are merged; only then change the ruleset pin.
 - S3. Probe PR: a branch that adds a same-name job AND a same-name Checks API call is blocked.
 - S4. Decision: keep `check-forged-gate-names.py` as defence in depth. With the pin in place it can no longer be the
   only control, but it still names a forged job at PR time, at no cost. Revisit only if it becomes a maintenance
