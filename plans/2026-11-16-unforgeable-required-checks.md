@@ -361,7 +361,8 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
   installed integration; the App's integration id is recorded for S2.
 - S2. Blocked on S1 and on the Actions event policy allowing `pull_request_target` in each repo (see the facts above;
   check it first, since a blocked event publishes nothing). Switch the guard to publish through the App token (`pull_request_target`, Environment-bound,
-  action pinned by SHA, PR code never checked out) and re-pin the required checks to the App's integration id. Order
+  action pinned by SHA, PR code never checked out) and require the App's check for the guard context, while the
+  Actions-published guard job stays required as a liveness context (S2b step 4). Order
   per repo: ship the guard that publishes with the App token first, see the App-published check on a promotion PR,
   then change the ruleset pin, so no merge window has a required check nobody publishes. The ruleset pin is the
   LAST action of S2 and waits on S2b: re-pinning to the App before freshness is enforced lets a stale App success
@@ -396,8 +397,17 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
   3. Wire the script into the cop's merge-time path (the repo's `pr-merge-flow` guard, owned by the claude-skills
      repo, a separate PR) so a merge into `main` is refused on a non-fresh App check, right before the merge, on the
      exact head.
-  Alternative that needs no new code: keep requiring the Actions-published job (integration 15368) for this context in
-  addition to the App check. Rejected as the default because it leaves the forgeable publisher in the ruleset.
+  4. Close the race the script cannot (Codex P1 on #220). Steps 1 to 3 are not atomic with the merge: a PR metadata
+     edit after the script returns but before the merge request reaches GitHub starts a newer guard run on the same
+     head, and while that run is queued or if minting fails no newer App check supersedes the old success. Only a
+     check GitHub itself evaluates at merge time closes that. So the ruleset keeps requiring the guard's own
+     Actions-published job (integration 15368) as a liveness context IN ADDITION to the App-published check: a
+     queued, running or failed newer run shows as a pending or failed 15368 check on the head and blocks the merge
+     server-side. The Actions job is no longer the trust anchor (the App check is, and a forged Actions job is still
+     named at PR time by `check-forged-gate-names.py`); it only guarantees that a newer attempt cannot be ignored.
+     The App-only ruleset waits until a server-side gate that is atomic with the merge exists, as a separate plan.
+     Test: a probe PR whose metadata is edited while the first run's App success exists, with the second run held
+     queued, is refused by GitHub's own merge check, not by the cop.
   Done when the script, the reconcile and the guard wiring are merged AND deployed to the path that actually
   merges: the claude-skills change reaches this repo's pinned skills and the merging cop's installed hook, and a
   fixture of a stale App success followed by a newer failed attempt is shown to be refused there. A merged PR in
