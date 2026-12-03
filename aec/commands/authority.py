@@ -313,6 +313,16 @@ def _ascii(value: Optional[str]) -> Optional[str]:
     return None if value is None else value.encode("ascii", "backslashreplace").decode("ascii")
 
 
+def _diagnose(message: str) -> None:
+    """Best-effort stderr note: escaped to ascii, and never raised, because a raise here prints no answer."""
+    import sys
+
+    try:
+        print(f"authority check: {_ascii(message)}; answering human", file=sys.stderr)
+    except (OSError, ValueError):  # stderr closed or broken; the answer on stdout carries the reason
+        pass
+
+
 def run_check(key: Optional[str], actor: Optional[str], gate: List[str], policy: Optional[str],
               as_json: bool, error: Optional[PolicyError] = None) -> int:
     import sys
@@ -328,13 +338,12 @@ def run_check(key: Optional[str], actor: Optional[str], gate: List[str], policy:
             raise PolicyError("--actor must name a role")
         result = decide(load_json(path), key, actor, gates)
     except (PolicyError, OSError) as e:
-        # ascii-escaped: error text can hold argv bytes stderr cannot encode, and a raise here prints no answer
-        print(f"authority check: {_ascii(str(e))}; answering human", file=sys.stderr)
+        _diagnose(str(e))
         result = {"level": "human", "matched": None, "source": None, "reason": str(e)}
     result = {"key": key, "actor": actor, "policy": str(path) if path else None, **result}
     if not _printable(result, sys.stdout.encoding):
         # An answer that cannot be printed is unproven: decide before printing anything, so no partial answer.
-        print("authority check: policy or argument text cannot be printed; answering human", file=sys.stderr)
+        _diagnose("policy or argument text cannot be printed")
         safe = {k: _ascii(result[k]) for k in ("key", "actor", "policy")}
         result = {**safe, "level": "human", "matched": None, "source": None,
                   "reason": "policy or argument text cannot be printed"}
