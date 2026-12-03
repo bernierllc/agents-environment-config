@@ -359,6 +359,10 @@ def test_main_answers_agent(monkeypatch, capsys, agent_policy):
     ["--", "authority", "--", "check"], ["--", "--debug", "authority", "check"], ["--bogus", "authority", "check"],
     ["--bogus", "authority", "--", "check"], ["--bogus", "authority", "--help", "check"],
     ["--bogus", "info", "authority", "check"],
+    ["bogus", "authority", "check"], ["authority", "bogus", "check"],
+    # accepted tradeoff: any other command whose argv names authority before check answers matt
+    ["--help", "info", "authority", "check"], ["info", "authority", "check"],
+    ["--answers", "authority", "check"], ["authority", "compile", "check"],
 ])
 def test_options_before_check_answer_matt(monkeypatch, capsys, agent_policy, argv):
     code, out = main_check(monkeypatch, capsys, *argv, "a.b.c", "--actor", "cop", "--policy", str(agent_policy))
@@ -367,10 +371,7 @@ def test_options_before_check_answer_matt(monkeypatch, capsys, agent_policy, arg
 
 
 @pytest.mark.parametrize("argv", [
-    ["--help", "info", "authority", "check"],
-    ["info", "authority", "check"],
-    ["--answers", "authority", "check"],
-    ["authority", "compile", "check"],
+    ["info"], ["authority", "compile"], ["check", "authority"], ["info", "check", "--answers", "authority"],
 ])
 def test_other_commands_are_not_checks(argv):
     from aec.commands.authority import check_shortcut
