@@ -256,44 +256,44 @@ def _check_parser() -> argparse.ArgumentParser:
     return p
 
 
-# Root options of `aec` that consume the next token as their value; tests/test_authority.py
-# derives this set from the Typer app so a new value option cannot be missed.
-ROOT_VALUE_OPTIONS = frozenset({"--answers"})
+def _routes_to_check(args: List[str]) -> bool:
+    """True when `args` would reach `aec authority check` (or a Click error or help on the way to it).
 
-
-def _command_path(tokens: List[str], depth: int) -> List[str]:
-    """The first `depth` command names Click would select from `tokens`.
-
-    Options are skipped (a root option in ROOT_VALUE_OPTIONS also skips its value; the
-    `authority` group has no options but --help). After `--` every token is positional.
+    The root command is resolved by Click itself (resilient parsing: no help, version or usage
+    exits), so option values and `--` are handled exactly as Click will. Inside `authority`, whose
+    only option is --help, the first non-option token names the subcommand.
     """
-    path: List[str] = []
-    i, options_done = 0, False
-    while i < len(tokens) and len(path) < depth:
-        t = tokens[i]
-        if not options_done and t == "--":
-            options_done = True
-        elif not options_done and t.startswith("-") and t != "-":
-            if not path and t in ROOT_VALUE_OPTIONS:
-                i += 1
-        else:
-            path.append(t)
-        i += 1
-    return path
+    import typer
+
+    from ..cli import app
+
+    root = typer.main.get_command(app)
+    ctx = root.make_context("aec", list(args), resilient_parsing=True)
+    # Only way: Typer's vendored Click keeps the command name in _protected_args and has no public
+    # accessor (Group.invoke reads it the same way). tests/test_authority.py pins the routing.
+    routed = [*ctx._protected_args, *ctx.args]
+    if not routed:
+        # Click could not parse the root options, so it will exit 2; any mention of the check is one.
+        return any(args[k:k + 2] == ["authority", "check"] for k in range(len(args)))
+    name, _cmd, rest = root.resolve_command(ctx, routed)
+    if name != "authority":
+        return False
+    sub = next((t for t in rest if not t.startswith("-")), None)
+    return sub == "check"
 
 
 def check_shortcut(argv: List[str]) -> Optional[int]:
-    """Answer `aec authority check` from the raw argv, before Click sees it.
+    """Answer `aec authority check` before Click sees it. `argv` is what Click would receive.
 
-    Click would turn a usage error into exit 2 (veto), `--help`/`--version` into exit 0
-    (agent), and strip `--` before a key that starts with `-`. So the only accepted form is
-    `aec authority check ...`; any other argv whose command is `authority check` (an option
-    before or between the command names) answers matt. Returns None for every other command.
+    Click would turn a usage error into exit 2 (veto), `--help`/`--version` into exit 0 (agent),
+    and strip `--` before a key that starts with `-`. So the only accepted form is
+    `aec authority check ...`; any other argv that routes to `authority check` answers matt.
+    Returns None for every other command.
     """
     rest = argv[1:]
     if rest[:2] == ["authority", "check"]:
         return run_check_argv(rest[2:])
-    if _command_path(rest, 2) == ["authority", "check"]:
+    if _routes_to_check(rest):
         err = PolicyError("bad arguments: no options are accepted before `check`; use `aec authority check ...`")
         return run_check(None, None, [], None, "--json" in rest, error=err)
     return None

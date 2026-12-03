@@ -875,10 +875,6 @@ def main():
     and re-print the traceback so it can be copied into a GitHub issue.
     """
     from .commands.authority import check_shortcut
-
-    rc = check_shortcut(sys.argv)
-    if rc is not None:
-        sys.exit(rc)
     from .lib import debug as _debug
 
     if _debug.debug_from_env_or_argv():
@@ -886,6 +882,10 @@ def main():
         # Strip --debug so it can appear before OR after the subcommand
         # without confusing typer's subcommand parsing.
         sys.argv = [a for a in sys.argv if a != "--debug"]
+    # After the strip, so the authority check sees exactly the argv Click will route.
+    rc = check_shortcut(sys.argv)
+    if rc is not None:
+        sys.exit(rc)
     _run()
 
 
