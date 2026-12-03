@@ -11,7 +11,10 @@ from aec.commands import authority
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "authority" / "authority.example.yaml"
 GATES = ["adversarial_review", "review_gate_green", "ci_green", "head_matches"]
-runner = CliRunner()
+try:  # click < 8.2 (the newest on Python 3.9) mixes stderr into stdout unless told not to
+    runner = CliRunner(mix_stderr=False)
+except TypeError:  # click >= 8.2 keeps them apart and dropped the argument
+    runner = CliRunner()
 
 
 def _entry(**kw):
