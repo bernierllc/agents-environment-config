@@ -263,6 +263,10 @@ def _routes_to_check(args: List[str]) -> bool:
     exits), so option values and `--` are handled exactly as Click will. Inside `authority`, whose
     only option is --help, the first non-option token names the subcommand.
     """
+    # Click matches command names exactly, so without both tokens it cannot reach the check;
+    # this keeps every other `aec` command from paying for building the Click tree.
+    if "authority" not in args or "check" not in args:
+        return False
     import typer
 
     from ..cli import app
