@@ -122,6 +122,10 @@ def _cli_callback(
     if debug:
         from .lib.debug import enable_debug
         enable_debug()
+    if ctx.invoked_subcommand == "authority":
+        # Guards call `aec authority check` and parse its stdout: it must never prompt,
+        # print org warnings, or register the exit-time update check (a network call).
+        return
     _apply_prompt_globals(answers, non_interactive, defaults)
     _load_org_prompt_answers()
     if ctx.invoked_subcommand is None:
@@ -451,6 +455,35 @@ def ports_validate_cmd():
     """Scan registry for stale entries (dead paths)."""
     from .commands.ports import run_ports_validate
     run_ports_validate()
+
+# --- authority subcommands ---
+authority_app = typer.Typer(help="Check who may take an action without the human owner")
+app.add_typer(authority_app, name="authority")
+
+@authority_app.command("compile")
+def authority_compile_cmd(
+    policy: str = typer.Argument(..., help="Policy YAML to validate and compile"),
+    out: Optional[str] = typer.Option(None, "--out", help="Output path (default: authority.json next to the YAML)"),
+):
+    """Validate a policy YAML and write it as JSON."""
+    from .commands.authority import run_compile
+    raise typer.Exit(run_compile(policy, out))
+
+@authority_app.command(
+    "check",
+    context_settings={"ignore_unknown_options": True, "allow_extra_args": True, "help_option_names": []},
+)
+def authority_check_cmd(ctx: typer.Context):
+    """Answer one action: exit 0 agent, 1 human, 2 veto window.
+
+    aec authority check <action.target.env> --actor <role> [--gate <name>=pass|fail]...
+    [--policy <file>] [--json]. The policy is --policy, else $AEC_AUTHORITY_FILE, else
+    ~/.config/aec/authority.json. Arguments it cannot parse answer human.
+    """
+    # main() answers `aec authority check` before Click runs (check_shortcut); this command is
+    # what `aec authority --help` lists and what app()-level callers reach.
+    from .commands.authority import run_check_argv
+    raise typer.Exit(run_check_argv(list(ctx.args)))
 
 # --- test ---
 test_app = typer.Typer(help="Manage test suites, scheduling, and reports")
@@ -841,6 +874,7 @@ def main():
     With --debug or AEC_DEBUG=1: write a redacted report to the debug log
     and re-print the traceback so it can be copied into a GitHub issue.
     """
+    from .commands.authority import check_shortcut
     from .lib import debug as _debug
 
     if _debug.debug_from_env_or_argv():
@@ -848,6 +882,10 @@ def main():
         # Strip --debug so it can appear before OR after the subcommand
         # without confusing typer's subcommand parsing.
         sys.argv = [a for a in sys.argv if a != "--debug"]
+    # After the strip, so the authority check sees exactly the argv Click will route.
+    rc = check_shortcut(sys.argv)
+    if rc is not None:
+        sys.exit(rc)
     _run()
 
 
