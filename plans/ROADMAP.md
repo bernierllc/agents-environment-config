@@ -17,6 +17,11 @@ unit of impact lives — not a contract.
 
 ## Review follow-ups awaiting prioritization
 
+- [Plan-label lint](2026-12-03-plan-label-lint.md): a `plan-labels` skill whose stdlib Python check runs as an
+  aec-installed pre-commit block and a vendored CI workflow, failing plans with no allowed `status:`, no `owner:`,
+  done with open boxes, missing from ROADMAP, labeled outside the two allowed places, or carrying pseudo-labels.
+  Approved.
+
 - [Local security gate with distinct scanner states, and prune holds](2026-11-30-local-security-gate-and-prune-holds.md): the
   existing local scanner lane (`nevar-security-review` scan template plus the Review Gate security lane) is adopted as the required
   check, after the repo gains a dependency input the scanner reads; distinct non-green outcomes have documented owners and
