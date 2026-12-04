@@ -17,18 +17,20 @@ unless the plan file labels it Future or Backlog. Nothing enforces that conventi
   "scheduling pending", "Ready to begin").
 - Some plans put the label in a ROADMAP note or a tracker status instead of the plan file.
 
-One repo has a guard for its own plans: a Node `check-plan-sync.mjs` that validates frontmatter, the ROADMAP
-links and a tracker manifest. It works, but it:
+Several repos have a guard for their own plans. The most complete is a Node `check-plan-sync.mjs` that
+validates frontmatter, the ROADMAP links and a tracker manifest; others are smaller validators, some run
+from the repo's package checks. They work, but each:
 
-- scans only top-level `plans/*.md`;
-- uses its own status set (`draft, active, blocked, done, archived`);
+- scans only the layout of its own repo (often only top-level `plans/*.md`);
+- uses its own status set (typically `draft, active, blocked, done, archived`);
 - is not installable anywhere else.
 
-Every other repo has no check. So each repo's plans drift until someone sweeps them by hand, then drift again.
+The remaining repos have no check. So each repo's plans drift until someone sweeps them by hand, then drift
+again.
 
 ## Incumbent
 
-- **`check-plan-sync.mjs` (one repo).** Its frontmatter reader and its ROADMAP-link walk are what this
+- **`check-plan-sync.mjs` and the other per-repo validators.** The Node check's frontmatter reader and its ROADMAP-link walk are what this
   check generalizes. Its tracker-manifest, feature-map and phase rules are specific to that repo and stay
   there.
 - **AEC's git hook installer** (`hooks.json` `git` overrides, `aec/lib/hooks/`) already writes delimited
@@ -43,8 +45,8 @@ catalog entry is what makes it installable.
 
 ## The rules (one owner: this check)
 
-The **scan roots** are `plans/` (recursively, including `plans/completed/`), `docs/**/plans/` and
-`packages/*/plans/`. Anything under an `archive/` directory is out of scope.
+The **scan roots** are `plans/` and `.plans/` (recursively, including `completed/`), `docs/**/plans/` and
+`packages/*/plans/`. `.plans/` is the layout `aec install` recommends for its `plans_dir` setting. Anything under an `archive/` directory is out of scope.
 
 Not every `*.md` there is a plan. Multi-file plan directories also hold specs, inventories and reference
 documents (a `*-spec.md` beside its `*-plan.md`, a `database-schema.md`). A **plan file** is a `*.md` file
@@ -126,7 +128,11 @@ The frontmatter reader is the same deliberately small subset the incumbent uses:
     `.claude/skills/plan-labels/**`, so a change to the vendored checker is checked by itself;
   - one job on `ubuntu-latest` with `timeout-minutes: 5`, running the committed script on the whole tree.
 - **`scripts/install-workflow.py`**: copies the template and vendors the skill directory, with the same
-  symlink and confinement refusals as `review-gate`'s installer.
+  symlink and confinement refusals as `review-gate`'s installer. It also reads the repo's plan layout
+  and refuses to install, naming the reason, in two cases where the check would silently see nothing:
+  - plans live in a directory that is not a scan root (for example an `aec` `plans_dir` setting with
+    a custom name). The fix is a change to this skill's scan roots, not a per-repo setting;
+  - the plans directory is gitignored, so neither the index nor CI ever holds the plans.
 - **`tests/`** (pytest), covering:
   - one fixture repo per rule, red and green;
   - the plan-file classification: reference documents by name and by `kind: reference`, an unlabeled plan
@@ -136,6 +142,7 @@ The frontmatter reader is the same deliberately small subset the incumbent uses:
     linked; a renamed plan; a move into and out of `archive/`; a merge commit;
   - task-list items with `-`, `*`, `+` and numbered markers, indented, and inside a fence (ignored);
   - exit code 2 on an unreadable file;
+  - a `.plans/` layout; `install-workflow.py` refusing a non-scan-root plans directory and a gitignored one;
   - the hook block: a failing check followed by a succeeding block still fails the commit; a linked
     worktree with neither a committed nor an installed copy fails the commit;
   - the label-location cases from rule 5.
@@ -166,7 +173,7 @@ around it.
    3. Commit the workflow and `.claude/skills/plan-labels`.
    4. Push a seeded-violation commit on a throwaway branch and record the red run.
    5. Close that branch's PR.
-4. **Resolve the overlap in a repo with its own plan check.** That check drops the rules this skill owns
+4. **Resolve the overlap in every adopting repo that has its own plan check.** That check drops the rules this skill owns
    (status set, ROADMAP membership) and keeps its repo-specific ones. Its status values migrate:
    - `active` and `blocked` become `approved`;
    - `archived` moves the file to `archive/`;
@@ -175,7 +182,8 @@ around it.
    Before migrating, the repo inventories every reader of the old status values, then moves each one to
    the new values in the same change, with tests. Readers include its own check's freshness rule and any
    generator that keys on `draft`, `active` or `blocked`. Otherwise a retained check silently stops
-   covering approved plans. That repo is not counted as adopted until this is done. The migration is a
+   covering approved plans, or a retained validator that still requires the old values fails every plan
+   the sweep moved to `approved`. That repo is not counted as adopted until this is done. The migration is a
    step in that repo's own plan, not here.
 
 ## Done when
