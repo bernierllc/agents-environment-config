@@ -43,24 +43,30 @@ catalog entry is what makes it installable.
 
 ## The rules (one owner: this check)
 
-A **plan file** is any `*.md` under these directories:
+The **scan roots** are `plans/` (recursively, including `plans/completed/`), `docs/**/plans/` and
+`packages/*/plans/`. Anything under an `archive/` directory is out of scope.
 
-- `plans/`, including `plans/completed/`;
-- `docs/**/plans/`;
-- `packages/*/plans/`.
+Not every `*.md` there is a plan. Multi-file plan directories also hold specs, inventories and reference
+documents (a `*-spec.md` beside its `*-plan.md`, a `database-schema.md`). A **plan file** is a `*.md` file
+under a scan root that is none of these:
 
-It excludes:
+- `ROADMAP.md` or `README.md`;
+- a file whose frontmatter has `kind: reference`;
+- a file whose name ends in `-spec.md`, `-inventory.md` or `-notes.md`.
 
-- `ROADMAP.md` and `README.md` in those directories;
-- anything under an `archive/` directory.
+A reference document still has to be reachable: it must be linked from a plan or a ROADMAP, the same as a
+plan. A file with no frontmatter that is not a reference by name counts as a plan, so an unlabeled plan
+fails rule 1 instead of escaping as a "reference". The fixtures include the multi-file layouts found in the
+adopting repos.
 
 Each rule below fails the run and names the file, the rule and the fix:
 
 1. **Status.** The file opens with a YAML frontmatter block whose `status:` is one of `approved`,
    `future`, `backlog`, `done`, `superseded`.
 2. **Owner.** The frontmatter has a non-empty `owner:`. It names a role or team, not a person.
-3. **Done means done.** With `status: done` or `superseded`, the body has no open checkbox (`- [ ]`) outside
-   fenced code. `superseded` also needs a `superseded_by:` path that exists.
+3. **Done means done.** With `status: done` or `superseded`, the body has no open task-list item outside
+   fenced code. That means any line matching `^\s*([-*+]|\d+[.)])\s+\[ \]`: every bullet marker, numbered
+   items and any indentation. `superseded` also needs a `superseded_by:` path that exists.
 4. **Listed.** The plan is linked from a `ROADMAP.md`. The check uses the one in the plan's own
    `plans/` directory, or else the repo-root `plans/ROADMAP.md`. Every relative `.md` link in that ROADMAP
    must resolve.
@@ -94,25 +100,43 @@ The frontmatter reader is the same deliberately small subset the incumbent uses:
   - Python 3.9+, stdlib only; it runs in repos with no `package.json`.
   - Exit codes: 0 when clean, 1 on violations, 2 on its own error (an unreadable file, a bad flag), so a
     crash never reads as clean.
-  - `--staged`: checks the index copies of the staged plan files plus the ROADMAPs they need. This is what
-    the pre-commit block runs.
+  - `--staged`: checks the tree the commit will produce, read from the index (`git ls-files`, plus
+    `git show :<path>` for contents), never the working tree. This is what the pre-commit block runs.
+    - Every rule runs against the index, so a deleted or renamed plan, or a link to one, is judged by
+      whether the path exists in the index.
+    - The scope is every plan touched by the commit, plus every plan listed in a ROADMAP the commit
+      touches. A ROADMAP-only commit that drops an unchanged plan's only link therefore fails rule 4.
+    - Mid-merge, the same index-tree rule applies; nothing is skipped as "checked on the other branch".
+    - With nothing staged under a scan root, it exits 0 at once.
   - `--report`: prints counts per rule and exits 0. Sweeps use it to measure.
   - With no flag it checks the whole tree. CI runs that mode.
-- **`hooks.json`**: a `git` override for `pre-commit`. It runs the committed copy at
-  `.claude/skills/plan-labels/scripts/check-plan-labels.py --staged` when that file exists. Otherwise it
-  runs `aec run-script skill:plan-labels --staged`. A commit with no staged plan or ROADMAP file returns
-  at once.
+- **`hooks.json`**: a `git` override for `pre-commit`.
+  - An adopting repo commits `.claude/skills/plan-labels` (CI needs it), so every worktree has the copy.
+    The block runs `.claude/skills/plan-labels/scripts/check-plan-labels.py --staged` from the repo root.
+  - When that file is absent, the block runs
+    `aec run-script skill:plan-labels check-plan-labels.py --staged`. That command needs both the item
+    and the script name, and it resolves the current repo's copy first, then the global one.
+  - When neither exists, the commit fails, naming the install command. It never passes unchecked.
+  - Like `git-conventions`, the block runs in a subshell ending in `|| exit 1`. A failing check therefore
+    fails the whole hook file, even when a later block (husky lines, other aec blocks) would succeed.
 - **`templates/plan-labels.yml`**:
   - triggers on `pull_request` and on `push` to the default branch;
-  - `paths` limited to the scanned directories and the workflow itself, so unrelated PRs pay nothing;
-  - one job on `ubuntu-latest` with `timeout-minutes: 5`, running the committed script.
+  - `paths` covers every scan root, any `ROADMAP.md`, the workflow itself and
+    `.claude/skills/plan-labels/**`, so a change to the vendored checker is checked by itself;
+  - one job on `ubuntu-latest` with `timeout-minutes: 5`, running the committed script on the whole tree.
 - **`scripts/install-workflow.py`**: copies the template and vendors the skill directory, with the same
   symlink and confinement refusals as `review-gate`'s installer.
 - **`tests/`** (pytest), covering:
   - one fixture repo per rule, red and green;
+  - the plan-file classification: reference documents by name and by `kind: reference`, an unlabeled plan
+    with no frontmatter, and the multi-file layouts;
   - the `allow` comment with and without a reason;
-  - `--staged` against a partially staged plan;
+  - `--staged`: a partially staged plan; a ROADMAP-only commit that removes a link; a deleted plan still
+    linked; a renamed plan; a move into and out of `archive/`; a merge commit;
+  - task-list items with `-`, `*`, `+` and numbered markers, indented, and inside a fence (ignored);
   - exit code 2 on an unreadable file;
+  - the hook block: a failing check followed by a succeeding block still fails the commit; a linked
+    worktree with neither a committed nor an installed copy fails the commit;
   - the label-location cases from rule 5.
 - **`SKILL.md`**: the rules above, install and verify steps, and how a repo that already has its own
   plan check retires the overlapping rules.
@@ -147,11 +171,18 @@ around it.
    - `archived` moves the file to `archive/`;
    - `draft` becomes `approved`, `future` or `backlog`, decided by the plan's owner.
 
-   That migration is a step in that repo's own plan, not here.
+   Before migrating, the repo inventories every reader of the old status values, then moves each one to
+   the new values in the same change, with tests. Readers include its own check's freshness rule and any
+   generator that keys on `draft`, `active` or `blocked`. Otherwise a retained check silently stops
+   covering approved plans. That repo is not counted as adopted until this is done. The migration is a
+   step in that repo's own plan, not here.
 
 ## Done when
 
 - `aec install skill plan-labels` installs the skill from a release.
-- The check is wired in each repo that requested it.
-- Each of those repos shows one red CI run on a seeded violation, linked from its adoption PR.
+- The check is wired in at least four distinct repos, and in every other repo that requested it.
+- Each of those repos records three pieces of evidence, linked from its adoption PR:
+  - the install;
+  - the committed workflow and skill directory;
+  - one red CI run on a seeded violation.
 - The skill's tests run in the catalog's CI.
