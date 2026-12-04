@@ -70,9 +70,10 @@ Each rule below fails the run and names the file, the rule and the fix:
    fenced code. That means any line matching `^\s*([-*+]|\d+[.)])\s+\[ \]`: every bullet marker, numbered
    items and any indentation. `superseded` also needs a `superseded_by:` path that exists.
 4. **Listed.** The plan is linked from a `ROADMAP.md`. The check uses the one in the plan's own
-   `plans/` directory, or else the repo-root `plans/ROADMAP.md`. Every relative `.md` link in that ROADMAP
+   plans directory (any scan root: `plans/`, `.plans/`, `docs/**/plans/`, `packages/*/plans/`), or else
+   the repo-root `plans/ROADMAP.md` or `.plans/ROADMAP.md`. Every relative `.md` link in that ROADMAP
    must resolve.
-5. **Label location** (the rule in the cop references, SRA-P43). The label lives in the plan file, in only
+5. **Label location.** The label lives in the plan file, in only
    two places:
    - `status: future` or `status: backlog` in the frontmatter parks the whole plan;
    - a `(Future)` or `(Backlog)` suffix at the end of a step heading parks that step.
@@ -142,7 +143,7 @@ The frontmatter reader is the same deliberately small subset the incumbent uses:
     linked; a renamed plan; a move into and out of `archive/`; a merge commit;
   - task-list items with `-`, `*`, `+` and numbered markers, indented, and inside a fence (ignored);
   - exit code 2 on an unreadable file;
-  - a `.plans/` layout; `install-workflow.py` refusing a non-scan-root plans directory and a gitignored one;
+  - a `.plans/` layout with its ROADMAP at `.plans/ROADMAP.md` and no `plans/` directory; `install-workflow.py` refusing a non-scan-root plans directory and a gitignored one;
   - the hook block: a failing check followed by a succeeding block still fails the commit; a linked
     worktree with neither a committed nor an installed copy fails the commit;
   - the label-location cases from rule 5.
@@ -164,7 +165,7 @@ around it.
 1. **Write the skill**, in the skills catalog repo, with tests first. Port the frontmatter subset and the
    ROADMAP link walk from the incumbent; do not import them.
 2. **Release it** through the catalog's normal release, so `aec install skill plan-labels` installs it.
-   The cop of this repo ships it.
+   This repo's maintainers ship it.
 3. **Adopt it in each requesting repo.** A repo is wired only after its plans pass `--report` with
    zero violations; the sweep comes first. Turning CI red on every PR in a repo that has not been swept
    would block unrelated work. For each repo:
