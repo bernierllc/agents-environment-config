@@ -114,8 +114,9 @@ The frontmatter reader is the same deliberately small subset the incumbent uses:
   - An adopting repo commits `.claude/skills/plan-labels` (CI needs it), so every worktree has the copy.
     The block runs `.claude/skills/plan-labels/scripts/check-plan-labels.py --staged` from the repo root.
   - When that file is absent, the block runs
-    `aec run-script skill:plan-labels check-plan-labels.py --staged`. That command needs both the item
-    and the script name, and it resolves the current repo's copy first, then the global one.
+    `aec run-script skill:plan-labels check-plan-labels.py -- --staged`. That command needs both the item
+    and the script name, and the `--` separator so `--staged` reaches the script instead of being parsed
+    as a `run-script` option. It resolves the current repo's copy first, then the global one.
   - When neither exists, the commit fails, naming the install command. It never passes unchecked.
   - Like `git-conventions`, the block runs in a subshell ending in `|| exit 1`. A failing check therefore
     fails the whole hook file, even when a later block (husky lines, other aec blocks) would succeed.
