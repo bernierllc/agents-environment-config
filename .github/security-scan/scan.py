@@ -144,6 +144,30 @@ def stage(head_dir, rels, stage_dir):
     return staged, notes
 
 
+def gitlinks(head_dir, head_sha, rels):
+    """The changed paths that are submodule pointers (git mode 160000) at head_sha: a commit id, not content,
+    so no file scanner applies. Only paths that are real directories at the head checkout are asked about (a
+    gitlink checks out as a directory), and the answer is head_sha's own tree, read with `git ls-tree` from the
+    head checkout's object store (data, nothing executed). A failed read raises, so a pointer is never assumed."""
+    head = Path(head_dir).resolve()
+    asks = [rel for rel in rels
+            if (head / rel).is_dir() and not (head / rel).is_symlink() and os.path.realpath(head / rel) == str(head / rel)]
+    if not asks:
+        return []
+    try:
+        p = subprocess.run(["git", "-C", str(head), "--literal-pathspecs", "ls-tree", "-z", "--full-tree", head_sha,
+                            "--", *asks], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ScanError(f"git ls-tree {head_sha} at the head checkout failed: {e}") from e
+    if p.returncode:
+        raise ScanError(f"git ls-tree {head_sha} at the head checkout failed: {p.stderr.decode(errors='replace').strip()}")
+    modes = {}
+    for rec in filter(None, p.stdout.split(b"\0")):
+        meta, path = rec.split(b"\t", 1)
+        modes[path.decode("utf-8", "surrogateescape")] = meta.split(b" ", 1)[0]
+    return [rel for rel in asks if modes.get(rel) == b"160000"]
+
+
 def real_path(p, stage_dir):
     """A scanner-reported path, relative to staging, with an author-config rename undone (stage reserves the suffix)."""
     p = str(p)
@@ -459,7 +483,10 @@ def main():
         stage_dir.mkdir(parents=True, exist_ok=False)
         rels = list_changed(api, env["REPO"], pr, head_sha)
         staged, notes = stage(head, rels, stage_dir)
-        unstaged = [r for r in rels if r not in staged]
+        pointers = gitlinks(head, head_sha, [r for r in rels if r not in staged])
+        notes = [n for n in notes if n not in {f"{r}: symlink or not a regular file, not scanned" for r in pointers}]
+        notes += [f"{r}: submodule pointer (gitlink), a commit id and not content, not scanned" for r in pointers]
+        unstaged = [r for r in rels if r not in staged and r not in pointers]
         # only a dependency file that is gone (deleted, renamed away) is absent: nothing ships at that path.
         # Any other unstaged file (a symlink, or one the API lists that the checkout lacks) is skipped, so
         # every scanner that applies to it reports not-covered.
