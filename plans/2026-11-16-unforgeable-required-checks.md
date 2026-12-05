@@ -367,8 +367,14 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
   then change the ruleset pin, so no merge window has a required check nobody publishes. The ruleset pin is the
   LAST action of S2 and waits on S2b: re-pinning to the App before freshness is enforced lets a stale App success
   satisfy the required context (see S2b).
-- S2b. Freshness enforcement, a hard prerequisite of the ruleset re-pin (Codex P1 on aec #219, 2026-12-03; nothing
-  implements it today, the workflow comment that named it was a description of intent). Gap: an earlier attempt at a
+- S2b. Freshness enforcement, a hard prerequisite of the ruleset re-pin (Codex P1 on aec #219, 2026-12-03). NOT DONE.
+  Status (branch `feat/guard-freshness-s2b`): this repo's part is built, not deployed. Delivered here: step 1 (the
+  script and its tests, `tests/test_check_guard_freshness.py`), step 2 (the close step reconciles by `external_id`,
+  tests in `tests/test_check_main_source.py`), and step 4's in-repo wiring (the workflow keeps the Actions-published
+  guard job as the liveness context and says so; no ruleset change). Remaining: step 3 in the claude-skills repo (the
+  handoff below), deployment of it to the merge path with the stale-success fixture refused there, probes (a) and
+  (b), and the merge-atomic gate with probe (d) or the owner's recorded acceptance of the residual. The ruleset re-pin
+  stays blocked. Gap: an earlier attempt at a
   head SHA has an App-published success, a later attempt fails while minting the token or opening its check, and no
   new App check supersedes the old success. Once the ruleset requires only the App's check, that stale success still
   satisfies the context although the latest guard attempt never evaluated the PR. A workflow cannot close this
@@ -397,6 +403,17 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
   3. Wire the script into the cop's merge-time path (the repo's `pr-merge-flow` guard, owned by the claude-skills
      repo, a separate PR) so a merge into `main` is refused on a non-fresh App check, right before the merge, on the
      exact head.
+     Handoff to claude-skills (the exact call). Vendor `scripts/check-guard-freshness.py` byte-identical from a
+     released aec tag (see "Vendoring source is a released tag"). Immediately before
+     `gh pr merge <n> --squash --match-head-commit <sha>` into `main`, with `<sha>` the same 40-hex head SHA, run
+     `REPO=<owner>/<repo> python3 scripts/check-guard-freshness.py --pr <n> --head-sha <sha>` (set `CHECKS_APP_ID`
+     only when the repo's checks App is not 6029937). It reads the head's check runs and the head's
+     `pull_request_target` workflow runs through `gh api --paginate` with the ambient read token. Exit 0: fresh, go
+     on to the merge. Exit 1: not fresh, the reason is on stderr; refuse the merge and re-run the guard job. Exit 2:
+     could not evaluate (API error, malformed listing, bad arguments); refuse. Any non-zero exit refuses; never
+     retry into a merge on a cached result. In the same guard, before that call, refuse when more than one open PR
+     has `<sha>` as its head (step 4). Saved listings can be passed instead with `--check-runs <file>
+     --workflow-runs <file>` for tests.
   4. Close the race the script cannot (Codex P1 on #220). Steps 1 to 3 are not atomic with the merge: a PR metadata
      edit after the script returns but before the merge request reaches GitHub starts a newer guard run on the same
      head, and while that run is queued or if minting fails no newer App check supersedes the old success. Only a
