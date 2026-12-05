@@ -91,3 +91,12 @@ def test_transitional_self_flag_claim_cites_the_probe_evidence():
     assert "Probe evidence (PR #176" in PLAN
     assert "run 44877949889" in PLAN
     assert "listed under the PR head sha, not the merge commit" in PLAN
+
+
+def test_s2b_hands_the_exact_merge_time_call_to_claude_skills_and_stays_not_done():
+    # The cop guard lives in another repo; this file is its contract (command and exit codes).
+    assert "- S2b. Freshness enforcement, a hard prerequisite of the ruleset re-pin" in PLAN
+    assert "NOT DONE." in PLAN and "The ruleset re-pin\n  stays blocked." in PLAN
+    assert "`REPO=<owner>/<repo> python3 scripts/check-guard-freshness.py --pr <n> --head-sha <sha>`" in PLAN
+    assert "Exit 0: fresh" in PLAN and "Exit 1: not fresh" in PLAN and "Exit 2:\n     could not evaluate" in PLAN
+    assert "Any non-zero exit refuses" in PLAN
