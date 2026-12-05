@@ -19,7 +19,7 @@ pynacl==1.6.2
 pytest==8.4.2
 pytest-cov==7.1.0
 pytest-timeout==2.4.0
-pyyaml==6.0.3
+pyyaml==6.0.4
 referencing==0.36.2
 rich==15.0.0
 rpds-py==0.27.1
