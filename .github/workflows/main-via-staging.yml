@@ -21,7 +21,7 @@
 # rule reads; review-gate.yml's `Review Gate` job works the same way.
 #
 # The same job also publishes that name through the Checks API as the org-owned checks App: its first steps
-# open an in_progress App check, its last step (always) closes that exact check run with the job's result.
+# open an in_progress App check, its last step (always) closes this attempt's check runs with the job's result.
 # Every attempt, a selective rerun of this one job included, opens its own pending check, so a prior App
 # success at the same SHA never stands in for a newer evaluation. Plan step S2,
 # `plans/2026-11-16-unforgeable-required-checks.md` in the aec repo. A required check matches by name AND
@@ -31,11 +31,12 @@
 # open and close steps. The App check's details_url has no /job/ segment, so the forged-name detector below
 # does not mistake it for a PR job. Residual: if the mint or open step fails, this attempt has no App check
 # of its own, so an App success from an earlier attempt at the same SHA could still stand. Each App check
-# carries external_id "<run_id>-<run_attempt>" so a freshness check can compare the latest App check with the
-# latest guard run attempt for the head. That check is NOT implemented yet (plan step S2b,
-# `plans/2026-11-16-unforgeable-required-checks.md`): the ruleset must not be re-pinned to the App before it
-# lands, because until then a stale App success can satisfy the context. A workflow cannot supersede a check
-# without the credential it failed to get.
+# carries external_id "<run_id>-<run_attempt>"; the close step finds this attempt's checks by it, so a cancel
+# between the POST and the open step's output cannot strand one in_progress. A workflow cannot supersede a
+# check without the credential it failed to get, so freshness is checked where the merge happens:
+# scripts/check-guard-freshness.py (plan step S2b) passes only when the latest guard attempt for the PR and
+# head has its own completed App success. Until that check runs on the merge path, this Actions-published job
+# stays a required liveness context beside any App pin, and the ruleset is not re-pinned to the App alone.
 #
 # Default-branch rule: GitHub loads a pull_request_target workflow file from the
 # repository DEFAULT branch. In a staging-default repo this file on staging governs
@@ -188,25 +189,49 @@ jobs:
           fi
           echo "head '$HEAD_REF' from '$HEAD_REPO' is an allowed source for main of $REPO"
       - name: Close the App check with this attempt's result
-        # Runs after success, failure and cancellation alike, and closes exactly the check run this attempt opened.
-        # If the open step never produced an id there is nothing of this attempt's to close.
-        if: ${{ always() && steps.open.outputs.check_run_id != '' }}
+        # Runs after success, failure and cancellation alike, and closes every check run this attempt opened. It
+        # finds them by external_id "<run_id>-<run_attempt>", not only through the open step's output: a cancel
+        # or a failed response after the POST but before that output is written would otherwise strand this
+        # attempt's check in_progress. Inline, not a checked-out script: that window ends before the checkout.
+        # A check still in_progress (its POST landing after this listing) is refused by check-guard-freshness.py.
+        if: ${{ always() && steps.app.outputs.token != '' }}
         env:
           APP_TOKEN: ${{ steps.app.outputs.token }}
+          APP_ID: ${{ vars.CHECKS_APP_ID }}
           REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           CHECK_RUN_ID: ${{ steps.open.outputs.check_run_id }}
           JOB_STATUS: ${{ job.status }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          set -eu
+          set -u
           case "$JOB_STATUS" in
             success) conclusion=success; summary="The head is an allowed source for main." ;;
             cancelled) conclusion=cancelled; summary="The guard job was cancelled; re-run it." ;;
             *) conclusion=failure; summary="The guard job rejected this PR or could not complete; see the linked run." ;;
           esac
-          GH_TOKEN="$APP_TOKEN" gh api -X PATCH "repos/$REPO/check-runs/$CHECK_RUN_ID" \
-            -f status=completed \
-            -f conclusion="$conclusion" \
-            -f details_url="$RUN_URL" \
-            -f "output[title]=PRs into main must come from staging" \
-            -f "output[summary]=$summary"
+          rc=0
+          if ! found=$(GH_TOKEN="$APP_TOKEN" gh api --paginate \
+            "repos/$REPO/commits/$HEAD_SHA/check-runs?check_name=PRs%20into%20main%20must%20come%20from%20staging&app_id=$APP_ID&filter=all&per_page=100" \
+            --jq ".check_runs[] | select(.external_id == \"$RUN_ID-$RUN_ATTEMPT\") | .id"); then
+            echo "::error::could not list this attempt's App checks (external_id $RUN_ID-$RUN_ATTEMPT); closing only the id the open step recorded"
+            found=""
+            rc=1
+          fi
+          ids=$(printf '%s\n%s\n' "$CHECK_RUN_ID" "$found" | grep -E '^[0-9]+$' | sort -u)
+          if [ -z "$ids" ]; then
+            echo "this attempt opened no App check (external_id $RUN_ID-$RUN_ATTEMPT); nothing to close"
+            exit "$rc"
+          fi
+          for id in $ids; do
+            GH_TOKEN="$APP_TOKEN" gh api -X PATCH "repos/$REPO/check-runs/$id" \
+              -f status=completed \
+              -f conclusion="$conclusion" \
+              -f details_url="$RUN_URL" \
+              -f "output[title]=PRs into main must come from staging" \
+              -f "output[summary]=$summary" \
+              || { echo "::error::could not close App check $id; it stays in_progress"; rc=1; }
+          done
+          exit "$rc"
