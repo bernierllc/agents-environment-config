@@ -17,3 +17,14 @@ updates:
     target-branch: "staging"
     schedule:
       interval: "weekly"
+  # Our own submodules track their default branch: a stale pin makes `aec upgrade`
+  # install skills behind upstream, which review-gate 5.x's vendored-freshness check
+  # rejects (ACK log #218 comment 7405304291). github/gitignore is left on manual bumps.
+  - package-ecosystem: "gitsubmodule"
+    directory: "/"
+    target-branch: "staging"
+    allow:
+      - dependency-name: ".claude/skills"
+      - dependency-name: ".claude/agents"
+    schedule:
+      interval: "daily"
