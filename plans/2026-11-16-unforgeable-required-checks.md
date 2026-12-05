@@ -405,7 +405,8 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
      exact head.
      Handoff to claude-skills (the exact call). Vendor `scripts/check-guard-freshness.py` byte-identical from a
      released aec tag (see "Vendoring source is a released tag"). Immediately before
-     `gh pr merge <n> --squash --match-head-commit <sha>` into `main`, with `<sha>` the same 40-hex head SHA, run
+     `gh pr merge <n> --merge --match-head-commit <sha>` into `main` (promotions merge by merge commit, never
+     `--squash`, so staging's commits stay ancestors of main), with `<sha>` the same 40-hex head SHA, run
      `REPO=<owner>/<repo> python3 scripts/check-guard-freshness.py --pr <n> --head-sha <sha>` (set `CHECKS_APP_ID`
      only when the repo's checks App is not 6029937). It reads the head's check runs and the head's
      `pull_request_target` workflow runs through `gh api --paginate` with the ambient read token. Exit 0: fresh, go
