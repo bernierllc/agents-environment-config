@@ -59,7 +59,7 @@ def _is_blank(line: str) -> bool:
 
 
 # The one list of fallback reviewers: the regex, the failure messages and the linter are built from it.
-FALLBACK_REVIEWERS = ("codex", "agy", "antigravity", "cursor", "superpowers", "claude-sonnet")
+FALLBACK_REVIEWERS = ("codex", "cursor", "superpowers", "claude-sonnet")
 REVIEWER_CHOICES = "<" + "|".join(FALLBACK_REVIEWERS) + ">"
 FALLBACK_ATTESTATION = re.compile(
     rf"Fallback review: ({'|'.join(FALLBACK_REVIEWERS)}) on "
