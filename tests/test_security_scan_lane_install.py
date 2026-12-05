@@ -37,8 +37,8 @@ def _load(path: Path, name: str):
 
 def test_review_gate_workflows_and_vendored_scripts_match_the_skill(capsys):
     doctor = _load(DOCTOR, "doctor_review_gate")
-    problems = doctor.local_checks(ROOT)
-    assert problems == 0, capsys.readouterr().out
+    warnings, failures = doctor.local_checks(ROOT)
+    assert (warnings, failures) == (0, 0), capsys.readouterr().out
 
 
 def test_scan_workflow_matches_the_pinned_template():

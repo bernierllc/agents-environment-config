@@ -2,14 +2,6 @@
   "version": 1,
   "exceptions": [
     {
-      "scanner": "gitleaks",
-      "rule": "not-covered",
-      "path": ".claude/skills",
-      "owner": "aec-maintainers",
-      "expires": "2026-12-12",
-      "reason": "scan.py before nevar-security-review 1.4.2 reports a submodule gitlink (mode 160000, a commit sha, no file content) as not-covered, so any PR moving the .claude/skills pointer fails. The lane runs scan.py and this file from the base branch, so the 1.4.2 scan.py can only take effect after the PR that vendors it (aec #233, which also moves the pin) merges. Remove this entry in the follow-up once 1.4.2 scan.py is on staging."
-    },
-    {
       "scanner": "osv-scanner",
       "rule": "not-covered",
       "path": "requirements-ci-py3.9.txt",

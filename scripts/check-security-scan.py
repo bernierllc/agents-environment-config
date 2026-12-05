@@ -94,10 +94,10 @@ RUN_TITLE = "Security Scan - PR #{pr} @ {head}"  # = run-name in the scan templa
 DISPATCH = "workflow_dispatch"
 MAX_AGE = timedelta(hours=36)  # the refresh is daily; GitHub may delay a scheduled run, hence 12 h of margin
 # The default-branch files whose change makes every earlier scan stale (check g): the gate, this lane, the
-# helpers it loads, and the local merge guard. The refresh workflow's push paths list these too (a test pins it).
+# helpers it and the gate load, and the local merge guard. The refresh workflow's push paths list these too (a test pins it).
 POLICY_FILES = (".github/workflows/review-gate.yml", "scripts/check-security-scan.py", "scripts/check-review-gate.py",
                 "scripts/check-forged-review-gate.py", "scripts/check-forged-gate-names.py",
-                ".claude/skills/review-gate/scripts/merge-guard.py")
+                "scripts/check-vendored-skill.py", ".claude/skills/review-gate/scripts/merge-guard.py")
 GATE_FILE = "review-gate.yml"
 NUDGE_LABEL = "review:refresh"  # the documented toggle: its labeled + unlabeled pair starts a fresh Review Gate run
 POLL_S, POLL_TRIES = 10, 12  # --refresh waits up to 2 min for a running gate run before re-running it
@@ -155,6 +155,25 @@ def _entries(w, repo, path, ref):
     return {e["name"]: e for e in listing}
 
 
+def _directory(w, repo, path, ref):
+    """A directory's entries at `ref`; {} only when its absence is positively established.
+
+    A bare "HTTP 404" is not enough: GitHub also answers 404 for an unknown ref and for a token without access, and
+    reading those as "absent" would turn the workflows lane off or blank a policy file. So a 404 counts as a missing
+    directory only when the repository root is readable at the same ref (the repo, the ref and the token are then all
+    fine). Every other error, a malformed entry and the 1,000-entry cap still raise w.Ambiguous."""
+    try:
+        return _entries(w, repo, path, ref)
+    except w.Ambiguous as exc:
+        if "HTTP 404" not in str(exc):
+            raise
+        # readability probe only: the root need not be complete (a repo with >= 1000 root entries is still fine),
+        # but it must read as a directory listing at `ref`; w._api_json raises (the lane fails closed) when it does not
+        if not isinstance(w._api_json(f"repos/{repo}/contents/?{urllib.parse.urlencode({'ref': ref})}"), list):
+            raise w.Ambiguous(f"the repository root on {ref} is not a directory listing")
+        return {}
+
+
 def _listing(w, path, key):
     """Every item of a paginated GitHub listing, or w.Ambiguous when the pages are malformed or short."""
     pages = w._api_json(path, "--paginate", "--slurp")
@@ -189,12 +208,7 @@ def remote_policy(w, repo, ref):
     """The policy revision of `ref` through the Contents API; a missing directory leaves its files "-"."""
     blobs = {}
     for parent in sorted({p.rsplit("/", 1)[0] for p in POLICY_FILES}):
-        try:
-            entries = _entries(w, repo, parent, ref)
-        except w.Ambiguous as exc:
-            if "HTTP 404" in str(exc):
-                continue  # no such directory: its files are absent, exactly as `git ls-tree` reports them
-            raise
+        entries = _directory(w, repo, parent, ref)  # a missing directory leaves its files absent, as `git ls-tree` reports
         for path in POLICY_FILES:
             entry = entries.get(path.rsplit("/", 1)[1]) if path.rsplit("/", 1)[0] == parent else None
             if entry and entry.get("type") == "file":
@@ -393,11 +407,27 @@ def _gate_run(w, repo, pr, head, fresh=False):
     return max(mine, key=lambda r: (str(r.get("created_at") or ""), r.get("id") or 0), default=None)
 
 
+NO_RUN = "it has no Review Gate run to re-run"
+
+
+def _start_gate(w, repo, pr, head, wait, nudge_token, always_nudge):
+    """Re-run PR #pr's gate and return why it could not be started (a list). A head with no run at all (a GITHUB_TOKEN
+    push starts none) cannot be re-run, so the App's nudge starts one; `always_nudge` also nudges a head that has a run."""
+    why = _rerun(w, repo, pr, head, wait)
+    no_run = why == NO_RUN
+    failed = [why] if why and not no_run else []
+    if no_run and not nudge_token:
+        failed.append(f"{NO_RUN}: its head was pushed with GITHUB_TOKEN, which starts no run, and there is no App token to start one")
+    if nudge_token and (no_run or always_nudge):
+        failed += [n for n in [_nudge(repo, pr, nudge_token)] if n]
+    return failed
+
+
 def _rerun(w, repo, pr, head, wait):
     """Re-run PR #pr's newest Review Gate run; None, or why it could not."""
     run = _gate_run(w, repo, pr, head)
     if run is None:
-        return "it has no Review Gate run to re-run"
+        return NO_RUN
     for _ in range(POLL_TRIES if wait else 0):  # a running run cannot be re-run; the scan's re-run waits for it
         if run.get("status") == "completed":
             break
@@ -440,7 +470,7 @@ def refresh(w):
         print("::error::security refresh: REPO, DEFAULT_BRANCH and EVENT are required", file=sys.stderr)
         return 2
     failed = []
-    nudge_token = os.environ.get("NUDGE_TOKEN", "") if event == "push" else ""
+    nudge_token = os.environ.get("NUDGE_TOKEN", "")
     if event == "push" and not nudge_token:
         print("::warning::security refresh: no App token, so open PRs whose Review Gate run executes the old "
               "review-gate.yml stay red (check h) until a person pushes, closes and reopens, or toggles a label")
@@ -454,8 +484,10 @@ def refresh(w):
         if pull.get("state") != "open" or w._text(pull, "head", "sha") != head:
             print(f"security refresh: PR #{pr} is closed or moved past {head[:12]}; its next scan re-runs the gate")
             return 0
-        why = _rerun(w, repo, pr, head, wait=True)
-        failed += [f"PR #{pr}: {why}"] if why else []
+        if pull.get("draft") is True:  # marking it ready re-scans it (the scan's ready_for_review trigger)
+            print(f"security refresh: PR #{pr} is a draft; skipped")
+            return 0
+        failed += [f"PR #{pr}: {why}" for why in _start_gate(w, repo, pr, head, True, nudge_token, False)]
     else:
         for pull in _pages(w, f"repos/{repo}/pulls?state=open&per_page=100"):
             pr, head = str(pull["number"]), w._text(pull, "head", "sha")
@@ -469,10 +501,8 @@ def refresh(w):
             except w.Ambiguous as exc:
                 failed.append(f"PR #{pr}: Security Scan could not be dispatched ({exc})")
                 continue
-            why = _rerun(w, repo, pr, head, wait=False)  # red now: the old scan is stale or the new one is queued
-            failed += [f"PR #{pr}: {why}"] if why else []
-            why = _nudge(repo, pr, nudge_token) if nudge_token else None
-            failed += [f"PR #{pr}: {why}"] if why else []
+            # red now: the old scan is stale or the new one is queued; a push also nudges every PR (check h)
+            failed += [f"PR #{pr}: {why}" for why in _start_gate(w, repo, pr, head, False, nudge_token, event == "push")]
     for line in failed:
         print(f"::error::security refresh: {line}; close and reopen that PR to re-scan it", file=sys.stderr)
     return 1 if failed else 0
@@ -516,7 +546,7 @@ def main():
                 print(f"ADVISORY/UNVERIFIED (model review, not evidence): {line.strip()}")
         claimed = claims(body)
         now = now_utc()
-        workflows = _entries(w, repo, ".github/workflows", ref)
+        workflows = _directory(w, repo, ".github/workflows", ref)
         active = "review-gate-security-scan.yml" in workflows  # (f) default branch only
         why = (_gate_file(w, repo, ref, workflows) or verdict(w, detector, repo, pr, pull, head, ref, workflows, now)
                if active else None)
