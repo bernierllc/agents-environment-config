@@ -403,7 +403,9 @@ def run_doctor() -> Tuple[bool, List[str]]:
     # Check for stale AEC symlinks
     checks_total += 1
     stale_link = CLAUDE_DIR / "skills" / "agents-environment-config"
-    if stale_link.is_symlink():
+    from .install import is_aec_catalog_link
+
+    if is_aec_catalog_link(stale_link):
         Console.error("Legacy symlink found: ~/.claude/skills/agents-environment-config")
         issues.append("Legacy skills symlink still exists (fix with: aec install)")
     else:

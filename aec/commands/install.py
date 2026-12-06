@@ -62,31 +62,50 @@ def _update_submodules_from_config(repo_root: Path, dry_run: bool = False) -> No
                 Console.warning(f"{display}: {result}")
 
 
-def is_aec_catalog_link(link_path: Path, agent_tools_dir: Optional[Path] = None) -> bool:
-    """True when AEC made this whole-catalog link (cleanup and doctor both ask this).
+def _canon(path: str) -> str:
+    """Absolute path with a physical parent dir; the last part is not resolved."""
+    path = os.path.normpath(path)
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
 
-    Exact targets only: the catalog paths AEC's Python and shell installers
-    linked to, or AEC's managed-symlink record once that record file exists.
-    The record's pre-file adoption guesses by substring, so it is not used here:
-    a user's own link at the same path is left alone.
+
+def is_aec_catalog_link(link_path: Path, agent_tools_dir: Optional[Path] = None) -> bool:
+    """True when this link points at one of the paths AEC's installers link to.
+
+    The one ownership rule for AEC's catalog links: install cleanup, doctor and
+    `aec agent-tools migrate|rollback` all ask it, and scripts/_catalog-links.sh
+    is the same rule for the shell migration and rollback. The target may be
+    spelled any way (relative, trailing slash, a symlinked parent such as
+    /tmp -> /private/tmp). Any other link at the same path is the user's.
+
+    Python also trusts AEC's own record for a checkout that has since moved or
+    been renamed, but only when the recorded link points at a checkout's catalog
+    dir (``<checkout>/.claude/agents`` and the like): the record's pre-file
+    adoption matched by substring, so a record entry alone is not proof.
     """
     from ..lib import AGENT_TOOLS_DIR, get_repo_root, get_symlink_target, is_our_symlink, is_symlink
     from ..lib import managed_symlinks
 
     if not is_symlink(link_path):
         return False
+    target = get_symlink_target(link_path)
+    if target is None:
+        return False
     name = "agents-environment-config"
     tools = agent_tools_dir or AGENT_TOOLS_DIR
-    known = [tools / "agents" / name, tools / "skills" / name]
+    known = [tools / kind / name for kind in ("rules", "agents", "skills", "commands")]
+    # A checkout's catalog dirs, as path parts
+    catalog_dirs = ((".agent-rules",), (".claude", "agents"), (".claude", "skills"), (".cursor", "rules"), (".cursor", "commands"))
     repo = get_repo_root()
     if repo is not None:
-        known += [repo / ".claude" / "agents", repo / ".claude" / "skills"]
-    target = get_symlink_target(link_path)
-    if target is not None and managed_symlinks.normalize_target(link_path, str(target)) in {
-        os.path.normpath(str(p)) for p in known
-    }:
+        known += [repo.joinpath(*parts) for parts in catalog_dirs]
+    spelled = _canon(managed_symlinks.normalize_target(link_path, str(target)))
+    if spelled in {_canon(str(p)) for p in known}:
         return True
-    return managed_symlinks.MANAGED_SYMLINKS_PATH.exists() and is_our_symlink(link_path)
+    return (
+        managed_symlinks.MANAGED_SYMLINKS_PATH.exists()
+        and is_our_symlink(link_path)
+        and any(spelled.endswith(os.sep + os.path.join(*parts)) for parts in catalog_dirs)
+    )
 
 
 def _cleanup_legacy_symlinks(

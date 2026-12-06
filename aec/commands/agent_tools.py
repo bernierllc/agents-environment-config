@@ -242,8 +242,16 @@ def migrate(dry_run: bool = False) -> None:
         CURSOR_DIR / "commands" / "agents-environment-config",
     ]
 
-    backup_content = []
+    from .install import is_aec_catalog_link
+
+    # Only AEC's own links are recorded and removed; a user's link stays.
+    owned = [s for s in symlinks_to_backup if is_aec_catalog_link(s, AGENT_TOOLS_DIR)]
     for symlink in symlinks_to_backup:
+        if is_symlink(symlink) and symlink not in owned:
+            Console.warning(f"Left alone: {symlink} -> {get_symlink_target(symlink)} is not an AEC link")
+
+    backup_content = []
+    for symlink in owned:
         if is_symlink(symlink):
             target = get_symlink_target(symlink)
             backup_content.append(f"{symlink} -> {target}")
@@ -258,7 +266,7 @@ def migrate(dry_run: bool = False) -> None:
 
     # Remove old symlinks
     Console.subheader("Removing old symlinks...")
-    for symlink in symlinks_to_backup:
+    for symlink in owned:
         if is_symlink(symlink):
             if dry_run:
                 Console.info(f"Would remove: {symlink}")
@@ -334,10 +342,14 @@ def rollback(backup_dir: str) -> None:
         AGENT_TOOLS_DIR / "commands" / "agents-environment-config",
     ]
 
+    from .install import is_aec_catalog_link
+
     for symlink in symlinks_to_remove:
-        if is_symlink(symlink):
+        if is_aec_catalog_link(symlink, AGENT_TOOLS_DIR):
             remove_symlink(symlink)
             Console.success(f"Removed: {symlink}")
+        elif is_symlink(symlink):
+            Console.warning(f"Left alone: {symlink} -> {get_symlink_target(symlink)} is not an AEC link")
 
     # Remove ~/.agent-tools/ if managed by us
     Console.subheader("Removing ~/.agent-tools/...")
@@ -358,6 +370,11 @@ def rollback(backup_dir: str) -> None:
         symlink_path, target = line.split(" -> ", 1)
         symlink_path = Path(symlink_path.strip())
         target = Path(target.strip())
+
+        # A path someone filled after migration is theirs: never overwrite it
+        if symlink_path.exists() or is_symlink(symlink_path):
+            Console.warning(f"In use, not restored: {symlink_path}")
+            continue
 
         ensure_directory(symlink_path.parent)
 

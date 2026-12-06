@@ -23,6 +23,9 @@ AGENT_TOOLS_DIR="$HOME/.agent-tools"
 CLAUDE_DIR="$HOME/.claude"
 CURSOR_DIR="$HOME/.cursor"
 
+# is_aec_link / remove_aec_link: the one ownership rule for AEC's links
+source "$SCRIPT_DIR/_catalog-links.sh"
+
 # Timestamp for backups
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 BACKUP_DIR="$HOME/.agent-tools-backup-$TIMESTAMP"
@@ -109,37 +112,6 @@ backup_symlink() {
     echo -e "  ${GREEN}✓${NC} Recorded symlink: $path"
 }
 
-remove_symlink() {
-    local path="$1"
-    local description="$2"
-
-    if [ ! -L "$path" ]; then
-        return 1
-    fi
-
-    if [ "$DRY_RUN" = true ]; then
-        echo -e "  ${BLUE}[DRY RUN]${NC} Would remove symlink: $path"
-        return 0
-    fi
-
-    rm "$path"
-    echo -e "  ${GREEN}✓${NC} Removed: $description ($path)"
-}
-
-# AEC's whole-catalog Claude link: absent is fine (a rerun), a user's own link stays.
-remove_catalog_link() {
-    local path="$1" kind="$2" description="$3"
-    [ -L "$path" ] || return 0
-    local target
-    target=$(readlink "$path")
-    case "$target" in
-        "$REPO_ROOT/.claude/$kind"|"$AGENT_TOOLS_DIR/$kind/agents-environment-config")
-            remove_symlink "$path" "$description" ;;
-        *)
-            echo -e "  ${YELLOW}⚠${NC} $path -> $target is not AEC's catalog link - left alone" ;;
-    esac
-}
-
 create_dir() {
     local path="$1"
 
@@ -163,6 +135,11 @@ create_symlink() {
 
     if [ "$DRY_RUN" = true ]; then
         echo -e "  ${BLUE}[DRY RUN]${NC} Would symlink: $target → $source"
+        return 0
+    fi
+
+    if [ -L "$target" ] && ! is_aec_link "$target"; then
+        echo -e "  ${YELLOW}⚠${NC} $target -> $(readlink "$target") is not an AEC link - left alone"
         return 0
     fi
 
@@ -280,12 +257,12 @@ fi
 echo -e "\n${BLUE}Step 5: Removing old symlinks...${NC}\n"
 
 # Remove old Claude symlinks
-remove_catalog_link "$CLAUDE_DIR/agents/agents-environment-config" agents "Claude agents"
-remove_catalog_link "$CLAUDE_DIR/skills/agents-environment-config" skills "Claude skills"
+remove_aec_link "$CLAUDE_DIR/agents/agents-environment-config" "Claude agents"
+remove_aec_link "$CLAUDE_DIR/skills/agents-environment-config" "Claude skills"
 
 # Remove old Cursor symlinks
-remove_symlink "$CURSOR_DIR/rules/agents-environment-config" "Cursor rules"
-remove_symlink "$CURSOR_DIR/commands/agents-environment-config" "Cursor commands"
+remove_aec_link "$CURSOR_DIR/rules/agents-environment-config" "Cursor rules"
+remove_aec_link "$CURSOR_DIR/commands/agents-environment-config" "Cursor commands"
 
 # --- Step 6: Create new symlinks ---
 echo -e "\n${BLUE}Step 6: Creating new symlinks...${NC}\n"

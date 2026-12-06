@@ -16,6 +16,11 @@ AGENT_TOOLS_DIR="$HOME/.agent-tools"
 CLAUDE_DIR="$HOME/.claude"
 CURSOR_DIR="$HOME/.cursor"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# is_aec_link / remove_aec_link: the one ownership rule for AEC's links
+source "$SCRIPT_DIR/_catalog-links.sh"
+
 # Check for backup directory argument
 BACKUP_DIR="$1"
 
@@ -87,35 +92,18 @@ fi
 # --- Step 1: Remove new symlinks ---
 echo -e "\n${BLUE}Step 1: Removing current symlinks...${NC}\n"
 
-remove_symlink() {
-    local path="$1"
-    if [ -L "$path" ]; then
-        rm "$path"
-        echo -e "  ${GREEN}✓${NC} Removed: $path"
-    elif [ -e "$path" ]; then
-        echo -e "  ${YELLOW}⚠${NC} $path exists but is not a symlink - skipping"
-    fi
-}
-
-# Claude catalog links: migration no longer makes them, so only AEC's own target goes
-for kind in agents skills; do
-    link="$CLAUDE_DIR/$kind/agents-environment-config"
-    if [ -L "$link" ] && [ "$(readlink "$link")" = "$AGENT_TOOLS_DIR/$kind/agents-environment-config" ]; then
-        remove_symlink "$link"
-    elif [ -L "$link" ]; then
-        echo -e "  ${YELLOW}⚠${NC} $link is not AEC's catalog link - left alone"
-    fi
+# Only AEC's own links go; a link someone made after migration stays
+for link in \
+    "$CLAUDE_DIR/agents/agents-environment-config" \
+    "$CLAUDE_DIR/skills/agents-environment-config" \
+    "$CURSOR_DIR/rules/agents-environment-config" \
+    "$CURSOR_DIR/commands/agents-environment-config" \
+    "$AGENT_TOOLS_DIR/rules/agents-environment-config" \
+    "$AGENT_TOOLS_DIR/agents/agents-environment-config" \
+    "$AGENT_TOOLS_DIR/skills/agents-environment-config" \
+    "$AGENT_TOOLS_DIR/commands/agents-environment-config"; do
+    remove_aec_link "$link"
 done
-
-# Cursor symlinks
-remove_symlink "$CURSOR_DIR/rules/agents-environment-config"
-remove_symlink "$CURSOR_DIR/commands/agents-environment-config"
-
-# ~/.agent-tools/ symlinks
-remove_symlink "$AGENT_TOOLS_DIR/rules/agents-environment-config"
-remove_symlink "$AGENT_TOOLS_DIR/agents/agents-environment-config"
-remove_symlink "$AGENT_TOOLS_DIR/skills/agents-environment-config"
-remove_symlink "$AGENT_TOOLS_DIR/commands/agents-environment-config"
 
 # --- Step 2: Remove ~/.agent-tools/ ---
 echo -e "\n${BLUE}Step 2: Removing ~/.agent-tools/...${NC}\n"

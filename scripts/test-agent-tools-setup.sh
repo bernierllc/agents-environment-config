@@ -164,7 +164,7 @@ test_old_structure() {
 
     # Create old-style symlinks (directly to repo)
     ln -s "$REPO_ROOT/.claude/agents" "$TEST_HOME/.claude/agents/agents-environment-config"
-    ln -s "$REPO_ROOT/.claude/skills" "$TEST_HOME/.claude/skills/agents-environment-config"
+    ln -s "$REPO_ROOT/.claude/skills/" "$TEST_HOME/.claude/skills/agents-environment-config"  # same target, other spelling
     ln -s "$REPO_ROOT/.cursor/rules" "$TEST_HOME/.cursor/rules/agents-environment-config"
     ln -s "$REPO_ROOT/.cursor/commands" "$TEST_HOME/.cursor/commands/agents-environment-config"
 
@@ -191,7 +191,8 @@ test_old_structure() {
     assert_not_exists "$TEST_HOME/.claude/agents/agents-environment-config" "Claude agents catalog link"
     assert_not_exists "$TEST_HOME/.claude/skills/agents-environment-config" "Claude skills catalog link"
 
-    echo -e "\n${BLUE}Re-running migration (links already gone)...${NC}\n"
+    echo -e "\n${BLUE}Re-running migration (links already gone, Cursor ones too)...${NC}\n"
+    rm -f "$TEST_HOME/.cursor/rules/agents-environment-config" "$TEST_HOME/.cursor/commands/agents-environment-config"
     if echo "y" | run_script "$SCRIPT_DIR/migrate-to-agent-tools.sh" > "$TEST_BASE/rerun.log" 2>&1; then
         pass "Migration rerun exits 0"
     else
@@ -218,6 +219,8 @@ test_old_with_user_content() {
     mkdir -p "$TEST_HOME/my-catalog/skills"
     rm "$TEST_HOME/.claude/skills/agents-environment-config"
     ln -s "$TEST_HOME/my-catalog/skills" "$TEST_HOME/.claude/skills/agents-environment-config"
+    mkdir -p "$TEST_HOME/my-catalog/rules"
+    ln -s "$TEST_HOME/my-catalog/rules" "$TEST_HOME/.cursor/rules/agents-environment-config"
 
     # Create user content
     echo "# My Custom Agent" > "$TEST_HOME/.claude/agents/my-agent.md"
@@ -235,6 +238,7 @@ test_old_with_user_content() {
     assert_dir_exists "$TEST_HOME/.claude/skills/my-skill" "User skill directory"
     assert_file_exists "$TEST_HOME/.cursor/rules/my-rule.mdc" "User rule file"
     assert_symlink_target "$TEST_HOME/.claude/skills/agents-environment-config" "my-catalog/skills" "User's own catalog link (kept)"
+    assert_symlink_target "$TEST_HOME/.cursor/rules/agents-environment-config" "my-catalog/rules" "User's own Cursor link (kept, not replaced)"
 
     # User content should NOT be in ~/.agent-tools/
     assert_not_exists "$TEST_HOME/.agent-tools/agents/my-agent.md" "User agent (should NOT be moved)"
@@ -295,11 +299,15 @@ test_rollback() {
     # After migration the user links their own skills catalog at the freed path
     mkdir -p "$TEST_HOME/my-catalog/skills"
     ln -s "$TEST_HOME/my-catalog/skills" "$TEST_HOME/.claude/skills/agents-environment-config"
+    mkdir -p "$TEST_HOME/my-catalog/rules"
+    rm -f "$TEST_HOME/.cursor/rules/agents-environment-config"
+    ln -s "$TEST_HOME/my-catalog/rules" "$TEST_HOME/.cursor/rules/agents-environment-config"
 
     echo "Running rollback..."
     echo "y" | run_script "$SCRIPT_DIR/rollback-agent-tools.sh" "$BACKUP_DIR" 2>&1 | head -50
 
     assert_symlink_target "$TEST_HOME/.claude/skills/agents-environment-config" "my-catalog/skills" "User's link made after migration (kept by rollback)"
+    assert_symlink_target "$TEST_HOME/.cursor/rules/agents-environment-config" "my-catalog/rules" "User's Cursor link made after migration (kept by rollback)"
 
     echo -e "\n${BLUE}Verifying rollback results...${NC}\n"
 
