@@ -325,13 +325,14 @@ def _remove_from_claude(
         return settings
     hooks[event_key] = [e for e in hooks[event_key] if fingerprint_hook(e) != fingerprint]
     if prune:
-        _prune_empty_events(settings)
+        _prune_empty_events(settings, {event_key})
     return settings
 
 
-def _prune_empty_events(settings: dict) -> None:
+def _prune_empty_events(settings: dict, only: "frozenset | set") -> None:
+    """Drop the emptied event lists named in `only`; other empty lists are not ours."""
     hooks = settings.get("hooks", {})
-    for key in [k for k, v in hooks.items() if not v]:
+    for key in [k for k, v in hooks.items() if not v and k in only]:
         del hooks[key]
     if "hooks" in settings and not hooks:
         settings.pop("hooks")
@@ -439,6 +440,8 @@ def install_item_hooks(
     # version bump in an argument, say) leaves the old entry behind AND appends
     # the new one — and the stale copy keeps firing.
     snapshot = _snapshot_configs(repo_root, st.hooks_installed, rendered)
+    touched_events = {h["target_json_pointer"].split("/")[2] for h in st.hooks_installed}
+    touched_events |= {e["event_key"] for _, entries in rendered for e in entries}
     try:
         keep = frozenset(
             (agent, e["event_key"], fingerprint_hook(e["payload"]))
@@ -453,7 +456,7 @@ def install_item_hooks(
             agents, hooks_json, allow_custom_check,
         )
         st.source_scope = "user" if user_scope else "repo"
-        _prune_agent_configs(repo_root)
+        _prune_agent_configs(repo_root, touched_events)
         hook_state.save_state(repo_root, st)
     except Exception:
         # All or nothing: a config or state write that fails part-way must not
@@ -462,15 +465,19 @@ def install_item_hooks(
         raise
 
 
-def _prune_agent_configs(repo_root: Path) -> None:
-    """Drop event lists a reinstall left empty (see `_remove_recorded_hooks`)."""
+def _prune_agent_configs(repo_root: Path, events: "set | frozenset") -> None:
+    """Drop the event lists this item's reinstall left empty (see `_remove_recorded_hooks`).
+
+    `events` are the event keys the item's old or new hooks live under; an
+    empty list anywhere else belongs to the user and is left as it is.
+    """
     for rel in (".claude/settings.json", ".gemini/settings.json", ".cursor/hooks.json"):
         path = repo_root / rel
         if not path.is_file():
             continue
         config = json.loads(path.read_text())
-        if any(not v for v in config.get("hooks", {}).values()):
-            _prune_empty_events(config)
+        if any(not v and k in events for k, v in config.get("hooks", {}).items()):
+            _prune_empty_events(config, events)
             atomic_write_json(path, config)
 
 
@@ -518,7 +525,8 @@ def _snapshot_configs(repo_root: Path, hooks_installed: List[dict], rendered: Li
 def _restore_configs(snapshot: dict) -> None:
     for path, saved in snapshot.items():
         if saved is None:
-            path.unlink(missing_ok=True)
+            # Remove the file a symlinked config resolves to, never the link.
+            Path(os.path.realpath(path)).unlink(missing_ok=True)
         else:
             path.write_bytes(saved[0])
             os.chmod(path, saved[1])

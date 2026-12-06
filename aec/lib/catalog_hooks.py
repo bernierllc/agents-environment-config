@@ -11,7 +11,7 @@ catalog itself: a submodule bump is the upgrade, and ``refresh`` re-wires.
 from pathlib import Path
 from typing import Optional
 
-from .hooks.lifecycle import install_hooks_for_item, remove_hooks_for_item
+from .hooks.lifecycle import hooks_root_for, install_hooks_for_item, remove_hooks_for_item
 from .hooks.state import STATE_DIR, load_state
 from .sources import discover_available, get_source_dirs
 
@@ -50,8 +50,9 @@ def wire(repo: Path, item_type: str, name: str, allow_custom_check: bool = False
     if found is None:
         raise LookupError(f"{item_type} not found in catalog: {name}")
     item_dir, version = found
-    if not (item_dir / "hooks.json").exists():
-        # A version that dropped its hooks: retract any it wired before.
+    # A version that dropped its hooks, or declares them user-scope (wired by a
+    # global install, never into a repo): retract any it wired here before.
+    if not (item_dir / "hooks.json").exists() or hooks_root_for(item_dir, str(repo)) is None:
         unwire(repo, item_type, name)
         return False
     return install_hooks_for_item(

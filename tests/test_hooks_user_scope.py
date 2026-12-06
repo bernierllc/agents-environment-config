@@ -246,6 +246,111 @@ def test_uninstall_removes_hooks_after_the_skill_files_are_gone(home, tmp_path):
     assert not (home / ".aec" / "installed-hooks" / f"skill.{NAME}.json").exists()
 
 
+def test_uninstall_after_files_are_gone_also_drops_the_install_record(home, tmp_path):
+    import shutil
+
+    from aec.commands.uninstall import _manifest_path
+    from aec.lib.manifest_v2 import get_installed, load_manifest, record_install, save_manifest
+
+    dst = _install(_make_skill(tmp_path / "src"), home)
+    mp = _manifest_path()
+    manifest = load_manifest(mp)
+    record_install(manifest, "global", "skills", NAME, "1.0.0", "h")
+    save_manifest(manifest, mp)
+    shutil.rmtree(dst)
+    run_uninstall("skill", NAME, global_flag=True, yes=True)
+    assert NAME not in get_installed(load_manifest(mp), "global", "skills")
+
+
+def test_migrating_a_skill_to_global_wires_its_user_scope_hooks(home, tmp_path):
+    from aec.lib.global_install_prompt import migrate_item_to_global
+    from aec.lib.manifest_v2 import load_manifest
+
+    src = _make_skill(tmp_path / "src")
+    mp = home / "manifest.json"
+    migrate_item_to_global(
+        item_type="skill", plural="skills", name=NAME, item_info={"version": "1.0.0"},
+        src=src, manifest=load_manifest(mp), manifest_path=mp,
+    )
+    assert len(_commands(home)) == 1
+    assert load_state(home, "skill", NAME).source_scope == "user"
+
+
+def test_migrating_to_global_retracts_the_repos_recorded_hooks(home, tmp_path):
+    from aec.lib.global_install_prompt import migrate_item_to_global
+    from aec.lib.manifest_v2 import load_manifest, record_install, save_manifest
+
+    repo = tmp_path / "repo"
+    (repo / ".claude" / "skills").mkdir(parents=True)
+    dst = repo / ".claude" / "skills" / NAME
+    repo_src = _make_skill(tmp_path / "r", scope="repo")
+    _install_single_item(
+        item_type="skill", plural="skills", name=NAME, src=repo_src, dst=dst,
+        target_dir=dst.parent, scope_key=str(repo),
+        manifest_file=home / "manifest.json", item_info={"version": "1.0.0"}, yes=True,
+    )
+    mp = home / "manifest.json"
+    manifest = load_manifest(mp)
+    record_install(manifest, str(repo), "skills", NAME, "1.0.0", "h")
+    save_manifest(manifest, mp)
+    migrate_item_to_global(
+        item_type="skill", plural="skills", name=NAME, item_info={"version": "1.0.0"},
+        src=_make_skill(tmp_path / "u", scope="repo"), manifest=load_manifest(mp), manifest_path=mp,
+    )
+    assert not (repo / ".aec" / "installed-hooks" / f"skill.{NAME}.json").exists()
+    settings = json.loads((repo / ".claude" / "settings.json").read_text())
+    assert not settings.get("hooks", {}).get("SessionStart")
+
+
+def test_uninstall_keeps_files_and_record_when_hooks_cannot_be_removed(home, tmp_path, monkeypatch):
+    from aec.commands.uninstall import _manifest_path
+    from aec.lib.manifest_v2 import get_installed, load_manifest, record_install, save_manifest
+
+    dst = _install(_make_skill(tmp_path / "src"), home)
+    mp = _manifest_path()
+    manifest = load_manifest(mp)
+    record_install(manifest, "global", "skills", NAME, "1.0.0", "h")
+    save_manifest(manifest, mp)
+
+    def boom(**_):
+        raise OSError("settings.json is read-only")
+
+    monkeypatch.setattr("aec.lib.hooks.lifecycle.remove_hooks_for_item", boom)
+    with pytest.raises(SystemExit) as exc:
+        run_uninstall("skill", NAME, global_flag=True, yes=True)
+    assert exc.value.code == 1
+    assert dst.exists() and len(_commands(home)) == 1
+    assert NAME in get_installed(load_manifest(mp), "global", "skills")
+
+
+def test_reinstall_leaves_unrelated_empty_event_lists_alone(home, tmp_path):
+    (home / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"Stop": []}}))
+    src = _make_skill(tmp_path / "src")
+    _install(src, home)
+    _install(src, home)
+    assert _settings(home)["hooks"]["Stop"] == []
+
+
+def test_failed_install_keeps_a_dangling_settings_symlink(home, tmp_path):
+    from aec.lib.hooks.installer import _restore_configs
+
+    target = tmp_path / "dotfiles" / "settings.json"  # does not exist yet
+    target.parent.mkdir()
+    link = home / ".claude" / "settings.json"
+    link.symlink_to(target)
+    target.write_text("{}")  # a failed install wrote through the link
+    _restore_configs({link: None})
+    assert link.is_symlink() and not target.exists()
+
+
+def test_verify_flags_hooks_whose_manifest_scope_changed(home, tmp_path):
+    dst = _install(_make_skill(tmp_path / "src"), home)
+    data = json.loads((dst / "hooks.json").read_text())
+    data["scope"] = "repo"
+    (dst / "hooks.json").write_text(json.dumps(data))
+    assert [s.status for s in verify_repo(home)] == [Drift.STALE]
+
+
 class TestManifest:
     def _load(self, tmp_path, scope):
         return load_hooks_file(_make_skill(tmp_path, scope=scope) / "hooks.json")

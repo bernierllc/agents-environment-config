@@ -13,6 +13,7 @@ from .filesystem import (
     remove_installed_item,
     resolve_installed_path,
 )
+from .hooks.lifecycle import remove_hooks_for_item, sync_item_hooks
 from .installed_store import record_item_install
 from .manifest_v2 import get_installed, record_install, remove_install, save_manifest
 from .preferences import load_preferences, save_preferences
@@ -141,6 +142,8 @@ def migrate_item_to_global(
     for rk in repo_keys:
         repo_path = Path(rk)
         scope_l = Scope(is_global=False, repo_path=repo_path)
+        # Retract the repo's hooks first; a failure stops before any copy is deleted.
+        remove_hooks_for_item(item_type=item_type, item_key=name, repo_root=repo_path)
         _delete_item_at_scope(plural, name, scope_l)
         remove_install(manifest, rk, plural, name)
 
@@ -161,6 +164,14 @@ def migrate_item_to_global(
         name,
         item_info.get("version", "0.0.0"),
         content_hash,
+    )
+    # A user-scope skill gets its home hooks here; a repo-scope one wires none globally.
+    sync_item_hooks(
+        item_type=item_type,
+        item_key=name,
+        item_version=item_info.get("version", "0.0.0"),
+        item_dir=gdst,
+        scope_key="global",
     )
 
 

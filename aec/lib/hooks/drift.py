@@ -211,10 +211,26 @@ def classify_hook(repo_root: Path, installed: dict, *,
             status = (Drift.STALE if _is_stale(expected, hook_id, event_key, fp)
                       else Drift.OK)
 
+    if status is Drift.OK and _scope_changed(repo_root, item_type, item_key):
+        status = Drift.STALE  # the manifest moved scope: these hooks are in the wrong place
+
     return HookStatus(
         item_type=item_type, item_key=item_key, hook_id=hook_id,
         agent=agent, status=status, recorded_pointer=pointer, found_index=idx,
     )
+
+
+def _scope_changed(repo_root: Path, item_type: str, item_key: str) -> bool:
+    """True if the source's declared scope differs from the scope its hooks were wired at."""
+    src = _item_source_dir(repo_root, item_type, item_key)
+    if src is None or not (src / "hooks.json").exists():
+        return False
+    try:
+        declared = load_hooks_file(src / "hooks.json")
+    except Exception:  # untrusted input; _rendered already has no opinion
+        return False
+    state = load_state(repo_root, item_type, item_key)
+    return (declared.scope == "user") != (state.source_scope == "user")
 
 
 def verify_repo(repo_root: Path) -> List[HookStatus]:

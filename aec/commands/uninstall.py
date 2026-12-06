@@ -223,14 +223,17 @@ def _remove_scope_hooks(item_type: str, name: str, scope: Scope) -> bool:
     where the item wired nothing, and it works with the item's files gone.
     """
     hooks_root = Path.home() if scope.repo_path is None else scope.repo_path
+    from ..lib.hooks.lifecycle import remove_hooks_for_item
     try:
-        from ..lib.hooks.lifecycle import remove_hooks_for_item
         return remove_hooks_for_item(
             item_type=item_type, item_key=name, repo_root=hooks_root,
         )
-    except Exception as e:  # noqa: BLE001 — never block uninstall on hook removal
-        Console.warning(f"hooks removal failed for {name}: {e}")
-        return False
+    except Exception as e:  # noqa: BLE001 — reported, then uninstall stops with files and record intact
+        Console.error(
+            f"could not remove {name}'s hooks from {hooks_root}: {e}. "
+            f"Nothing was uninstalled; fix the cause and re-run."
+        )
+        raise SystemExit(1) from e
 
 
 def _purge_scope(item_type: str, name: str, plural: str, scope: Scope,
@@ -306,8 +309,18 @@ def run_uninstall(
 
     if not item_path.exists():
         # Its files may be gone while its hooks are still wired.
-        if _remove_scope_hooks(item_type, name, scope):
-            Console.success(f"{name}: files were already gone; removed its recorded hooks")
+        hooks_removed = _remove_scope_hooks(item_type, name, scope)
+        # Drop the install record too, or a same-version apply would skip the absent item.
+        mp = _manifest_path()
+        manifest = load_manifest(mp)
+        scope_key = "global" if scope.is_global else str(scope.repo_path.resolve())
+        recorded = name in get_installed(manifest, scope_key, plural)
+        if recorded:
+            remove_install(manifest, scope_key, plural, name)
+            save_manifest(manifest, mp)
+            remove_item_install(item_type, name)
+        if hooks_removed or recorded:
+            Console.success(f"{name}: files were already gone; removed its recorded hooks and install record")
         else:
             Console.warning(f"{item_type.title()} not found: {name}")
         return
@@ -335,12 +348,14 @@ def run_uninstall(
         Console.info("Skipped.")
         return
 
-    _purge_scope(item_type, name, plural, scope, manifest)
-    for repo in selected_repos:
-        _purge_scope(item_type, name, plural, Scope(False, Path(repo)), manifest)
-        Console.success(f"Uninstalled {name} from {repo}")
-
-    save_manifest(manifest, mp)
+    try:
+        _purge_scope(item_type, name, plural, scope, manifest)
+        for repo in selected_repos:
+            _purge_scope(item_type, name, plural, Scope(False, Path(repo)), manifest)
+            Console.success(f"Uninstalled {name} from {repo}")
+    finally:
+        # Persist what was purged even if a later scope's hook removal stopped us.
+        save_manifest(manifest, mp)
 
     # Dual-write to per-type installed file (best-effort during transition)
     remove_item_install(item_type, name)

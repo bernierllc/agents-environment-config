@@ -152,6 +152,20 @@ def test_wire_unwires_when_item_no_longer_ships_hooks(catalog):
     assert "my-skill" not in (catalog / ".claude" / "settings.json").read_text()
 
 
+def test_wire_wires_nothing_for_a_user_scope_manifest(catalog):
+    from aec.lib import catalog_hooks
+    from aec.lib.hooks.state import STATE_DIR
+
+    skill = catalog / ".claude" / "skills" / "my-skill"
+    data = json.loads((skill / "hooks.json").read_text())
+    data["scope"] = "user"
+    (skill / "hooks.json").write_text(json.dumps(data))
+
+    assert catalog_hooks.wire(catalog, "skill", "my-skill", assume_yes=True) is False
+    assert not list((catalog / STATE_DIR).glob("*.json"))
+    assert not (catalog / ".claude" / "settings.json").exists()
+
+
 def test_refresh_state_write_failure_restores_configs(catalog):
     from aec.lib import catalog_hooks
     from aec.lib.hooks import installer
