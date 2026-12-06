@@ -1,0 +1,202 @@
+"""User-scope hooks: a skill whose hooks.json says `scope: user` is wired into the
+user's agent settings by a global install, verified, repaired and removed."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from aec.commands.install_cmd import _dormant_hook_guard, _install_single_item
+from aec.commands.uninstall import run_uninstall
+from aec.lib.apply_core import DesiredItem, execute_apply, plan_apply
+from aec.lib.hooks.drift import Drift, repair_repo, verify_repo
+from aec.lib.hooks.schema import HooksSchemaError, load_hooks_file
+from aec.lib.hooks.state import load_state
+from aec.lib.hooks.validator import validate_hooks_file
+
+NAME = "my-skill"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch) -> Path:
+    h = tmp_path / "home"
+    (h / ".claude").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(h))
+    monkeypatch.setenv("USERPROFILE", str(h))
+    return h
+
+
+def _make_skill(root: Path, scope: str = "user", extra: dict | None = None) -> Path:
+    src = root / NAME
+    (src / "scripts").mkdir(parents=True)
+    (src / "SKILL.md").write_text(f"---\nname: {NAME}\nversion: 1.0.0\n---\nbody\n")
+    (src / "scripts" / "trim.py").write_text("#!/usr/bin/env python3\nprint('ok')\n")
+    hooks = {
+        "version": "1.0.0",
+        "hooks": [{"id": "trim", "event": "session_start",
+                   "command": f"aec run-script {NAME} trim.py", "description": "d"}],
+    }
+    if scope != "repo":
+        hooks["scope"] = scope
+    hooks.update(extra or {})
+    (src / "hooks.json").write_text(json.dumps(hooks))
+    return src
+
+
+def _install(src: Path, home: Path, scope_key: str = "global") -> Path:
+    dst = home / ".claude" / "skills" / NAME
+    _install_single_item(
+        item_type="skill", plural="skills", name=NAME, src=src, dst=dst,
+        target_dir=dst.parent, scope_key=scope_key,
+        manifest_file=home / "manifest.json", item_info={"version": "1.0.0"}, yes=True,
+    )
+    return dst
+
+
+def _settings(home: Path) -> dict:
+    return json.loads((home / ".claude" / "settings.json").read_text())
+
+
+def _commands(home: Path) -> list:
+    return [h["command"] for e in _settings(home).get("hooks", {}).get("SessionStart", [])
+            for h in e["hooks"]]
+
+
+def test_global_install_wires_user_scope_hook_with_absolute_guarded_path(home, tmp_path):
+    dst = _install(_make_skill(tmp_path / "src"), home)
+    (cmd,) = _commands(home)
+    script = dst / "scripts" / "trim.py"
+    assert cmd.startswith(f"if [ -f {script} ]; then ")
+    assert "CLAUDE_PROJECT_DIR" not in cmd
+    st = load_state(home, "skill", NAME)
+    assert st.source_scope == "user" and st.agents_targeted == ["claude"]
+    # No other agent's directory is created in the home, and no git hooks.
+    assert not (home / ".gemini").exists() and not (home / ".cursor").exists()
+
+
+def test_other_agents_wired_only_when_their_directory_exists(home, tmp_path):
+    (home / ".gemini").mkdir()
+    _install(_make_skill(tmp_path / "src"), home)
+    assert (home / ".gemini" / "settings.json").is_file()
+    assert not (home / ".cursor").exists()
+
+
+def test_merge_never_clobbers_existing_settings(home, tmp_path):
+    existing = {"theme": "dark", "hooks": {"SessionStart": [
+        {"hooks": [{"type": "command", "command": "echo mine"}]}]}}
+    (home / ".claude" / "settings.json").write_text(json.dumps(existing))
+    _install(_make_skill(tmp_path / "src"), home)
+    cmds = _commands(home)
+    assert cmds[0] == "echo mine" and len(cmds) == 2
+    assert _settings(home)["theme"] == "dark"
+
+
+def test_reinstall_is_idempotent(home, tmp_path):
+    src = _make_skill(tmp_path / "src")
+    _install(src, home)
+    first = (home / ".claude" / "settings.json").read_text()
+    _install(src, home)
+    assert (home / ".claude" / "settings.json").read_text() == first
+
+
+def test_verify_detects_drift_and_repair_restores(home, tmp_path):
+    _install(_make_skill(tmp_path / "src"), home)
+    assert all(s.status is Drift.OK for s in verify_repo(home))
+    (home / ".claude" / "settings.json").write_text("{}")
+    assert [s.status for s in verify_repo(home)] == [Drift.MISSING]
+    (result,) = repair_repo(home)
+    assert result.repaired, result.detail
+    assert all(s.status is Drift.OK for s in verify_repo(home)) and len(_commands(home)) == 1
+
+
+def test_global_uninstall_removes_only_this_hook(home, tmp_path):
+    (home / ".claude" / "settings.json").write_text(json.dumps(
+        {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}))
+    _install(_make_skill(tmp_path / "src"), home)
+    run_uninstall("skill", NAME, global_flag=True, yes=True)
+    assert _commands(home) == ["echo mine"]
+    assert not (home / ".aec" / "installed-hooks" / f"skill.{NAME}.json").exists()
+    assert not (home / ".claude" / "skills" / NAME).exists()
+
+
+def test_repo_install_of_user_scope_skill_wires_nothing(home, tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    dst = repo / ".claude" / "skills" / NAME
+    _install_single_item(
+        item_type="skill", plural="skills", name=NAME, src=_make_skill(tmp_path / "src"),
+        dst=dst, target_dir=dst.parent, scope_key=str(repo),
+        manifest_file=home / "manifest.json", item_info={"version": "1.0.0"}, yes=True,
+    )
+    assert not (repo / ".claude" / "settings.json").exists()
+    assert not (home / ".claude" / "settings.json").exists()
+
+
+def test_repo_scope_hooks_still_wire_into_the_repo_only(home, tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    dst = repo / ".claude" / "skills" / NAME
+    _install_single_item(
+        item_type="skill", plural="skills", name=NAME,
+        src=_make_skill(tmp_path / "src", scope="repo"),
+        dst=dst, target_dir=dst.parent, scope_key=str(repo),
+        manifest_file=home / "manifest.json", item_info={"version": "1.0.0"}, yes=True,
+    )
+    assert (repo / ".claude" / "settings.json").is_file()
+    assert not (home / ".claude" / "settings.json").exists()
+
+
+def test_global_install_of_repo_scope_hooks_wires_nothing(home, tmp_path):
+    _install(_make_skill(tmp_path / "src", scope="repo"), home)
+    assert not (home / ".claude" / "settings.json").exists()
+
+
+def test_dormant_guard_applies_to_repo_scope_only(tmp_path):
+    user = _make_skill(tmp_path / "u", scope="user")
+    repo = _make_skill(tmp_path / "r", scope="repo")
+    assert _dormant_hook_guard(NAME, user, True, True, False) is True
+    assert _dormant_hook_guard(NAME, repo, True, True, False) is False
+
+
+def test_org_apply_installs_user_scope_hook_on_clean_home(home, tmp_path):
+    src_root = tmp_path / "catalog"
+    _make_skill(src_root)
+    avail = {"skills": {NAME: {"version": "1.0.0", "path": NAME}}}
+    manifest = home / "manifest.json"
+    from aec.lib.manifest_v2 import load_manifest
+    plan = plan_apply([DesiredItem("skill", NAME, "global")],
+                      manifest=load_manifest(manifest), available_by_type=avail)
+    result = execute_apply(plan, source_dirs={"skills": src_root}, available_by_type=avail,
+                           manifest_path=manifest)
+    assert not result.errors, result.errors
+    assert len(_commands(home)) == 1
+
+
+class TestManifest:
+    def _load(self, tmp_path, scope):
+        return load_hooks_file(_make_skill(tmp_path, scope=scope) / "hooks.json")
+
+    def test_scope_defaults_to_repo(self, tmp_path):
+        assert self._load(tmp_path, "repo").scope == "repo"
+
+    def test_unknown_scope_rejected(self, tmp_path):
+        with pytest.raises(HooksSchemaError):
+            self._load(tmp_path, "machine")
+
+    @pytest.mark.parametrize("extra", [
+        {"directories": {"docs": "docs"}},
+        {"git": [{"id": "g", "hook_name": "pre-commit", "command": "true"}]},
+    ])
+    def test_user_scope_rejects_repo_relative_features(self, tmp_path, extra):
+        hf = load_hooks_file(_make_skill(tmp_path, extra=extra) / "hooks.json")
+        errors, _ = validate_hooks_file(hf, expected_version="1.0.0")
+        assert any("user" in e.message for e in errors)
+
+    def test_user_scope_rejects_when_and_git_events(self, tmp_path):
+        src = _make_skill(tmp_path)
+        data = json.loads((src / "hooks.json").read_text())
+        data["hooks"][0]["when"] = {"repo_has": ["x"]}
+        data["hooks"].append({"id": "p", "event": "pre_commit", "command": "true", "description": "d"})
+        (src / "hooks.json").write_text(json.dumps(data))
+        errors, _ = validate_hooks_file(load_hooks_file(src / "hooks.json"), expected_version="1.0.0")
+        assert len([e for e in errors if "user" in e.message]) == 2

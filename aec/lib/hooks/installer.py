@@ -172,7 +172,8 @@ def guard_script_command(rendered_path: str, command: str, missing: str = "") ->
     return f"{GUARD_PREFIX}{rendered_path} ]; then {command}{orelse}; fi"
 
 
-def missing_script_notice(agent: str, item_ref: str, hook_id: str) -> str:
+def missing_script_notice(agent: str, item_ref: str, hook_id: str,
+                          user_scope: bool = False) -> str:
     """Shell command that warns a blocking hook is off because its item is absent.
 
     A guard that silently isn't there is worse than one that's loud about it:
@@ -182,7 +183,7 @@ def missing_script_notice(agent: str, item_ref: str, hook_id: str) -> str:
     item_type, _, name = item_ref.partition(":")
     text = (
         f"aec: blocking hook {hook_id} is OFF in this checkout: {item_ref} is not "
-        f"installed. Run: aec install {item_type} {name}"
+        f"installed. Run: aec install {item_type} {name}{' -g' if user_scope else ''}"
     )
     if agent == "claude":
         return "printf '%s\\n' " + shlex.quote(json.dumps({"systemMessage": text}))
@@ -215,13 +216,15 @@ def interpreter_for(script_path: Path) -> List[str]:
 
 
 def _resolve_script_commands(
-    hf, item_dir: Path, repo_root: Path, agent: str, item_ref: str
+    hf, item_dir: Path, repo_root: Path, agent: str, item_ref: str,
+    user_scope: bool = False,
 ) -> Dict[str, str]:
     """Rewrite `aec run-script <item> <script> [args...]` to a real path.
 
     Looks for `<item_dir>/scripts/<script>`. Raises FileNotFoundError if the
     referenced script does not exist. The rendering is agent-specific — see
-    `_render_script_path`.
+    `_render_script_path`. A user-scope hook has no project directory to be
+    relative to: it gets the absolute path and a plain existence guard.
     """
     resolved: Dict[str, str] = {}
     for h in hf.hooks:
@@ -248,16 +251,17 @@ def _resolve_script_commands(
                 # Run through the interpreter rather than exec'ing the path: git
                 # tracks +x itself, so a chmod here is an unstaged mode change
                 # that every clone, worktree and CI checkout lacks.
-                rendered = _render_script_path(script_path, repo_root, agent)
+                rendered = (shlex.quote(str(script_path)) if user_scope
+                            else _render_script_path(script_path, repo_root, agent))
                 interp = [shlex.quote(p) for p in interpreter_for(script_path)]
                 extra_q = [shlex.quote(p) for p in extra]
                 cmd = " ".join(interp + [rendered] + extra_q)
-                if agent in _SHELL_GUARD_AGENTS and _is_repo_local(
-                    script_path, repo_root
+                if agent in _SHELL_GUARD_AGENTS and (
+                    user_scope or _is_repo_local(script_path, repo_root)
                 ):
-                    notice = (missing_script_notice(agent, item_ref, h.id)
+                    notice = (missing_script_notice(agent, item_ref, h.id, user_scope)
                               if h.blocking else "")
-                    if agent in _MAIN_CHECKOUT_ASSIGN:
+                    if agent in _MAIN_CHECKOUT_ASSIGN and not user_scope:
                         # Installed skills are often gitignored, so a linked
                         # worktree has none: fall back to the main checkout's
                         # copy before declaring the hook off.
@@ -367,9 +371,16 @@ def install_item_hooks(
         )
         raise ValueError(f"hooks.json validation failed: {messages}")
 
+    user_scope = hf.scope == "user"
+    if user_scope:
+        # repo_root is the user's home; git has no user scope, and aec never
+        # creates another agent's config directory in a home it doesn't know.
+        agents = [a for a in agents if a == "claude"
+                  or (a in ("gemini", "cursor") and (repo_root / _AGENT_CONFIG_DIR[a]).is_dir())]
+
     st = hook_state.load_state(repo_root, item_type=item_type, item_key=item_key)
     allow_custom_check = allow_custom_check or st.allow_custom_check
-    if configure or hf.directories:
+    if (configure or hf.directories) and not user_scope:
         from .setup import configure_install
         hf = configure_install(hf, repo_root, st, assume_yes=assume_yes)
     if any(h.when and h.when.custom_check for h in hf.hooks) and not allow_custom_check:
@@ -397,6 +408,7 @@ def install_item_hooks(
         git=hf.git,
         schema_url=hf.schema_url,
         source_path=hf.source_path,
+        scope=hf.scope,
     )
 
     # Render every agent's entries before touching any config: a failure here
@@ -416,7 +428,8 @@ def install_item_hooks(
             continue
         # Only hooks that apply: a skipped hook's script may legitimately be absent.
         resolved = _resolve_script_commands(
-            filtered, item_dir, repo_root, agent, f"{item_type}:{item_key}")
+            filtered, item_dir, repo_root, agent, f"{item_type}:{item_key}",
+            user_scope=user_scope)
         rendered.append((agent, translate_to_agent(filtered, agent, resolved_commands=resolved)))
 
     # Retract whatever the previous install of this item put in the agent config
@@ -438,6 +451,7 @@ def install_item_hooks(
             repo_root, rendered, st, skipped, item_type, item_key, item_version,
             agents, hooks_json, allow_custom_check,
         )
+        st.source_scope = "user" if user_scope else "repo"
         _prune_agent_configs(repo_root)
         hook_state.save_state(repo_root, st)
     except Exception:

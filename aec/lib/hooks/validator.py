@@ -172,6 +172,23 @@ def validate_hooks_file(
                 message="git hook override missing required 'id' field",
             ))
 
+    # Rule 7c: a user-scope hook runs for the user, not in a repo, so nothing
+    # repo-relative (when, directories, git hooks or git events) can apply.
+    if hf.scope == "user":
+        repo_relative = (
+            [("when", h.id) for h in hf.hooks if h.when]
+            + [("git override", ov.id or "") for ov in hf.git]
+            + [(f"git event {h.event!r}", h.id) for h in hf.hooks
+               if h.event in ("pre_commit", "pre_push")]
+        )
+        if hf.directories:
+            repo_relative.append(("directories", ""))
+        for what, hook_id in repo_relative:
+            errors.append(ValidationError(
+                message=f"scope 'user' hooks cannot use {what}: it is repo-relative",
+                hook_id=hook_id,
+            ))
+
     # Rule 8: script existence is NOT checked here (deferred to install time)
 
     return errors, warnings

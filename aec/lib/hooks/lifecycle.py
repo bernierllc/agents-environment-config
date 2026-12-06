@@ -9,6 +9,25 @@ from pathlib import Path
 from typing import Sequence
 
 
+def hooks_root_for(item_dir: Path, scope_key: str) -> Path | None:
+    """Where an item's hooks are wired for an install at `scope_key`, or None.
+
+    `scope_key` is "global" or a repo path. A `scope: user` manifest wires into
+    the user's home on a global install only; a repo-scope manifest wires into
+    the repo only. Anything else wires nothing (the dormant guard covers the
+    repo-scope-on-global case).
+    """
+    from .schema import HooksSchemaError, load_hooks_file
+
+    try:
+        declared = load_hooks_file(item_dir / "hooks.json").scope
+    except (HooksSchemaError, OSError):
+        declared = "repo"  # install_item_hooks reports the real error
+    if declared == "user":
+        return Path.home() if scope_key == "global" else None
+    return None if scope_key == "global" else Path(scope_key)
+
+
 def install_hooks_for_item(
     *,
     item_type: str,

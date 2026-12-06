@@ -262,7 +262,8 @@ skipped. See [declaring hook resources](docs/contributors/adding-hook-support.md
 Hooks are **repo-scoped** — a skill's hooks are wired into `<repo>/.claude/settings.json` at install time, so a global install wires no hooks.
 
 - **`aec hooks verify`** — reports recorded hooks that have drifted out of the settings files (e.g. an out-of-band edit clobbered them). Add **`--repair`** to re-wire the missing hooks from source. `aec doctor` also surfaces a drift count across all tracked repos.
-- **Installing a hook-bearing skill globally** (`aec install skill <name> --global`) warns that its hooks stay dormant and lets you bail. Non-interactive runs must pass `--allow-dormant-hooks` to proceed.
+- **Installing a hook-bearing skill globally** (`aec install skill <name> --global`) warns that its repo-scope hooks stay dormant and lets you bail. Non-interactive runs must pass `--allow-dormant-hooks` to proceed.
+- **User-scope hooks:** a skill whose `hooks.json` sets `"scope": "user"` is wired into your own agent settings (`~/.claude/settings.json`, plus `~/.gemini/settings.json` and `~/.cursor/hooks.json` when those directories exist) by `aec install skill <name> --global` or an org config item that names it. It merges into existing settings, `aec hooks verify --repair` restores it, and `aec uninstall skill <name> --global` removes it. User-scope manifests cannot use `when`, `directories` or git hooks; a repo install of such a skill wires nothing.
 - **Uninstalling globally** never removes a repo-scoped copy of the item without consent. `aec uninstall <type> <name> --global` lists every repo that owns its own copy and asks; non-interactive runs select with `--repos all|none|<paths>` (default `none`).
 
 ### Hook key repair

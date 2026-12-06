@@ -100,8 +100,8 @@ def _rendered(repo_root: Path, item_type: str, item_key: str,
         return None
     try:
         from .setup import configured_hooks
-        hf = configured_hooks(load_hooks_file(src / "hooks.json"), repo_root,
-                              load_state(repo_root, item_type, item_key))
+        state = load_state(repo_root, item_type, item_key)
+        hf = configured_hooks(load_hooks_file(src / "hooks.json"), repo_root, state)
         # Drop what install would skip, so a hook whose `when` turned false is
         # retracted. A custom_check is never run here — verify and doctor must
         # not execute item shell — so it alone counts as passing.
@@ -113,7 +113,8 @@ def _rendered(repo_root: Path, item_type: str, item_key: str,
         entries = translate_to_agent(
             applied, agent,
             resolved_commands=_resolve_script_commands(
-                applied, src, repo_root, agent, f"{item_type}:{item_key}"),
+                applied, src, repo_root, agent, f"{item_type}:{item_key}",
+                user_scope=state.source_scope == "user"),
         )
     # Broad on purpose: item content is untrusted input, and verify/doctor must
     # report on every other hook rather than crash on one bad file. Install

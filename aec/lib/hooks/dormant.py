@@ -14,14 +14,18 @@ GUARD_ALLOWED = "allowed"  # non-interactive with --allow-dormant-hooks → warn
 
 
 def count_item_hooks(item_dir: Path) -> int:
-    """Number of hooks declared in the item's hooks.json (0 if absent/bad)."""
+    """Number of repo-scope hooks declared in the item's hooks.json (0 if absent/bad).
+
+    User-scope hooks are wired by a global install, so they are never dormant.
+    """
     from .schema import HooksSchemaError, load_hooks_file
 
     hf_path = Path(item_dir) / "hooks.json"
     if not hf_path.exists():
         return 0
     try:
-        return len(load_hooks_file(hf_path).hooks)
+        hf = load_hooks_file(hf_path)
+        return 0 if hf.scope == "user" else len(hf.hooks)
     except (HooksSchemaError, OSError, ValueError):
         return 0
 

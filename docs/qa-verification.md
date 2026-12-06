@@ -68,6 +68,14 @@ relevant subsystems before merging.
 5. Repeat in a fresh `git worktree add` checkout after `aec install` there — the hook still runs.
 6. Hand-edit the block back to the old shape `if [ -x <rel> ]; then <rel>; fi`; `aec hooks verify` reports STALE, `--repair` restores the interpreter form.
 
+## User-scope hooks (`"scope": "user"` in hooks.json)
+
+1. With a throwaway `HOME`, create a skill whose `hooks.json` has `"scope": "user"` and one `session_start` hook.
+2. `aec install skill <name> --global` — verify `~/.claude/settings.json` gains one guarded SessionStart entry with an absolute script path, and no dormant warning appears.
+3. Delete the entry; `aec hooks verify` exits 1 (MISSING); `aec hooks verify --repair` restores it.
+4. `aec uninstall skill <name> --global --yes` — verify the entry and `~/.aec/installed-hooks/skill.<name>.json` are gone and other settings keys are untouched.
+5. Install the same skill inside a repo — verify it warns and wires nothing.
+
 ## Dormant-hook guard (global install of a hook-bearing skill)
 
 1. Run `aec install skill <hooked-skill> --global` interactively.

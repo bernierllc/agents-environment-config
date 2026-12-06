@@ -22,6 +22,11 @@ unit of impact lives — not a contract.
   drop it. The opt-in moves to a repo-owned file the detector step reads, with tests, then consumers return to a
   byte-identical workflow. Approved.
 
+- [User-scope hooks](2026-12-06-user-scope-hooks.md): a skill's `hooks.json` may declare `scope: user`, and
+  `aec install skill <name> -g` (or an org skills item) wires it into the user's agent settings with the
+  existing merge, fingerprint and `aec hooks verify --repair` handling; `aec uninstall skill <name> -g` removes
+  it. Approved.
+
 - [Plan-label lint](2026-12-03-plan-label-lint.md): a `plan-labels` skill whose stdlib Python check runs as an
   aec-installed pre-commit block and a vendored CI workflow, failing plans with no allowed `status:`, no `owner:`,
   done with open boxes, missing from ROADMAP, labeled outside the two allowed places, or carrying pseudo-labels.

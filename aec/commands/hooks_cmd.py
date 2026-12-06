@@ -33,9 +33,13 @@ def verify(
     drifted hooks (merge, never clobber) and then exits 0 if everything is OK.
     """
     from ..lib.hooks.drift import Drift, repair_repo, verify_repo
+    from ..lib.hooks.state import list_installed_items
     from ..lib.tracked_repos import get_all_tracked_paths
 
     targets = list(repos) if repos else get_all_tracked_paths()
+    if not repos and list_installed_items(Path.home()):
+        # User-scope hooks (aec install skill <name> -g) are recorded in the home directory.
+        targets.append(Path.home())
     if not targets:
         _console.print("[yellow]no tracked repos to check[/yellow]")
         raise typer.Exit(0)

@@ -333,13 +333,22 @@ def _install_single_item(
     """
     place_installed_item(src, dst, target_dir, name)
 
-    if install_hooks and scope_key != "global":
+    hooks_root = None
+    if install_hooks and (dst / "hooks.json").is_file():
+        from ..lib.hooks.lifecycle import hooks_root_for
+        hooks_root = hooks_root_for(dst, scope_key)
+        if hooks_root is None and scope_key != "global":
+            Console.warning(
+                f"{name}'s hooks are user-scope and not wired by a repo install; "
+                f"run: aec install {item_type} {name} -g"
+            )
+    if hooks_root is not None:
         from ..lib.hooks.lifecycle import install_hooks_for_item
         try:
             install_hooks_for_item(
                 item_type=item_type, item_key=name,
                 item_version=item_info.get("version", "0.0.0"),
-                item_dir=dst, repo_root=Path(scope_key),
+                item_dir=dst, repo_root=hooks_root,
                 allow_custom_check=yes, assume_yes=yes,
             )
         except Exception as exc:

@@ -221,14 +221,17 @@ def _purge_scope(item_type: str, name: str, plural: str, scope: Scope,
     target_dir = getattr(scope, f"{plural}_dir")
     item_path = resolve_installed_path(target_dir, name)
     if item_path.exists():
-        if scope.repo_path is not None:
-            try:
-                from ..lib.hooks.lifecycle import remove_hooks_for_item
-                remove_hooks_for_item(
-                    item_type=item_type, item_key=name, repo_root=scope.repo_path,
-                )
-            except Exception as e:  # noqa: BLE001 — never block uninstall on hook removal
-                Console.warning(f"hooks removal failed for {name}: {e}")
+        # A global install wires user-scope hooks into the home directory; a
+        # repo install wires into the repo. State records which, so removal is
+        # a no-op where the item wired nothing.
+        hooks_root = Path.home() if scope.repo_path is None else scope.repo_path
+        try:
+            from ..lib.hooks.lifecycle import remove_hooks_for_item
+            remove_hooks_for_item(
+                item_type=item_type, item_key=name, repo_root=hooks_root,
+            )
+        except Exception as e:  # noqa: BLE001 — never block uninstall on hook removal
+            Console.warning(f"hooks removal failed for {name}: {e}")
         remove_installed_item(item_path)
     scope_key = "global" if scope.is_global else str(scope.repo_path.resolve())
     remove_install(manifest, scope_key, plural, name)

@@ -97,6 +97,12 @@ class HooksFile:
     directories: dict = field(default_factory=dict)
     schema_url: Optional[str] = None
     source_path: Optional[Path] = None
+    # "repo": wired into each repo the item is installed in. "user": wired into
+    # the user's own agent settings by a global install (`aec install ... -g`).
+    scope: str = "repo"
+
+
+HOOK_SCOPES = ("repo", "user")
 
 
 def load_hooks_file(path: Path) -> HooksFile:
@@ -110,6 +116,10 @@ def load_hooks_file(path: Path) -> HooksFile:
         raise HooksSchemaError(f"{path}: top-level must be an object")
     if "version" not in data:
         raise HooksSchemaError(f"{path}: missing required field 'version'")
+
+    scope = data.get("scope", "repo")
+    if scope not in HOOK_SCOPES:
+        raise HooksSchemaError(f"{path}: scope must be one of {list(HOOK_SCOPES)}, got {scope!r}")
 
     directories = data.get("directories", {})
     if not isinstance(directories, dict):
@@ -145,6 +155,7 @@ def load_hooks_file(path: Path) -> HooksFile:
             git=_overrides("git"),
             schema_url=data.get("$schema"),
             source_path=path,
+            scope=scope,
         )
     except (TypeError, AttributeError) as e:
         raise HooksSchemaError(f"{path}: malformed hook entry: {e}") from e
