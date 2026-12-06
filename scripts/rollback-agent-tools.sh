@@ -16,11 +16,6 @@ AGENT_TOOLS_DIR="$HOME/.agent-tools"
 CLAUDE_DIR="$HOME/.claude"
 CURSOR_DIR="$HOME/.cursor"
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-# is_aec_link / remove_aec_link: the one ownership rule for AEC's links
-source "$SCRIPT_DIR/_catalog-links.sh"
-
 # Check for backup directory argument
 BACKUP_DIR="$1"
 
@@ -92,18 +87,29 @@ fi
 # --- Step 1: Remove new symlinks ---
 echo -e "\n${BLUE}Step 1: Removing current symlinks...${NC}\n"
 
-# Only AEC's own links go; a link someone made after migration stays
-for link in \
-    "$CLAUDE_DIR/agents/agents-environment-config" \
-    "$CLAUDE_DIR/skills/agents-environment-config" \
-    "$CURSOR_DIR/rules/agents-environment-config" \
-    "$CURSOR_DIR/commands/agents-environment-config" \
-    "$AGENT_TOOLS_DIR/rules/agents-environment-config" \
-    "$AGENT_TOOLS_DIR/agents/agents-environment-config" \
-    "$AGENT_TOOLS_DIR/skills/agents-environment-config" \
-    "$AGENT_TOOLS_DIR/commands/agents-environment-config"; do
-    remove_aec_link "$link"
-done
+remove_symlink() {
+    local path="$1"
+    if [ -L "$path" ]; then
+        rm "$path"
+        echo -e "  ${GREEN}✓${NC} Removed: $path"
+    elif [ -e "$path" ]; then
+        echo -e "  ${YELLOW}⚠${NC} $path exists but is not a symlink - skipping"
+    fi
+}
+
+# Claude symlinks
+remove_symlink "$CLAUDE_DIR/agents/agents-environment-config"
+remove_symlink "$CLAUDE_DIR/skills/agents-environment-config"
+
+# Cursor symlinks
+remove_symlink "$CURSOR_DIR/rules/agents-environment-config"
+remove_symlink "$CURSOR_DIR/commands/agents-environment-config"
+
+# ~/.agent-tools/ symlinks
+remove_symlink "$AGENT_TOOLS_DIR/rules/agents-environment-config"
+remove_symlink "$AGENT_TOOLS_DIR/agents/agents-environment-config"
+remove_symlink "$AGENT_TOOLS_DIR/skills/agents-environment-config"
+remove_symlink "$AGENT_TOOLS_DIR/commands/agents-environment-config"
 
 # --- Step 2: Remove ~/.agent-tools/ ---
 echo -e "\n${BLUE}Step 2: Removing ~/.agent-tools/...${NC}\n"
@@ -129,12 +135,6 @@ while IFS= read -r line; do
     symlink_target=$(echo "$line" | cut -d'>' -f2 | sed 's/^ //')
 
     if [ -n "$symlink_path" ] && [ -n "$symlink_target" ]; then
-        # A path someone filled after migration is theirs: never overwrite it
-        if [ -e "$symlink_path" ] || [ -L "$symlink_path" ]; then
-            echo -e "  ${YELLOW}⚠${NC} $symlink_path is in use - not restored"
-            continue
-        fi
-
         # Create parent directory if needed
         mkdir -p "$(dirname "$symlink_path")"
 

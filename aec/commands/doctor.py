@@ -305,19 +305,18 @@ def run_doctor() -> Tuple[bool, List[str]]:
         Console.success("~/.claude/ exists")
         checks_passed += 1
 
-        # The whole-catalog agents link put every catalog agent into every prompt;
-        # agents now install one at a time, and `aec install` removes this link.
+        # AEC no longer links the whole agent catalog here (every agent in it lands in every prompt)
         agents_link = CLAUDE_DIR / "agents" / "agents-environment-config"
-        from .install import is_aec_catalog_link
+        from .install import is_aec_agents_catalog_link
 
-        if is_aec_catalog_link(agents_link):
-            Console.warning(f"  └─ agents/agents-environment-config links the whole agent catalog")
+        if is_aec_agents_catalog_link(agents_link):
+            Console.warning("  └─ agents/agents-environment-config links the whole agent catalog")
             Console.info(f"     Run: {Console.cmd('aec install')} to remove it; add agents with {Console.cmd('aec install agent <name>')}")
             issues.append("legacy whole-catalog link at ~/.claude/agents/agents-environment-config")
         elif is_symlink(agents_link):
             Console.info(f"  └─ agents/agents-environment-config -> {get_symlink_target(agents_link)} (not AEC's; left alone)")
         else:
-            Console.success(f"  └─ agent catalog not linked (agents install one at a time)")
+            Console.success("  └─ agent catalog not linked (agents install one at a time)")
 
         # Check for extensionless agent files (Claude Code ignores them)
         agents_dir = CLAUDE_DIR / "agents"
@@ -403,9 +402,7 @@ def run_doctor() -> Tuple[bool, List[str]]:
     # Check for stale AEC symlinks
     checks_total += 1
     stale_link = CLAUDE_DIR / "skills" / "agents-environment-config"
-    from .install import is_aec_catalog_link
-
-    if is_aec_catalog_link(stale_link):
+    if stale_link.is_symlink():
         Console.error("Legacy symlink found: ~/.claude/skills/agents-environment-config")
         issues.append("Legacy skills symlink still exists (fix with: aec install)")
     else:

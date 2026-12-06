@@ -1,7 +1,6 @@
 """Install command: aec install - Full setup of agents-environment-config."""
 
 import json
-import os
 import shlex
 from pathlib import Path
 from typing import Optional
@@ -62,50 +61,43 @@ def _update_submodules_from_config(repo_root: Path, dry_run: bool = False) -> No
                 Console.warning(f"{display}: {result}")
 
 
-def _canon(path: str) -> str:
-    """Absolute path with a physical parent dir; the last part is not resolved."""
-    path = os.path.normpath(path)
-    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+def is_aec_agents_catalog_link(link_path: Path, agent_tools_dir: Optional[Path] = None) -> bool:
+    """True only for the link AEC itself made at ~/.claude/agents/agents-environment-config.
 
-
-def is_aec_catalog_link(link_path: Path, agent_tools_dir: Optional[Path] = None) -> bool:
-    """True when this link points at one of the paths AEC's installers link to.
-
-    The one ownership rule for AEC's catalog links: install cleanup, doctor and
-    `aec agent-tools migrate|rollback` all ask it, and scripts/_catalog-links.sh
-    is the same rule for the shell migration and rollback. The target may be
-    spelled any way (relative, trailing slash, a symlinked parent such as
-    /tmp -> /private/tmp). Any other link at the same path is the user's.
-
-    Python also trusts AEC's own record for a checkout that has since moved or
-    been renamed, but only when the recorded link points at a checkout's catalog
-    dir (``<checkout>/.claude/agents`` and the like): the record's pre-file
-    adoption matched by substring, so a record entry alone is not proof.
+    AEC wrote that link with one of two absolute targets: ~/.agent-tools/agents/agents-environment-config
+    (aec agent-tools setup, setup-agent-tools.sh, migrate-to-agent-tools.sh) or this checkout's
+    .claude/agents (the old direct layout). The target is compared as written, never resolved, so a
+    link spelled any other way is treated as the user's and left alone.
     """
-    from ..lib import AGENT_TOOLS_DIR, get_repo_root, get_symlink_target, is_our_symlink, is_symlink
-    from ..lib import managed_symlinks
+    from ..lib import AGENT_TOOLS_DIR, get_symlink_target, is_symlink
 
     if not is_symlink(link_path):
         return False
     target = get_symlink_target(link_path)
-    if target is None:
-        return False
-    name = "agents-environment-config"
-    tools = agent_tools_dir or AGENT_TOOLS_DIR
-    known = [tools / kind / name for kind in ("rules", "agents", "skills", "commands")]
-    # A checkout's catalog dirs, as path parts
-    catalog_dirs = ((".agent-rules",), (".claude", "agents"), (".claude", "skills"), (".cursor", "rules"), (".cursor", "commands"))
+    expected = {str((agent_tools_dir or AGENT_TOOLS_DIR) / "agents" / "agents-environment-config")}
     repo = get_repo_root()
     if repo is not None:
-        known += [repo.joinpath(*parts) for parts in catalog_dirs]
-    spelled = _canon(managed_symlinks.normalize_target(link_path, str(target)))
-    if spelled in {_canon(str(p)) for p in known}:
-        return True
-    return (
-        managed_symlinks.MANAGED_SYMLINKS_PATH.exists()
-        and is_our_symlink(link_path)
-        and any(spelled.endswith(os.sep + os.path.join(*parts)) for parts in catalog_dirs)
-    )
+        expected.add(str(repo / ".claude" / "agents"))
+    return target is not None and str(target) in expected
+
+
+def _cleanup_agents_catalog_link(
+    claude_agents_dir: Path, agent_tools_dir: Path, dry_run: bool = False
+) -> None:
+    """Remove AEC's old whole-catalog link from ~/.claude/agents, and nothing else there."""
+    from ..lib import get_symlink_target, is_symlink, remove_symlink
+
+    link_path = claude_agents_dir / "agents-environment-config"
+    if not is_aec_agents_catalog_link(link_path, agent_tools_dir):
+        if is_symlink(link_path):
+            Console.info(f"Left alone: {link_path} -> {get_symlink_target(link_path)} is not AEC's catalog link")
+        return
+    if dry_run:
+        Console.info(f"Would remove legacy symlink: {link_path}")
+    elif remove_symlink(link_path):
+        Console.success(f"Cleaned up legacy symlink: {link_path}")
+    else:
+        Console.warning(f"Could not remove legacy symlink: {link_path}")
 
 
 def _cleanup_legacy_symlinks(
@@ -114,11 +106,10 @@ def _cleanup_legacy_symlinks(
     dry_run: bool = False,
     claude_agents_dir: Optional[Path] = None,
 ) -> None:
-    """Remove AEC-created whole-catalog skill and Claude agent links from known paths.
+    """Remove AEC-created skill symlinks from known paths.
 
-    Ownership is is_aec_catalog_link (exact targets or AEC's record); a user's
-    own link is left alone. remove_symlink handles Windows junctions and
-    forgets the record.
+    Only removes symlinks whose targets contain 'agent-tools' or
+    'agents-environment-config' in the resolution chain.
     """
     if claude_skills_dir is None:
         from ..lib import CLAUDE_DIR
@@ -126,26 +117,26 @@ def _cleanup_legacy_symlinks(
     if agent_tools_skills_dir is None:
         from ..lib import AGENT_TOOLS_DIR
         agent_tools_skills_dir = AGENT_TOOLS_DIR / "skills"
-    if claude_agents_dir is None:
-        claude_agents_dir = claude_skills_dir.parent / "agents"  # sibling of skills in the same .claude dir
 
     targets = [
         claude_skills_dir / "agents-environment-config",
         agent_tools_skills_dir / "agents-environment-config",
-        claude_agents_dir / "agents-environment-config",
     ]
 
-    from ..lib import remove_symlink
-
     for link_path in targets:
-        if not is_aec_catalog_link(link_path, agent_tools_skills_dir.parent):
+        if not link_path.is_symlink():
             continue
-        if dry_run:
-            Console.info(f"Would remove legacy symlink: {link_path}")
-        elif remove_symlink(link_path):
-            Console.success(f"Cleaned up legacy symlink: {link_path}")
-        else:
-            Console.warning(f"Could not remove legacy symlink: {link_path}")
+        resolved = str(link_path.resolve())
+        if "agent-tools" in resolved or "agents-environment-config" in resolved:
+            if dry_run:
+                Console.info(f"Would remove legacy symlink: {link_path}")
+            else:
+                link_path.unlink()
+                Console.success(f"Cleaned up legacy symlink: {link_path}")
+
+    if claude_agents_dir is None:
+        claude_agents_dir = claude_skills_dir.parent / "agents"  # sibling of skills in the same .claude dir
+    _cleanup_agents_catalog_link(claude_agents_dir, agent_tools_skills_dir.parent, dry_run)
 
 
 def _find_projects(projects_dir: Path, git_only: bool = True) -> list[Path]:

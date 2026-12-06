@@ -20,8 +20,6 @@ class TestSymlinkCleanup:
         target.mkdir()
         link = claude_skills / "agents-environment-config"
         link.symlink_to(target)
-        from aec.lib.managed_symlinks import record_symlink
-        record_symlink(link, target)  # create_symlink records every link it makes
 
         from aec.commands.install import _cleanup_legacy_symlinks
 
@@ -88,8 +86,6 @@ class TestSymlinkCleanup:
         repo_skills.mkdir(parents=True)
         link = agent_tools_skills / "agents-environment-config"
         link.symlink_to(repo_skills)
-        from aec.lib.managed_symlinks import record_symlink
-        record_symlink(link, repo_skills)  # create_symlink records every link it makes
 
         from aec.commands.install import _cleanup_legacy_symlinks
 
@@ -111,8 +107,6 @@ class TestSymlinkCleanup:
         target.mkdir()
         link = claude_skills / "agents-environment-config"
         link.symlink_to(target)
-        from aec.lib.managed_symlinks import record_symlink
-        record_symlink(link, target)  # create_symlink records every link it makes
 
         from aec.commands.install import _cleanup_legacy_symlinks
 
@@ -123,6 +117,80 @@ class TestSymlinkCleanup:
         )
 
         assert link.exists()
+
+
+class TestAgentsCatalogLinkCleanup:
+    """The whole-catalog link at ~/.claude/agents/agents-environment-config: only AEC's exact link goes."""
+
+    def _dirs(self, temp_dir: Path):
+        claude_skills = temp_dir / ".claude" / "skills"
+        claude_agents = temp_dir / ".claude" / "agents"
+        tools = temp_dir / ".agent-tools"
+        for d in (claude_skills, claude_agents, tools / "skills", tools / "agents" / "agents-environment-config"):
+            d.mkdir(parents=True)
+        return claude_skills, claude_agents, tools
+
+    def _run(self, claude_skills: Path, tools: Path, dry_run: bool = False):
+        from aec.commands.install import _cleanup_legacy_symlinks
+
+        _cleanup_legacy_symlinks(claude_skills_dir=claude_skills, agent_tools_skills_dir=tools / "skills", dry_run=dry_run)
+
+    def test_removes_link_to_agent_tools_catalog(self, temp_dir: Path):
+        claude_skills, claude_agents, tools = self._dirs(temp_dir)
+        link = claude_agents / "agents-environment-config"
+        link.symlink_to(tools / "agents" / "agents-environment-config")
+        self._run(claude_skills, tools)
+        assert not os.path.lexists(link)
+
+    def test_removes_old_direct_link_to_checkout(self, temp_dir: Path, monkeypatch):
+        claude_skills, claude_agents, tools = self._dirs(temp_dir)
+        repo = temp_dir / "checkout"
+        (repo / ".claude" / "agents").mkdir(parents=True)
+        monkeypatch.setattr("aec.commands.install.get_repo_root", lambda: repo)
+        link = claude_agents / "agents-environment-config"
+        link.symlink_to(repo / ".claude" / "agents")
+        self._run(claude_skills, tools)
+        assert not os.path.lexists(link)
+
+    @pytest.mark.parametrize("spelling", ["user-catalog", "hop/../.agent-tools/agents/agents-environment-config", "relative"])
+    def test_keeps_any_other_link(self, temp_dir: Path, spelling: str):
+        claude_skills, claude_agents, tools = self._dirs(temp_dir)
+        (temp_dir / "user-catalog").mkdir()
+        (temp_dir / "hop").mkdir()
+        target = {
+            "user-catalog": str(temp_dir / "user-catalog"),
+            "hop/../.agent-tools/agents/agents-environment-config": str(temp_dir / "hop" / ".." / ".agent-tools" / "agents" / "agents-environment-config"),
+            "relative": "../../.agent-tools/agents/agents-environment-config",
+        }[spelling]
+        link = claude_agents / "agents-environment-config"
+        os.symlink(target, link)
+        self._run(claude_skills, tools)
+        assert os.readlink(link) == target
+
+    def test_keeps_aec_skills_target_in_agents_slot(self, temp_dir: Path):
+        claude_skills, claude_agents, tools = self._dirs(temp_dir)
+        (tools / "skills" / "agents-environment-config").mkdir()
+        link = claude_agents / "agents-environment-config"
+        link.symlink_to(tools / "skills" / "agents-environment-config")
+        self._run(claude_skills, tools)
+        assert os.path.lexists(link)
+
+    def test_dry_run_keeps_link(self, temp_dir: Path):
+        claude_skills, claude_agents, tools = self._dirs(temp_dir)
+        link = claude_agents / "agents-environment-config"
+        link.symlink_to(tools / "agents" / "agents-environment-config")
+        self._run(claude_skills, tools, dry_run=True)
+        assert os.path.lexists(link)
+
+    def test_setup_does_not_create_agents_catalog_link(self, temp_dir: Path, monkeypatch):
+        from aec.commands import agent_tools
+
+        claude = temp_dir / ".claude"
+        claude.mkdir()
+        monkeypatch.setattr(agent_tools, "CLAUDE_DIR", claude)
+        monkeypatch.setattr(agent_tools, "AGENT_TOOLS_DIR", temp_dir / ".agent-tools")
+        agent_tools.setup(dry_run=False)
+        assert not os.path.lexists(claude / "agents" / "agents-environment-config")
 
 
 class TestParseSelection:
@@ -164,255 +232,3 @@ class TestParseSelection:
         from aec.commands.skills import _parse_selection
 
         assert _parse_selection("", 10) == set()
-
-
-class TestAgentCatalogLink:
-    """The whole-catalog Claude agents link put ~300 agents into every prompt; aec no longer makes it."""
-
-    def test_cleanup_removes_aec_claude_agents_link(self, temp_dir: Path):
-        claude = temp_dir / ".claude"
-        (claude / "skills").mkdir(parents=True)
-        (claude / "agents").mkdir()
-        catalog = temp_dir / ".agent-tools" / "agents" / "agents-environment-config"
-        catalog.mkdir(parents=True)
-        link = claude / "agents" / "agents-environment-config"
-        link.symlink_to(catalog)
-        from aec.lib.managed_symlinks import record_symlink
-        record_symlink(link, catalog)  # create_symlink records every link it makes
-        kept = claude / "agents" / "engineering-code-reviewer.md"
-        kept.write_text("installed one at a time")
-
-        from aec.commands.install import _cleanup_legacy_symlinks
-
-        _cleanup_legacy_symlinks(
-            claude_skills_dir=claude / "skills",
-            agent_tools_skills_dir=temp_dir / ".agent-tools" / "skills",
-            dry_run=False,
-        )
-
-        assert not link.is_symlink()
-        assert catalog.is_dir()  # the catalog itself is untouched
-        assert kept.exists()  # individually installed agents stay
-
-    def test_setup_does_not_link_agent_catalog_into_claude(self, temp_dir: Path, monkeypatch):
-        from aec.commands import agent_tools
-
-        checkout = temp_dir / "agents-environment-config"
-        for sub in (".agent-rules", ".claude/agents", ".cursor/commands"):
-            (checkout / sub).mkdir(parents=True)
-        claude = temp_dir / ".claude"
-        monkeypatch.setattr(agent_tools, "AGENT_TOOLS_DIR", temp_dir / ".agent-tools")
-        monkeypatch.setattr(agent_tools, "CLAUDE_DIR", claude)
-        monkeypatch.setattr(agent_tools, "_is_claude_installed", lambda: True)
-        monkeypatch.setattr(agent_tools, "_is_cursor_installed", lambda: False)
-        monkeypatch.setattr("aec.lib.config.get_repo_root", lambda: checkout)
-
-        agent_tools.setup()
-
-        assert (claude / "agents").is_dir()
-        assert not (claude / "agents" / "agents-environment-config").is_symlink()
-
-    def _cleanup(self, claude: Path, temp_dir: Path) -> None:
-        from aec.commands.install import _cleanup_legacy_symlinks
-
-        _cleanup_legacy_symlinks(
-            claude_skills_dir=claude / "skills",
-            agent_tools_skills_dir=temp_dir / ".agent-tools" / "skills",
-            dry_run=False,
-        )
-
-    def test_cleanup_removes_recorded_link_whatever_the_checkout_name(self, temp_dir: Path):
-        from aec.lib.managed_symlinks import record_symlink
-
-        claude = temp_dir / ".claude"
-        (claude / "skills").mkdir(parents=True)
-        (claude / "agents").mkdir()
-        catalog = temp_dir / "renamed-checkout" / ".claude" / "agents"  # no telltale substring
-        catalog.mkdir(parents=True)
-        link = claude / "agents" / "agents-environment-config"
-        link.symlink_to(catalog)
-        record_symlink(link, catalog)
-
-        self._cleanup(claude, temp_dir)
-
-        assert not link.is_symlink()
-        assert catalog.is_dir()
-
-    def test_cleanup_keeps_users_own_link_at_that_path(self, temp_dir: Path):
-        from aec.lib.managed_symlinks import record_symlink
-
-        claude = temp_dir / ".claude"
-        (claude / "skills").mkdir(parents=True)
-        (claude / "agents").mkdir()
-        record_symlink(temp_dir / "unrelated", temp_dir)  # the record exists, so no legacy adoption
-        mine = temp_dir / "my-agent-tools" / "custom-agents"
-        mine.mkdir(parents=True)
-        link = claude / "agents" / "agents-environment-config"
-        link.symlink_to(mine)
-
-        self._cleanup(claude, temp_dir)
-
-        assert link.is_symlink()
-
-    def test_cleanup_uses_junction_aware_helpers(self, temp_dir: Path, monkeypatch):
-        """A Windows junction is not Path.is_symlink(); cleanup must ask aec's link helpers."""
-        claude = temp_dir / ".claude"
-        (claude / "skills").mkdir(parents=True)
-        junction = claude / "agents" / "agents-environment-config"
-        junction.mkdir(parents=True)  # stands in for a junction: a dir that is_symlink() misses
-        catalog = temp_dir / ".agent-tools" / "agents" / "agents-environment-config"
-        removed = []
-        monkeypatch.setattr("aec.lib.is_symlink", lambda p: Path(p) == junction)
-        monkeypatch.setattr("aec.lib.get_symlink_target", lambda p: catalog)
-        monkeypatch.setattr("aec.lib.remove_symlink", lambda p: removed.append(Path(p)) or True)
-
-        self._cleanup(claude, temp_dir)
-
-        assert removed == [junction]
-
-    def test_cleanup_without_record_keeps_link_that_only_looks_like_aec(self, temp_dir: Path):
-        """No record file: only an exact AEC target counts, not a substring like .agent-tools."""
-        claude = temp_dir / ".claude"
-        (claude / "skills").mkdir(parents=True)
-        (claude / "agents").mkdir()
-        mine = temp_dir / "archive" / ".agent-tools" / "custom-agents"
-        mine.mkdir(parents=True)
-        link = claude / "agents" / "agents-environment-config"
-        link.symlink_to(mine)
-
-        self._cleanup(claude, temp_dir)
-
-        assert link.is_symlink()
-
-    def test_cleanup_removes_old_shell_installer_link_when_record_exists(self, temp_dir: Path, monkeypatch):
-        """The old shell installer never recorded its links; its exact target still marks them AEC's."""
-        from aec.lib.managed_symlinks import record_symlink
-
-        tools = temp_dir / ".agent-tools"
-        monkeypatch.setattr("aec.lib.AGENT_TOOLS_DIR", tools)
-        claude = temp_dir / ".claude"
-        (claude / "skills").mkdir(parents=True)
-        (claude / "agents").mkdir()
-        record_symlink(temp_dir / "unrelated", temp_dir)  # the record file exists
-        links = []
-        for kind in ("agents", "skills"):
-            catalog = tools / kind / "agents-environment-config"
-            catalog.mkdir(parents=True)
-            link = claude / kind / "agents-environment-config"
-            link.symlink_to(catalog)
-            links.append(link)
-
-        self._cleanup(claude, temp_dir)
-
-        assert not any(link.is_symlink() for link in links)
-
-        from aec.commands.install import is_aec_catalog_link
-        link = links[0]
-        link.symlink_to(tools / "agents" / "agents-environment-config")
-        assert is_aec_catalog_link(link)  # doctor's check agrees
-
-class TestOneOwnershipRule:
-    """is_aec_catalog_link is the only ownership check; every entry point uses it."""
-
-    @pytest.fixture
-    def env(self, temp_dir: Path, monkeypatch):
-        import aec.commands.agent_tools as at
-
-        repo = temp_dir / "repo"
-        for sub in (".claude/agents", ".claude/skills", ".cursor/rules", ".cursor/commands", ".agent-rules"):
-            (repo / sub).mkdir(parents=True)
-        home = temp_dir / "home"
-        tools, claude, cursor = home / ".agent-tools", home / ".claude", home / ".cursor"
-        for d in (claude / "agents", claude / "skills", cursor / "rules", cursor / "commands"):
-            d.mkdir(parents=True)
-        mine = home / "my-catalog"
-        mine.mkdir()
-        monkeypatch.setattr(Path, "home", lambda: home)
-        monkeypatch.setattr("aec.lib.get_repo_root", lambda: repo)
-        monkeypatch.setattr("aec.lib.AGENT_TOOLS_DIR", tools)
-        for name, value in (("AGENT_TOOLS_DIR", tools), ("CLAUDE_DIR", claude), ("CURSOR_DIR", cursor)):
-            monkeypatch.setattr(at, name, value)
-        monkeypatch.setattr(at, "require_repo_root", lambda: repo)
-        monkeypatch.setattr(at, "setup", lambda *a, **k: None)
-        monkeypatch.setattr(at, "prompt", lambda *a, **k: "y")
-        return {"repo": repo, "tools": tools, "claude": claude, "cursor": cursor, "mine": mine}
-
-    def test_any_spelling_of_an_aec_target_counts(self, env):
-        import os
-        from aec.commands.install import is_aec_catalog_link
-
-        link = env["claude"] / "skills" / "agents-environment-config"
-        link.symlink_to(os.path.relpath(env["repo"] / ".claude" / "skills", link.parent) + "/")
-        assert is_aec_catalog_link(link)
-        link.unlink()
-        link.symlink_to(env["mine"])
-        assert not is_aec_catalog_link(link)
-
-    def test_setup_record_then_cleanup_keeps_a_users_link(self, env):
-        """setup persists the legacy (substring) adoption; cleanup still keeps the user's link."""
-        from aec.commands.install import _cleanup_legacy_symlinks
-        from aec.lib.managed_symlinks import MANAGED_SYMLINKS_PATH, record_symlink
-
-        lookalike = env["mine"] / "agents-environment-config-old"
-        lookalike.mkdir()
-        link = env["claude"] / "skills" / "agents-environment-config"
-        link.symlink_to(lookalike)
-        record_symlink(link, lookalike)  # what a persisted substring adoption leaves behind
-        assert MANAGED_SYMLINKS_PATH.exists()
-
-        _cleanup_legacy_symlinks(
-            claude_skills_dir=env["claude"] / "skills",
-            agent_tools_skills_dir=env["tools"] / "skills",
-            dry_run=False,
-        )
-        assert link.is_symlink()
-
-    def test_python_migrate_keeps_users_links(self, env):
-        from aec.commands.agent_tools import migrate
-
-        ours = env["claude"] / "agents" / "agents-environment-config"
-        ours.symlink_to(env["repo"] / ".claude" / "agents")
-        user_claude = env["claude"] / "skills" / "agents-environment-config"
-        user_claude.symlink_to(env["mine"])
-        user_cursor = env["cursor"] / "rules" / "agents-environment-config"
-        user_cursor.symlink_to(env["mine"])
-
-        migrate()
-
-        assert not ours.is_symlink()
-        assert user_claude.is_symlink() and user_cursor.is_symlink()
-
-    def test_python_rollback_keeps_users_links_and_occupied_paths(self, env):
-        from aec.commands.agent_tools import rollback
-
-        backup = env["mine"].parent / "backup"
-        backup.mkdir()
-        ours = env["cursor"] / "commands" / "agents-environment-config"
-        ours.symlink_to(env["tools"] / "commands" / "agents-environment-config")
-        user = env["claude"] / "skills" / "agents-environment-config"
-        user.symlink_to(env["mine"])
-        (backup / "symlinks.txt").write_text(f"{user} -> {env['repo'] / '.claude' / 'skills'}")
-
-        rollback(str(backup))
-
-        assert not ours.is_symlink()
-        assert user.is_symlink() and os_readlink(user) == str(env["mine"])
-
-    def test_doctor_skills_check_ignores_a_users_link(self, env, monkeypatch, capsys):
-        import aec.commands.doctor as doctor
-
-        link = env["claude"] / "skills" / "agents-environment-config"
-        link.symlink_to(env["mine"])
-        monkeypatch.setattr(doctor, "CLAUDE_DIR", env["claude"])
-        from aec.commands.install import is_aec_catalog_link
-
-        assert not is_aec_catalog_link(link)
-        link.unlink()
-        link.symlink_to(env["repo"] / ".claude" / "skills")
-        assert is_aec_catalog_link(link)
-
-
-def os_readlink(p: Path) -> str:
-    import os
-
-    return os.readlink(p)

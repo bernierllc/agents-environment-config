@@ -17,6 +17,11 @@ unit of impact lives — not a contract.
 
 ## Review follow-ups awaiting prioritization
 
+- [Catalog-link ownership](2026-12-06-catalog-link-ownership.md): setup, migration, rollback, doctor and the
+  ownership record decide which `agents-environment-config` links are AEC's by substring or by a marker file, so
+  they can adopt, overwrite or delete a user's link or files under `~/.agent-tools/`. Fix: one per-slot table of
+  the exact targets AEC wrote, compared unresolved, a rollback manifest, record migration. Split out of #241's
+  review (DESIGN RESET b). Approved.
 - [Extra protected checks opt-in](2026-12-05-extra-protected-checks-opt-in.md): the canonical `main-via-staging.yml`
   cannot carry a repo's `EXTRA_PROTECTED_CHECKS`, so consumers hand-edit their copies and a re-vendor would silently
   drop it. The opt-in moves to a repo-owned file the detector step reads, with tests, then consumers return to a

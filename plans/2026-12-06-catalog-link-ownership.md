@@ -1,0 +1,53 @@
+---
+status: approved
+owner: agents-environment-config maintainers
+---
+
+# Catalog-link ownership: only remove, replace or adopt links AEC made
+
+## Why this plan exists
+
+PR #241 (stop linking the whole agent catalog into `~/.claude/agents`) went through four review rounds, all with P1s about deciding which `agents-environment-config` links are AEC's. In round 3 the PR tried to fix every path with one shared ownership classifier. Round 4 found that classifier was still wrong in new ways: it normalized `..` before resolving, it was not slot-aware, and it trusted a record that was itself filled by substring. Round 4 also found three defects that were already on `staging` before the PR. Under the adversarial-review DESIGN RESET, #241 was narrowed back to its core change. That change uses one exact-target check for the one slot it touches, `~/.claude/agents/agents-environment-config`. The defects that already existed come here.
+
+The requirement every path below fails is the same one: **AEC may remove, replace or adopt a link only when it can show AEC made that exact link in that exact slot.** A link it cannot prove is AEC's is reported and left alone.
+
+## Defects (each was already on `staging` when #241 forked; locations as of `8bf11668`)
+
+1. **Substring adoption into the ownership record.** `aec/lib/managed_symlinks.py` `_legacy_store()` adopts any link in nine slots whose target contains one of `_LEGACY_SUBSTRINGS`. `persist_legacy_migration()`, called by every non-dry-run `aec agent-tools setup`, writes that adoption to disk. From then on, `is_our_symlink()` treats a user's link such as `~/my/agents-environment-config-fork` as AEC's. Doctor flags it, and cleanup paths that trust the record delete it.
+2. **Marker-based recursive rollback.** `aec agent-tools rollback` (`aec/commands/agent_tools.py`, around line 347) and `scripts/rollback-agent-tools.sh` delete all of `~/.agent-tools/` with `shutil.rmtree` / `rm -rf` when `.aec-managed` exists. That includes anything the user put there after migration (their own rules, agents or commands directories).
+3. **Setup and migration overwrite user links.** `scripts/setup-agent-tools.sh` `create_symlink` (around lines 51–60) and `scripts/migrate-to-agent-tools.sh` `create_symlink` replace any existing link at `~/.agent-tools/<kind>/agents-environment-config` and `~/.cursor/{rules,commands}/agents-environment-config`. Python migration removes every link in `symlinks_to_backup` (around line 261), whoever made it.
+4. **Skill-link cleanup by substring.** `aec/commands/install.py` `_cleanup_legacy_symlinks()` removes `~/.claude/skills/agents-environment-config` and `~/.agent-tools/skills/agents-environment-config` when the resolved target contains `agent-tools` or `agents-environment-config`. Shell `migrate` and `rollback` remove the Claude links whatever their target.
+5. **Doctor's stale-skills check** (`aec/commands/doctor.py`, around line 405) reports any link at `~/.claude/skills/agents-environment-config` as AEC's legacy link and tells the user to run `aec install`, which (item 4) then deletes it.
+6. **Rollback restores a relative target against the cwd** (P2). `rollback` reads `symlinks.txt` and checks `target.exists()` relative to the process cwd, not the link's parent.
+
+## The correct fix
+
+- **One table of what AEC made, per slot.** For each slot AEC has ever written, list the exact absolute targets AEC wrote there, then and now: for example `~/.claude/agents/agents-environment-config` → `~/.agent-tools/agents/agents-environment-config` or `<checkout>/.claude/agents`. #241's `is_aec_agents_catalog_link` is the first row. Python reads the table; the shell scripts get the same table as data, generated from or checked against the Python one by a test.
+- **Compare targets as written.** Use `os.readlink` with the parent made absolute, and never `resolve()`, `realpath` or `normpath` before comparing. Anything that does not match exactly is the user's: report it, keep it.
+- **Retire substring adoption.** `_legacy_store()` adopts only links that match the table. A record entry that does not match the table for its slot is not proof of ownership. Migrate existing records by re-checking each entry against the table, and drop non-matching entries with a warning.
+- **Rollback removes only what migration created.** Migration writes a manifest of the exact paths it created. Rollback removes those paths (links by exact target, directories only if empty) and never runs `rmtree` on `~/.agent-tools/`. Restore resolves relative targets against the link's parent and never overwrites an existing path.
+- **Setup and migration never replace a link that is not in the table** for its slot. They warn and skip.
+
+## Affected surfaces
+
+`aec/lib/managed_symlinks.py`, `aec/lib/filesystem.py` (`is_our_symlink`), `aec/commands/{install,agent_tools,doctor}.py`, `scripts/{setup-agent-tools,migrate-to-agent-tools,rollback-agent-tools,setup}.sh`, `scripts/test-agent-tools-setup.sh`, `tests/test_skills_cleanup.py`, `tests/test_doctor_cmd.py`, and the managed-symlink record tests.
+
+## Tests (each a real filesystem in a temp HOME)
+
+- For every slot: AEC's exact target is removed or replaced. A user target, a `hop/../` spelling, a relative spelling and another slot's AEC target are all kept.
+- A record entry adopted by substring is dropped on migration, and the link stays.
+- Rollback after the user adds `~/.agent-tools/rules/mine/` keeps it.
+- Rollback restore with a relative target, run from an unrelated cwd, points at the right place and never overwrites a path that is in use.
+- The shell and Python tables are equal (contract test).
+- Windows: a junction is removed through `remove_symlink`, and the table comparison strips the `\\?\` prefix.
+
+## Steps
+
+- **O1.** Table plus exact-target check for every slot (Python), replacing substring checks in `_cleanup_legacy_symlinks`, doctor and migration.
+- **O2.** Record migration: retire substring adoption, re-check existing entries.
+- **O3.** Shell scripts read the same table; contract test.
+- **O4.** Migration manifest, plus a rollback that removes only manifest paths and restores relative to the link's parent.
+
+## Out of scope
+
+The whole-catalog `~/.claude/agents` link itself (done in #241) and per-agent install (`aec install agent`, already shipped).
