@@ -272,8 +272,8 @@ class TestSectionKeepsWarnings:
 
     def test_exception_in_plain_inner_section_keeps_outer(self, monkeypatch):
         def body():
-            with pytest.raises(RuntimeError):
-                with Console.section("outer", delay=0):
+            with Console.section("outer", delay=0):
+                with pytest.raises(RuntimeError):
                     with Console.section("inner", collapse=False):
                         raise RuntimeError("boom")
         assert Console.CURSOR_UP not in self._run(monkeypatch, body)

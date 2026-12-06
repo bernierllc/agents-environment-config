@@ -42,3 +42,16 @@ def test_removes_exact_links_and_keeps_alias_across_reruns(tmp_path: Path):
     second = _run(home)  # marker now exists; the Claude skills link is absent
     assert second.returncode == 0, second.stdout + second.stderr
     assert os.readlink(alias) == str(private)
+
+
+@pytest.mark.parametrize("kind", ["agents", "skills"])
+def test_target_with_trailing_newline_is_not_aecs(tmp_path: Path, kind: str):
+    """$(readlink) would strip the newline and match AEC's target; the link must stay."""
+    home = _home(tmp_path)
+    link = home / ".claude" / kind / "agents-environment-config"
+    target = str(REPO / ".claude" / kind) + "\n"
+    link.symlink_to(target)
+
+    result = _run(home)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert os.readlink(link) == target

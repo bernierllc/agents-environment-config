@@ -188,7 +188,7 @@ Use a throwaway `HOME` (for example `HOME=$(mktemp -d)`) so your real links are 
 
 ### Private catalog is not reported
 1. Point `~/.agent-tools/agents/agents-environment-config` at a directory of your own, and link `~/.claude/agents/agents-environment-config` to that same directory.
-2. Run `aec install` and `aec doctor`. Neither removes nor reports the link.
+2. Run `aec install` and `aec doctor`. The link stays in place. Both may mention it in an informational `Left alone:` line, but neither flags it as a whole-catalog issue or warning.
 
 ### Migrate script reruns
 1. With an alias link as above, run `scripts/migrate-to-agent-tools.sh`. It prints `Left alone: Claude agents` and exits 0.

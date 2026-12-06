@@ -177,6 +177,24 @@ class TestWindowsJunctions:
         # (junctions are not symlinks in the traditional sense)
 
 
+def test_junction_removed_without_cmd(monkeypatch, tmp_path):
+    """A junction under a path with & is removed by os.rmdir, never through cmd's parser."""
+    from aec.lib import filesystem
+
+    junction = tmp_path / "Dev&QA" / "agents-environment-config"
+    junction.mkdir(parents=True)  # stands in for the junction: rmdir removes both the same way
+    monkeypatch.setattr(filesystem, "IS_WINDOWS", True)
+    monkeypatch.setattr(filesystem, "_is_junction", lambda p: True)
+    monkeypatch.setattr(filesystem, "_forget_symlink", lambda p: None)
+
+    def no_subprocess(*a, **k):
+        raise AssertionError(f"subprocess called: {a}")
+
+    monkeypatch.setattr(filesystem.subprocess, "run", no_subprocess)
+    assert filesystem.remove_symlink(junction) is True
+    assert not junction.exists()
+
+
 class TestResolveInstalledPath:
     def test_returns_direct_when_exists(self, temp_dir):
         f = temp_dir / "my-agent"

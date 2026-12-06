@@ -120,7 +120,9 @@ remove_symlink() {
 
     if [ $# -gt 0 ]; then
         local raw expected
-        raw="$(readlink "$path")"
+        # -n: no delimiter on GNU or BSD; the sentinel stops $( ) stripping newlines that belong to the target
+        raw="$(readlink -n "$path"; printf x)"
+        raw="${raw%x}"
         for expected in "$@"; do
             [ "$raw" = "$expected" ] && break
             expected=""

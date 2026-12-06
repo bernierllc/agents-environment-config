@@ -124,17 +124,14 @@ def remove_symlink(path: Path) -> bool:
     if IS_WINDOWS:
         # On Windows, junctions are removed differently
         if _is_junction(path):
+            # os.rmdir (RemoveDirectoryW) removes the junction itself, never its target, and
+            # takes the path as one argument: `cmd /c rmdir` split paths containing & or ^.
             try:
-                # Use rmdir for junctions
-                result = subprocess.run(
-                    ["cmd", "/c", "rmdir", str(path)],
-                    capture_output=True,
-                )
-                if result.returncode == 0:
-                    _forget_symlink(path)
-                    return True
-            except Exception:
-                pass
+                path.rmdir()
+            except OSError:
+                return False
+            _forget_symlink(path)
+            return True
 
     # Standard removal
     try:
