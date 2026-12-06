@@ -30,6 +30,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # .claude/skills is a submodule in this repo, so the vendored doctor only exists after init
+          submodules: true
       - run: |
           doctor=.claude/skills/review-gate/scripts/doctor-review-gate.py
           if [ ! -f "$doctor" ]; then
