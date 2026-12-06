@@ -20,6 +20,8 @@ class TestSymlinkCleanup:
         target.mkdir()
         link = claude_skills / "agents-environment-config"
         link.symlink_to(target)
+        from aec.lib.managed_symlinks import record_symlink
+        record_symlink(link, target)  # create_symlink records every link it makes
 
         from aec.commands.install import _cleanup_legacy_symlinks
 
@@ -86,6 +88,8 @@ class TestSymlinkCleanup:
         repo_skills.mkdir(parents=True)
         link = agent_tools_skills / "agents-environment-config"
         link.symlink_to(repo_skills)
+        from aec.lib.managed_symlinks import record_symlink
+        record_symlink(link, repo_skills)  # create_symlink records every link it makes
 
         from aec.commands.install import _cleanup_legacy_symlinks
 
@@ -107,6 +111,8 @@ class TestSymlinkCleanup:
         target.mkdir()
         link = claude_skills / "agents-environment-config"
         link.symlink_to(target)
+        from aec.lib.managed_symlinks import record_symlink
+        record_symlink(link, target)  # create_symlink records every link it makes
 
         from aec.commands.install import _cleanup_legacy_symlinks
 
@@ -171,6 +177,8 @@ class TestAgentCatalogLink:
         catalog.mkdir(parents=True)
         link = claude / "agents" / "agents-environment-config"
         link.symlink_to(catalog)
+        from aec.lib.managed_symlinks import record_symlink
+        record_symlink(link, catalog)  # create_symlink records every link it makes
         kept = claude / "agents" / "engineering-code-reviewer.md"
         kept.write_text("installed one at a time")
 
@@ -203,3 +211,59 @@ class TestAgentCatalogLink:
 
         assert (claude / "agents").is_dir()
         assert not (claude / "agents" / "agents-environment-config").is_symlink()
+
+    def _cleanup(self, claude: Path, temp_dir: Path) -> None:
+        from aec.commands.install import _cleanup_legacy_symlinks
+
+        _cleanup_legacy_symlinks(
+            claude_skills_dir=claude / "skills",
+            agent_tools_skills_dir=temp_dir / ".agent-tools" / "skills",
+            dry_run=False,
+        )
+
+    def test_cleanup_removes_recorded_link_whatever_the_checkout_name(self, temp_dir: Path):
+        from aec.lib.managed_symlinks import record_symlink
+
+        claude = temp_dir / ".claude"
+        (claude / "skills").mkdir(parents=True)
+        (claude / "agents").mkdir()
+        catalog = temp_dir / "renamed-checkout" / ".claude" / "agents"  # no telltale substring
+        catalog.mkdir(parents=True)
+        link = claude / "agents" / "agents-environment-config"
+        link.symlink_to(catalog)
+        record_symlink(link, catalog)
+
+        self._cleanup(claude, temp_dir)
+
+        assert not link.is_symlink()
+        assert catalog.is_dir()
+
+    def test_cleanup_keeps_users_own_link_at_that_path(self, temp_dir: Path):
+        from aec.lib.managed_symlinks import record_symlink
+
+        claude = temp_dir / ".claude"
+        (claude / "skills").mkdir(parents=True)
+        (claude / "agents").mkdir()
+        record_symlink(temp_dir / "unrelated", temp_dir)  # the record exists, so no legacy adoption
+        mine = temp_dir / "my-agent-tools" / "custom-agents"
+        mine.mkdir(parents=True)
+        link = claude / "agents" / "agents-environment-config"
+        link.symlink_to(mine)
+
+        self._cleanup(claude, temp_dir)
+
+        assert link.is_symlink()
+
+    def test_cleanup_uses_junction_aware_helpers(self, temp_dir: Path, monkeypatch):
+        """A Windows junction is not Path.is_symlink(); cleanup must ask aec's link helpers."""
+        claude = temp_dir / ".claude"
+        (claude / "skills").mkdir(parents=True)
+        junction = claude / "agents" / "agents-environment-config"
+        junction.mkdir(parents=True)  # stands in for a junction: a dir that is_symlink() misses
+        removed = []
+        monkeypatch.setattr("aec.lib.is_our_symlink", lambda p: Path(p) == junction)
+        monkeypatch.setattr("aec.lib.remove_symlink", lambda p: removed.append(Path(p)) or True)
+
+        self._cleanup(claude, temp_dir)
+
+        assert removed == [junction]

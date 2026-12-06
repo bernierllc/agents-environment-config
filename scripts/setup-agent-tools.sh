@@ -110,9 +110,8 @@ if is_claude_installed; then
     echo -e "Claude Code detected - configuring..."
     mkdir -p "$CLAUDE_DIR"/{agents,skills}
 
-    # Claude gets symlinks to ~/.agent-tools/
-    create_symlink "$AGENT_TOOLS_DIR/agents/agents-environment-config" "$CLAUDE_DIR/agents/agents-environment-config" "Claude agents"
-    create_symlink "$AGENT_TOOLS_DIR/skills/agents-environment-config" "$CLAUDE_DIR/skills/agents-environment-config" "Claude skills"
+    # No whole-catalog links: the catalog stays in ~/.agent-tools/ and agents and
+    # skills install one at a time (aec install agent|skill <name>), as in aec agent-tools setup.
 else
     echo -e "  ${YELLOW}⚠${NC} Claude Code not detected - skipping Claude symlinks"
     echo -e "     (Install later and re-run this script)"
@@ -158,8 +157,7 @@ echo ""
 echo -e "${BLUE}Agent-Specific Symlinks:${NC}"
 
 if is_claude_installed; then
-    echo "  ~/.claude/agents/agents-environment-config → ~/.agent-tools/agents/agents-environment-config"
-    echo "  ~/.claude/skills/agents-environment-config → ~/.agent-tools/skills/agents-environment-config"
+    echo "  ~/.claude/agents/, ~/.claude/skills/: none (install one at a time: aec install agent|skill <name>)"
 fi
 
 if is_cursor_installed; then

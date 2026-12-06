@@ -291,8 +291,8 @@ echo "Creating agent-specific symlinks..."
 if [ -d "$CLAUDE_DIR" ] || [ "$DRY_RUN" = true ]; then
     create_dir "$CLAUDE_DIR/agents"
     create_dir "$CLAUDE_DIR/skills"
-    create_symlink "$AGENT_TOOLS_DIR/agents/agents-environment-config" "$CLAUDE_DIR/agents/agents-environment-config" "~/.claude/agents/agents-environment-config"
-    create_symlink "$AGENT_TOOLS_DIR/skills/agents-environment-config" "$CLAUDE_DIR/skills/agents-environment-config" "~/.claude/skills/agents-environment-config"
+    # No whole-catalog links (same policy as aec agent-tools setup): agents and
+    # skills install one at a time with aec install agent|skill <name>.
 fi
 
 # Cursor symlinks (rules direct to repo for frontmatter, commands via ~/.agent-tools/)

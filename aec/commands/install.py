@@ -67,10 +67,11 @@ def _cleanup_legacy_symlinks(
     dry_run: bool = False,
     claude_agents_dir: Optional[Path] = None,
 ) -> None:
-    """Remove AEC-created whole-catalog skill and Claude agent symlinks from known paths.
+    """Remove AEC-created whole-catalog skill and Claude agent links from known paths.
 
-    Only removes symlinks whose targets contain 'agent-tools' or
-    'agents-environment-config' in the resolution chain.
+    Ownership is AEC's managed-symlink record (is_our_symlink), which also
+    adopts pre-record links at these fixed paths; a user's own link is left
+    alone. remove_symlink handles Windows junctions and forgets the record.
     """
     if claude_skills_dir is None:
         from ..lib import CLAUDE_DIR
@@ -87,16 +88,17 @@ def _cleanup_legacy_symlinks(
         claude_agents_dir / "agents-environment-config",
     ]
 
+    from ..lib import is_our_symlink, remove_symlink
+
     for link_path in targets:
-        if not link_path.is_symlink():
+        if not is_our_symlink(link_path):
             continue
-        resolved = str(link_path.resolve())
-        if "agent-tools" in resolved or "agents-environment-config" in resolved:
-            if dry_run:
-                Console.info(f"Would remove legacy symlink: {link_path}")
-            else:
-                link_path.unlink()
-                Console.success(f"Cleaned up legacy symlink: {link_path}")
+        if dry_run:
+            Console.info(f"Would remove legacy symlink: {link_path}")
+        elif remove_symlink(link_path):
+            Console.success(f"Cleaned up legacy symlink: {link_path}")
+        else:
+            Console.warning(f"Could not remove legacy symlink: {link_path}")
 
 
 def _find_projects(projects_dir: Path, git_only: bool = True) -> list[Path]:

@@ -187,9 +187,9 @@ test_old_structure() {
     assert_symlink_exists "$TEST_HOME/.agent-tools/rules/agents-environment-config" "~/.agent-tools/rules/agents-environment-config"
     assert_symlink_target "$TEST_HOME/.agent-tools/rules/agents-environment-config" ".agent-rules" "rules symlink"
 
-    # Check agent-specific symlinks point through ~/.agent-tools/
-    assert_symlink_target "$TEST_HOME/.claude/agents/agents-environment-config" ".agent-tools" "Claude agents symlink"
-    assert_symlink_target "$TEST_HOME/.claude/skills/agents-environment-config" ".agent-tools" "Claude skills symlink"
+    # The old whole-catalog Claude links are removed and not recreated
+    assert_not_exists "$TEST_HOME/.claude/agents/agents-environment-config" "Claude agents catalog link"
+    assert_not_exists "$TEST_HOME/.claude/skills/agents-environment-config" "Claude skills catalog link"
 
     cleanup_test_env
 }
