@@ -70,7 +70,7 @@ jobs:
   gate:
     # This job IS the required check: its exit code is the gate result (3.2.8).
     name: Review Gate
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest # holds a write token: GitHub-hosted only, never the CI_RUNNER variable (5.2.3)
     steps:
       - name: Run trusted review-gate checker
         env:
