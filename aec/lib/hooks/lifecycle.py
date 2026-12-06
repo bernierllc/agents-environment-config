@@ -5,6 +5,8 @@ give command code a single best-effort entry point: no-op when there's
 nothing to do, raise on real failures.
 """
 
+from __future__ import annotations
+
 from pathlib import Path
 from typing import Sequence
 

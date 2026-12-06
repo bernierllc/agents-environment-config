@@ -1,6 +1,8 @@
 """User-scope hooks: a skill whose hooks.json says `scope: user` is wired into the
 user's agent settings by a global install, verified, repaired and removed."""
 
+from __future__ import annotations
+
 import json
 from pathlib import Path
 
