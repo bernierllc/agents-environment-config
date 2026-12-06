@@ -252,6 +252,13 @@ def test_a_failed_listing_still_closes_the_recorded_check_and_fails_the_step(tmp
     assert "could not list" in proc.stdout
 
 
+def test_ids_listed_before_a_later_page_fails_are_still_closed_and_the_step_fails(tmp_path):
+    # page 1 printed 5150, page 2 failed, and a cancel kept the open step from recording an id
+    _, (call,), proc = _run_close(tmp_path, "cancelled", check_run_id="", listed="5150", list_rc=1, rc=1)
+    assert call.startswith("api -X PATCH repos/my-org/my-repo/check-runs/5150")
+    assert "could not list" in proc.stdout
+
+
 def test_a_failed_listing_with_no_recorded_id_fails_the_step(tmp_path):
     _, calls, _ = _run_close(tmp_path, "cancelled", check_run_id="", listed="", list_rc=1, rc=1)
     assert calls == []

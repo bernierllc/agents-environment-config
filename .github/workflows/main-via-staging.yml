@@ -216,8 +216,8 @@ jobs:
           if ! found=$(GH_TOKEN="$APP_TOKEN" gh api --paginate \
             "repos/$REPO/commits/$HEAD_SHA/check-runs?check_name=PRs%20into%20main%20must%20come%20from%20staging&app_id=$APP_ID&filter=all&per_page=100" \
             --jq ".check_runs[] | select(.external_id == \"$RUN_ID-$RUN_ATTEMPT\") | .id"); then
-            echo "::error::could not list this attempt's App checks (external_id $RUN_ID-$RUN_ATTEMPT); closing only the id the open step recorded"
-            found=""
+            # Pages already listed stay in $found: close those ids too, then fail the step.
+            echo "::error::could not list every page of this attempt's App checks (external_id $RUN_ID-$RUN_ATTEMPT); closing the ids found so far and the one the open step recorded"
             rc=1
           fi
           ids=$(printf '%s\n%s\n' "$CHECK_RUN_ID" "$found" | grep -E '^[0-9]+$' | sort -u)
