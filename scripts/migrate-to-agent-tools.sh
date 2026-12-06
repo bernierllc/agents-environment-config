@@ -26,6 +26,7 @@ CURSOR_DIR="$HOME/.cursor"
 # Timestamp for backups
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 BACKUP_DIR="$HOME/.agent-tools-backup-$TIMESTAMP"
+RECORDED=false  # true once this run writes a link to the backup manifest
 
 # Flags
 DRY_RUN=false
@@ -106,6 +107,7 @@ backup_symlink() {
     mkdir -p "$BACKUP_DIR"
     local target=$(readlink "$path")
     echo "$path -> $target" >> "$backup_target"
+    RECORDED=true
     echo -e "  ${GREEN}✓${NC} Recorded symlink: $path"
 }
 
@@ -236,10 +238,7 @@ fi
 # --- Step 3: Backup existing symlinks ---
 echo -e "\n${BLUE}Step 3: Recording existing symlinks for backup...${NC}\n"
 
-if [ "$DRY_RUN" = false ]; then
-    mkdir -p "$BACKUP_DIR"
-fi
-
+# backup_symlink creates $BACKUP_DIR only when there is a link to record
 # Record old symlinks
 for symlink in \
     "$CLAUDE_DIR/agents/agents-environment-config" \
@@ -251,7 +250,7 @@ for symlink in \
     fi
 done
 
-if [ "$DRY_RUN" = false ] && [ -f "$BACKUP_DIR/symlinks.txt" ]; then
+if [ "$RECORDED" = true ]; then
     echo -e "  ${GREEN}✓${NC} Symlink backup saved to: $BACKUP_DIR/symlinks.txt"
 fi
 
@@ -371,7 +370,11 @@ else
     fi
 
     echo ""
-    echo -e "Symlink backup: ${GREEN}$BACKUP_DIR/symlinks.txt${NC}"
+    if [ "$RECORDED" = true ]; then
+        echo -e "Symlink backup: ${GREEN}$BACKUP_DIR/symlinks.txt${NC}"
+    else
+        echo "Symlink backup: none (no old links to record; nothing to roll back)"
+    fi
     echo ""
     echo -e "${BLUE}What changed:${NC}"
     echo "  • Created ~/.agent-tools/ with repo symlinks"
@@ -383,8 +386,10 @@ else
     echo "  • ~/.claude/agents/, ~/.claude/skills/ - your agents/skills"
     echo "  • ~/.cursor/rules/, ~/.cursor/commands/ - your rules/commands"
     echo ""
-    echo -e "${BLUE}To rollback:${NC}"
-    echo "  ./scripts/rollback-agent-tools.sh $BACKUP_DIR"
+    if [ "$RECORDED" = true ]; then
+        echo -e "${BLUE}To rollback:${NC}"
+        echo "  ./scripts/rollback-agent-tools.sh $BACKUP_DIR"
+    fi
 fi
 
 echo ""

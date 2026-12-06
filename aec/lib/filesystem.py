@@ -3,6 +3,7 @@
 import os
 import platform
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from typing import Optional, Union
@@ -163,7 +164,7 @@ def is_symlink(path: Path) -> bool:
 
 
 def _is_junction(path: Path) -> bool:
-    """True for a Windows reparse point (junction), even one whose target is gone.
+    """True for a Windows junction, even one whose target is gone.
 
     lstat doesn't follow the link, so a junction left dangling by a moved
     checkout is still detected -- path.is_dir() would follow it and say no.
@@ -171,10 +172,21 @@ def _is_junction(path: Path) -> bool:
     if not IS_WINDOWS:
         return False
     try:
-        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+        st = os.lstat(path)
     except OSError:
         return False
-    return bool(attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+    return _is_mount_point(st)
+
+
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # stat only defines the tag constants on Windows
+
+
+def _is_mount_point(st: os.stat_result) -> bool:
+    """A junction is a reparse point tagged MOUNT_POINT; symlinks carry the same attribute
+    with tag SYMLINK, and must go through unlink, not rmdir."""
+    return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT) and (
+        getattr(st, "st_reparse_tag", 0) == IO_REPARSE_TAG_MOUNT_POINT
+    )
 
 
 def is_our_symlink(path: Path) -> bool:

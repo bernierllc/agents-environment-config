@@ -246,7 +246,7 @@ class TestSectionKeepsWarnings:
                 Console.info("fine")
         assert Console.CURSOR_UP in self._run(monkeypatch, body)
 
-    @pytest.mark.parametrize("emit", ["warning", "error"])
+    @pytest.mark.parametrize("emit", ["warning", "error", "notice"])
     def test_flagged_section_stays(self, monkeypatch, emit):
         def body():
             with Console.section("s", delay=0):

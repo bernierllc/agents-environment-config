@@ -128,7 +128,7 @@ def _cleanup_agents_catalog_link(
                 "Not removed automatically; if you did not make it, delete that link (only the link, not the catalog it points to)."
             )
         elif is_symlink(link_path):
-            Console.info(f"Left alone: {link_path} -> {get_symlink_target(link_path)} is not AEC's catalog link")
+            Console.notice(f"Left alone: {link_path} -> {get_symlink_target(link_path)} is not AEC's catalog link")
         return
     if dry_run:
         Console.info(f"Would remove legacy symlink: {link_path}")

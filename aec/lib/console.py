@@ -204,6 +204,12 @@ class Console:
         print(f"{prefix}{symbol} {msg}")
 
     @classmethod
+    def notice(cls, msg: str, indent: int = 2) -> None:
+        """An info line the user must see: keeps its section from collapsing."""
+        cls._section_flagged = True
+        cls.info(msg, indent)
+
+    @classmethod
     def info(cls, msg: str, indent: int = 2) -> None:
         """Print an info message with blue symbol."""
         prefix = " " * indent

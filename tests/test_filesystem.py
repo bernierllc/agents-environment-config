@@ -2,6 +2,7 @@
 
 import os
 import platform
+import stat
 from pathlib import Path
 
 import pytest
@@ -193,6 +194,48 @@ def test_junction_removed_without_cmd(monkeypatch, tmp_path):
     monkeypatch.setattr(filesystem.subprocess, "run", no_subprocess)
     assert filesystem.remove_symlink(junction) is True
     assert not junction.exists()
+
+
+IO_REPARSE_TAG_SYMLINK = 0xA000000C
+
+
+class _WinStat:
+    """A real lstat result with the Windows reparse fields added."""
+
+    def __init__(self, st, tag):
+        self._st, self.st_reparse_tag = st, tag
+        self.st_file_attributes = getattr(st, "st_file_attributes", 0) | stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+    def __getattr__(self, name):
+        return getattr(self._st, name)
+
+
+def test_windows_file_symlink_removed_by_unlink(monkeypatch, tmp_path):
+    """Windows sets the reparse-point attribute on file symlinks too; they are not junctions."""
+    from aec.lib import filesystem
+
+    source = tmp_path / "source.txt"
+    source.write_text("x")
+    link = tmp_path / "link.txt"
+    link.symlink_to(source)
+    real_lstat = os.lstat
+    monkeypatch.setattr(filesystem, "IS_WINDOWS", True)
+    monkeypatch.setattr(filesystem, "_forget_symlink", lambda p: None)
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **k: _WinStat(real_lstat(p, *a, **k), IO_REPARSE_TAG_SYMLINK))
+    assert filesystem._is_junction(link) is False
+    assert filesystem.remove_symlink(link) is True
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    assert not link.is_symlink() and source.exists()
+
+
+def test_mount_point_tag_is_junction():
+    from aec.lib import filesystem
+    from aec.lib.filesystem import _is_mount_point
+
+    st = os.lstat(".")
+    assert _is_mount_point(_WinStat(st, filesystem.IO_REPARSE_TAG_MOUNT_POINT)) is True
+    assert _is_mount_point(_WinStat(st, IO_REPARSE_TAG_SYMLINK)) is False
+    assert _is_mount_point(st) is False
 
 
 class TestResolveInstalledPath:

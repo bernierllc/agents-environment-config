@@ -55,3 +55,16 @@ def test_target_with_trailing_newline_is_not_aecs(tmp_path: Path, kind: str):
     result = _run(home)
     assert result.returncode == 0, result.stdout + result.stderr
     assert os.readlink(link) == target
+
+
+def test_rerun_with_nothing_to_record_advertises_no_rollback(tmp_path: Path):
+    home = _home(tmp_path)
+    (home / ".claude" / "skills" / "agents-environment-config").symlink_to(REPO / ".claude" / "skills")
+
+    first = _run(home)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert "rollback-agent-tools.sh" in first.stdout
+    second = _run(home)  # may land in the same second, so the same backup directory name
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert "rollback-agent-tools.sh" not in second.stdout
+    assert "nothing to roll back" in second.stdout
