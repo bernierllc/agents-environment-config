@@ -121,7 +121,7 @@ assert_dir_exists() {
 assert_not_exists() {
     local path="$1"
     local description="$2"
-    if [ ! -e "$path" ]; then
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then  # -L: a dangling symlink fails -e but still exists
         pass "$description does not exist (expected)"
     else
         fail "$description should not exist"

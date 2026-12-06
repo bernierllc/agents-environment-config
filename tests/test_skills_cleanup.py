@@ -167,6 +167,27 @@ class TestAgentsCatalogLinkCleanup:
         self._run(claude_skills, tools)
         assert os.readlink(link) == target
 
+    def test_keeps_dot_segment_spelling(self, temp_dir: Path):
+        claude_skills, claude_agents, tools = self._dirs(temp_dir)
+        link = claude_agents / "agents-environment-config"
+        target = str(tools / "agents") + "/./agents-environment-config"
+        os.symlink(target, link)
+        self._run(claude_skills, tools)
+        assert os.readlink(link) == target
+
+    def test_alias_to_checkout_catalog_is_reported_not_removed(self, temp_dir: Path, monkeypatch, capsys):
+        claude_skills, claude_agents, tools = self._dirs(temp_dir)
+        repo = temp_dir / "checkout"
+        (repo / ".claude" / "agents").mkdir(parents=True)
+        alias = temp_dir / "checkout-alias"
+        alias.symlink_to(repo)
+        monkeypatch.setattr("aec.commands.install.get_repo_root", lambda: repo)
+        link = claude_agents / "agents-environment-config"
+        os.symlink(str(alias / ".claude" / "agents"), link)
+        self._run(claude_skills, tools)
+        assert os.path.lexists(link)
+        assert "rm " in capsys.readouterr().out
+
     def test_keeps_aec_skills_target_in_agents_slot(self, temp_dir: Path):
         claude_skills, claude_agents, tools = self._dirs(temp_dir)
         (tools / "skills" / "agents-environment-config").mkdir()

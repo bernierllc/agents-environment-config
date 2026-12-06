@@ -1,6 +1,7 @@
 """Install command: aec install - Full setup of agents-environment-config."""
 
 import json
+import os
 import shlex
 from pathlib import Path
 from typing import Optional
@@ -61,24 +62,51 @@ def _update_submodules_from_config(repo_root: Path, dry_run: bool = False) -> No
                 Console.warning(f"{display}: {result}")
 
 
+def _aec_agents_catalog_targets(agent_tools_dir: Optional[Path] = None) -> set:
+    """The absolute targets AEC wrote at ~/.claude/agents/agents-environment-config."""
+    from ..lib import AGENT_TOOLS_DIR
+
+    expected = {str((agent_tools_dir or AGENT_TOOLS_DIR) / "agents" / "agents-environment-config")}
+    repo = get_repo_root()
+    if repo is not None:
+        expected.add(str(repo / ".claude" / "agents"))
+    return expected
+
+
 def is_aec_agents_catalog_link(link_path: Path, agent_tools_dir: Optional[Path] = None) -> bool:
     """True only for the link AEC itself made at ~/.claude/agents/agents-environment-config.
 
     AEC wrote that link with one of two absolute targets: ~/.agent-tools/agents/agents-environment-config
     (aec agent-tools setup, setup-agent-tools.sh, migrate-to-agent-tools.sh) or this checkout's
-    .claude/agents (the old direct layout). The target is compared as written, never resolved, so a
-    link spelled any other way is treated as the user's and left alone.
+    .claude/agents (the old direct layout). The raw link text is compared, never parsed into a Path
+    (which drops `./`) and never resolved, so a link spelled any other way is not removed automatically.
     """
-    from ..lib import AGENT_TOOLS_DIR, get_symlink_target, is_symlink
+    from ..lib import is_symlink
 
     if not is_symlink(link_path):
         return False
-    target = get_symlink_target(link_path)
-    expected = {str((agent_tools_dir or AGENT_TOOLS_DIR) / "agents" / "agents-environment-config")}
-    repo = get_repo_root()
-    if repo is not None:
-        expected.add(str(repo / ".claude" / "agents"))
-    return target is not None and str(target) in expected
+    try:
+        raw = os.readlink(link_path)
+    except OSError:
+        return False
+    if raw.startswith("\\\\?\\"):  # Windows junctions read back with the \\?\ prefix
+        raw = raw[4:]
+    return raw in _aec_agents_catalog_targets(agent_tools_dir)
+
+
+def resolves_to_aec_agents_catalog(link_path: Path, agent_tools_dir: Optional[Path] = None) -> bool:
+    """True when the link reaches AEC's agent catalog through another spelling.
+
+    The old shell installer wrote the checkout path as seen through `pwd`, so a checkout reached
+    through a symlinked directory left a link that is AEC's but does not match exactly. Such a link
+    still loads the whole catalog, so it is reported with the command to remove it, never deleted.
+    """
+    from ..lib import is_symlink
+
+    if not is_symlink(link_path) or not link_path.exists():
+        return False
+    real = os.path.realpath(link_path)
+    return any(os.path.realpath(t) == real for t in _aec_agents_catalog_targets(agent_tools_dir))
 
 
 def _cleanup_agents_catalog_link(
@@ -89,7 +117,12 @@ def _cleanup_agents_catalog_link(
 
     link_path = claude_agents_dir / "agents-environment-config"
     if not is_aec_agents_catalog_link(link_path, agent_tools_dir):
-        if is_symlink(link_path):
+        if resolves_to_aec_agents_catalog(link_path, agent_tools_dir):
+            Console.warning(
+                f"{link_path} -> {get_symlink_target(link_path)} reaches AEC's whole agent catalog through another path. "
+                f"Not removed automatically; if you did not make it, remove it with: rm {link_path}"
+            )
+        elif is_symlink(link_path):
             Console.info(f"Left alone: {link_path} -> {get_symlink_target(link_path)} is not AEC's catalog link")
         return
     if dry_run:
