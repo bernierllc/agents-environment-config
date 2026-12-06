@@ -68,3 +68,14 @@ def test_rerun_with_nothing_to_record_advertises_no_rollback(tmp_path: Path):
     assert second.returncode == 0, second.stdout + second.stderr
     assert "rollback-agent-tools.sh" not in second.stdout
     assert "nothing to roll back" in second.stdout
+    assert str(home / ".agent-tools-backup-") not in second.stdout  # no banner naming a backup that is never made
+
+
+@pytest.mark.parametrize("script", ["setup.sh", "setup-agent-tools.sh"])
+def test_claude_summary_line_prints_literally(script):
+    """The summary line runs as shell: backticks in it would execute, not print."""
+    line = next(l.strip() for l in (REPO / "scripts" / script).read_text().splitlines()
+                if "~/.claude/agents/, ~/.claude/skills/:" in l and l.strip().startswith("echo"))
+    out = subprocess.run(["bash", "-c", line], capture_output=True, text=True)
+    assert out.returncode == 0 and out.stderr == ""
+    assert "aec install agent <name> -g or aec install skill <name> -g" in out.stdout

@@ -157,7 +157,7 @@ echo ""
 echo -e "${BLUE}Agent-Specific Symlinks:${NC}"
 
 if is_claude_installed; then
-    echo "  ~/.claude/agents/, ~/.claude/skills/: setup links nothing here and leaves existing entries alone; install one at a time with `aec install agent <name>` or `aec install skill <name>`"
+    echo '  ~/.claude/agents/, ~/.claude/skills/: setup links nothing here and leaves existing entries alone; install one at a time with aec install agent <name> -g or aec install skill <name> -g'
 fi
 
 if is_cursor_installed; then

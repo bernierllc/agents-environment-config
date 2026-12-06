@@ -73,8 +73,7 @@ if [ "$DRY_RUN" = true ]; then
 fi
 
 echo -e "Repository: ${GREEN}$REPO_ROOT${NC}"
-echo -e "Target: ${GREEN}$AGENT_TOOLS_DIR${NC}"
-echo -e "Backup: ${GREEN}$BACKUP_DIR${NC}\n"
+echo -e "Target: ${GREEN}$AGENT_TOOLS_DIR${NC}\n"
 
 # --- Helper Functions ---
 
