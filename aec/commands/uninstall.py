@@ -237,15 +237,22 @@ def _remove_scope_hooks(item_type: str, name: str, scope: Scope) -> bool:
 
 
 def _purge_scope(item_type: str, name: str, plural: str, scope: Scope,
-                 manifest: dict) -> None:
-    """Remove the item dir, its hooks, and its manifest entry for one scope."""
+                 manifest: dict) -> bool:
+    """Remove one scope's hooks, item dir and manifest entry; True if any existed.
+
+    Every part is idempotent, so re-running after a failure (or after the files
+    are already gone) finishes what is left, whatever the scope's state.
+    """
     target_dir = getattr(scope, f"{plural}_dir")
     item_path = resolve_installed_path(target_dir, name)
-    if item_path.exists():
-        _remove_scope_hooks(item_type, name, scope)
+    had_files = item_path.exists()
+    had_hooks = _remove_scope_hooks(item_type, name, scope)
+    if had_files:
         remove_installed_item(item_path)
     scope_key = "global" if scope.is_global else str(scope.repo_path.resolve())
+    recorded = name in get_installed(manifest, scope_key, plural)
     remove_install(manifest, scope_key, plural, name)
+    return had_files or had_hooks or recorded
 
 
 def run_uninstall(
@@ -307,24 +314,7 @@ def run_uninstall(
     target_dir = getattr(scope, f"{plural}_dir")
     item_path = resolve_installed_path(target_dir, name)
 
-    if not item_path.exists():
-        # Its files may be gone while its hooks are still wired.
-        hooks_removed = _remove_scope_hooks(item_type, name, scope)
-        # Drop the install record too, or a same-version apply would skip the absent item.
-        mp = _manifest_path()
-        manifest = load_manifest(mp)
-        scope_key = "global" if scope.is_global else str(scope.repo_path.resolve())
-        recorded = name in get_installed(manifest, scope_key, plural)
-        if recorded:
-            remove_install(manifest, scope_key, plural, name)
-            save_manifest(manifest, mp)
-            remove_item_install(item_type, name)
-        if hooks_removed or recorded:
-            Console.success(f"{name}: files were already gone; removed its recorded hooks and install record")
-        else:
-            Console.warning(f"{item_type.title()} not found: {name}")
-        return
-
+    files_present = item_path.exists()
     mp = _manifest_path()
     manifest = load_manifest(mp)
 
@@ -335,29 +325,40 @@ def run_uninstall(
             selected_repos = resolve_repos_flag(repos, candidates)
         elif candidates:
             selected_repos = _prompt_repo_selection(item_type, name, candidates)
-        elif not _confirm(
+        elif files_present and not _confirm(
             item_prompt_id(UNINSTALL_SCOPE_GLOBAL_PREFIX, name),
             f"  Remove {name} from global? [y/N]: ",
         ):
             Console.info("Skipped.")
             return
-    elif not yes and not _confirm(
+    elif files_present and not yes and not _confirm(
         item_prompt_id(UNINSTALL_SCOPE_REPO_PREFIX, name),
         f"  Remove {name} from {scope.repo_path}? [y/N]: ",
     ):
         Console.info("Skipped.")
         return
 
+    # Each scope is purged on its own state: repos are processed even when the
+    # global files are already gone, so a re-run after a partial failure resumes.
+    removed = False
     try:
-        _purge_scope(item_type, name, plural, scope, manifest)
+        removed = _purge_scope(item_type, name, plural, scope, manifest)
         for repo in selected_repos:
-            _purge_scope(item_type, name, plural, Scope(False, Path(repo)), manifest)
-            Console.success(f"Uninstalled {name} from {repo}")
+            if _purge_scope(item_type, name, plural, Scope(False, Path(repo)), manifest):
+                removed = True
+                Console.success(f"Uninstalled {name} from {repo}")
     finally:
         # Persist what was purged even if a later scope's hook removal stopped us.
         save_manifest(manifest, mp)
 
+    if not removed:
+        Console.warning(f"{item_type.title()} not found: {name}")
+        return
+
     # Dual-write to per-type installed file (best-effort during transition)
     remove_item_install(item_type, name)
 
-    Console.success(f"Uninstalled {name}")
+    if files_present:
+        Console.success(f"Uninstalled {name}")
+    else:
+        Console.success(f"{name}: files were already gone; removed its recorded hooks and install record")

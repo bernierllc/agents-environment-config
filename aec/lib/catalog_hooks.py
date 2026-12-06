@@ -76,9 +76,9 @@ def refresh(repo: Path, allow_custom_check: bool = False, dry_run: bool = False,
 
     Items that left the catalog, or dropped their hooks.json, are unwired. Consent to custom checks given at
     install is kept. Re-wiring goes through ``install_item_hooks``, which
-    renders the new hooks before retracting the old ones and restores the
-    configs if any write fails, so a failed refresh leaves the previous hooks
-    working; one item's failure never stops the rest. Returns one line per change
+    renders the new hooks before touching any config (a render failure keeps the
+    previous hooks) and records its state before writing, so a write that fails
+    part-way is finished by re-running; one item's failure never stops the rest. Returns one line per change
     (made, or pending when ``dry_run``).
     """
     changes: list[str] = []
@@ -87,7 +87,7 @@ def refresh(repo: Path, allow_custom_check: bool = False, dry_run: bool = False,
         try:
             line = _refresh_one(repo, item_type, name, allow_custom_check, dry_run, assume_yes)
         except Exception as e:  # noqa: BLE001 — one item never blocks the rest
-            line = f"{name}: not refreshed, previous hooks kept: {e}"
+            line = f"{name}: not refreshed: {e} (re-run to finish; `aec hooks verify --repair` converges)"
         if line:
             changes.append(line)
     return changes

@@ -65,9 +65,12 @@ class TestRemoveFromConfig:
         result = _remove_from_claude(existing, "PostToolUse", fp_a)
         assert result["hooks"]["PostToolUse"] == [{"matcher": "B"}]
 
-    def test_remove_empty_array_cleans_up_key(self):
-        from aec.lib.hooks.installer import _remove_from_claude
-        existing = {"hooks": {"PostToolUse": [{"matcher": "A"}]}}
+    def test_remove_keeps_the_emptied_list_until_it_is_pruned_as_created(self):
+        from aec.lib.hooks.installer import _prune_empty_events, _remove_from_claude
+        existing = {"hooks": {"PostToolUse": [{"matcher": "A"}], "Stop": []}}
         fp_a = fingerprint_hook({"matcher": "A"})
         result = _remove_from_claude(existing, "PostToolUse", fp_a)
-        assert "PostToolUse" not in result.get("hooks", {})
+        assert result["hooks"]["PostToolUse"] == []
+        _prune_empty_events(result, {"PostToolUse"})
+        assert "PostToolUse" not in result["hooks"]
+        assert result["hooks"]["Stop"] == []  # not created by the item

@@ -331,16 +331,143 @@ def test_reinstall_leaves_unrelated_empty_event_lists_alone(home, tmp_path):
     assert _settings(home)["hooks"]["Stop"] == []
 
 
-def test_failed_install_keeps_a_dangling_settings_symlink(home, tmp_path):
-    from aec.lib.hooks.installer import _restore_configs
-
+def test_failed_agent_write_leaves_state_covering_the_live_hooks(home, tmp_path):
+    """Claude's settings (a dangling link) get written, then Gemini's write fails:
+    no rollback, the state still records the live hook, and a re-run converges."""
     target = tmp_path / "dotfiles" / "settings.json"  # does not exist yet
     target.parent.mkdir()
     link = home / ".claude" / "settings.json"
     link.symlink_to(target)
-    target.write_text("{}")  # a failed install wrote through the link
-    _restore_configs({link: None})
-    assert link.is_symlink() and not target.exists()
+    gemini = home / ".gemini"
+    gemini.mkdir()
+    (gemini / "settings.json").write_text("{}")
+    gemini.chmod(0o555)  # the atomic replace cannot create its tmp file
+    src = _make_skill(tmp_path / "src")
+    try:
+        with pytest.raises(OSError):
+            _install(src, home)
+    finally:
+        gemini.chmod(0o755)
+    assert link.is_symlink()
+    assert "SessionStart" in json.loads(target.read_text())["hooks"]
+    recorded = load_state(home, "skill", NAME).hooks_installed
+    assert any(h["agent"] == "claude" for h in recorded)
+
+    _install(src, home)  # the same command finishes the job
+    assert len(_commands(home)) == 1
+    assert "SessionStart" in json.loads((gemini / "settings.json").read_text())["hooks"]
+
+
+def test_uninstall_after_a_failed_write_removes_the_live_hook(home, tmp_path):
+    target = tmp_path / "dotfiles" / "settings.json"
+    target.parent.mkdir()
+    link = home / ".claude" / "settings.json"
+    link.symlink_to(target)
+    gemini = home / ".gemini"
+    gemini.mkdir()
+    gemini.chmod(0o555)
+    try:
+        with pytest.raises(OSError):
+            _install(_make_skill(tmp_path / "src"), home)
+    finally:
+        gemini.chmod(0o755)
+    run_uninstall("skill", NAME, global_flag=True, yes=True)
+    assert link.is_symlink()
+    assert "hooks" not in json.loads(target.read_text())
+    assert not (home / ".aec" / "installed-hooks" / f"skill.{NAME}.json").exists()
+
+
+def test_uninstall_prunes_only_the_event_list_it_created(home, tmp_path):
+    src = _make_skill(tmp_path / "src")
+    _install(src, home)
+    run_uninstall("skill", NAME, global_flag=True, yes=True)
+    assert "hooks" not in _settings(home)  # this item created SessionStart
+
+    (home / ".claude" / "settings.json").write_text(json.dumps({"hooks": {"SessionStart": []}}))
+    _install(src, home)
+    run_uninstall("skill", NAME, global_flag=True, yes=True)
+    assert _settings(home)["hooks"]["SessionStart"] == []  # the user's own empty list
+
+
+def test_migration_keeps_repo_copies_when_the_global_hook_cannot_be_wired(home, tmp_path, monkeypatch):
+    from aec.lib.global_install_prompt import migrate_item_to_global
+    from aec.lib.manifest_v2 import get_installed, load_manifest, record_install, save_manifest
+
+    repo = tmp_path / "repo"
+    (repo / ".claude" / "skills").mkdir(parents=True)
+    dst = repo / ".claude" / "skills" / NAME
+    _install_single_item(
+        item_type="skill", plural="skills", name=NAME, src=_make_skill(tmp_path / "r", scope="repo"),
+        dst=dst, target_dir=dst.parent, scope_key=str(repo),
+        manifest_file=home / "manifest.json", item_info={"version": "1.0.0"}, yes=True,
+    )
+    mp = home / "manifest.json"
+    manifest = load_manifest(mp)
+    record_install(manifest, str(repo), "skills", NAME, "1.0.0", "h")
+    save_manifest(manifest, mp)
+
+    def boom(**_):
+        raise OSError("settings.json is read-only")
+
+    monkeypatch.setattr("aec.lib.global_install_prompt.sync_item_hooks", boom)
+    with pytest.raises(OSError):
+        migrate_item_to_global(
+            item_type="skill", plural="skills", name=NAME, item_info={"version": "1.0.0"},
+            src=_make_skill(tmp_path / "u"), manifest=load_manifest(mp), manifest_path=mp,
+        )
+    after = load_manifest(mp)
+    assert NAME in get_installed(after, str(repo), "skills")
+    assert NAME not in get_installed(after, "global", "skills")
+    assert dst.exists()
+    assert load_state(repo, "skill", NAME).hooks_installed
+
+
+def test_rerun_of_global_uninstall_with_repos_all_resumes_after_a_partial_failure(home, tmp_path):
+    import shutil
+
+    from aec.commands.uninstall import _manifest_path
+    from aec.lib.manifest_v2 import get_installed, load_manifest, record_install, save_manifest
+
+    gdst = _install(_make_skill(tmp_path / "src"), home)
+    repo = tmp_path / "repo"
+    (repo / ".claude" / "skills").mkdir(parents=True)
+    rdst = repo / ".claude" / "skills" / NAME
+    _install_single_item(
+        item_type="skill", plural="skills", name=NAME, src=_make_skill(tmp_path / "r", scope="repo"),
+        dst=rdst, target_dir=rdst.parent, scope_key=str(repo),
+        manifest_file=home / "manifest.json", item_info={"version": "1.0.0"}, yes=True,
+    )
+    mp = _manifest_path()
+    manifest = load_manifest(mp)
+    record_install(manifest, "global", "skills", NAME, "1.0.0", "h")
+    record_install(manifest, str(repo), "skills", NAME, "1.0.0", "h")
+    save_manifest(manifest, mp)
+
+    shutil.rmtree(gdst)  # the first run got as far as the global files, then stopped
+    run_uninstall("skill", NAME, global_flag=True, yes=True, repos="all")
+
+    assert not rdst.exists()
+    assert not (repo / ".aec" / "installed-hooks" / f"skill.{NAME}.json").exists()
+    assert get_installed(load_manifest(mp), str(repo), "skills") == {}
+
+
+def test_a_repo_install_never_writes_through_a_settings_symlink_to_user_settings(home, tmp_path):
+    user_settings = home / ".claude" / "settings.json"
+    user_settings.write_text(json.dumps({"theme": "dark"}))
+    before = user_settings.read_text()
+    repo = tmp_path / "repo"
+    (repo / ".claude" / "skills").mkdir(parents=True)
+    (repo / ".claude" / "settings.json").symlink_to(user_settings)
+    dst = repo / ".claude" / "skills" / NAME
+    _install_single_item(
+        item_type="skill", plural="skills", name=NAME, src=_make_skill(tmp_path / "r", scope="repo"),
+        dst=dst, target_dir=dst.parent, scope_key=str(repo),
+        manifest_file=home / "manifest.json", item_info={"version": "1.0.0"}, yes=True,
+    )
+    assert user_settings.read_text() == before
+    repo_settings = repo / ".claude" / "settings.json"
+    assert not repo_settings.is_symlink()
+    assert "SessionStart" in json.loads(repo_settings.read_text())["hooks"]
 
 
 def test_verify_flags_hooks_whose_manifest_scope_changed(home, tmp_path):

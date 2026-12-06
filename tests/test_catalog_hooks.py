@@ -104,7 +104,7 @@ def test_failed_refresh_keeps_previous_hooks(catalog):
     _skill(catalog, "1.1.0", hooks_version="9.9.9")  # hooks.json fails validation
 
     [line] = catalog_hooks.refresh(catalog)
-    assert "not refreshed, previous hooks kept" in line
+    assert "not refreshed" in line
     assert load_state(catalog, "skill", "my-skill").hooks_installed
     assert "my-skill" in (catalog / ".claude" / "settings.json").read_text()
 
@@ -119,24 +119,28 @@ def test_refresh_with_missing_script_keeps_previous_hooks(catalog):
     (skill / "scripts" / "guard.py").unlink()  # valid hooks.json, fails at render
 
     [line] = catalog_hooks.refresh(catalog)
-    assert "not refreshed, previous hooks kept" in line
+    assert "not refreshed" in line
     assert (catalog / ".claude" / "settings.json").read_text() == before
 
 
-def test_refresh_write_failure_restores_every_agent(catalog):
+def test_refresh_write_failure_keeps_state_covering_what_is_wired(catalog):
     from aec.lib import catalog_hooks
     from aec.lib.hooks import installer
+    from aec.lib.hooks.state import load_state
 
     catalog_hooks.wire(catalog, "skill", "my-skill", assume_yes=True)
-    settings = catalog / ".claude" / "settings.json"
-    before = settings.read_text()
+    before = load_state(catalog, "skill", "my-skill").hooks_installed
     _skill(catalog, "1.1.0")
 
-    # Retraction has already rewritten settings.json when the install write fails.
-    with patch.object(installer, "_install_claude", side_effect=OSError("disk full")):
+    with patch.object(installer, "atomic_write_json", side_effect=OSError("disk full")):
         [line] = catalog_hooks.refresh(catalog)
-    assert "not refreshed, previous hooks kept" in line
-    assert settings.read_text() == before
+    assert "not refreshed" in line
+    # No rollback: the record still lists every entry that may be live.
+    assert all(h in load_state(catalog, "skill", "my-skill").hooks_installed for h in before)
+
+    [done] = catalog_hooks.refresh(catalog)  # the re-run finishes it
+    assert "not refreshed" not in done
+    assert load_state(catalog, "skill", "my-skill").item_version == "1.1.0"
 
 
 def test_wire_unwires_when_item_no_longer_ships_hooks(catalog):
@@ -166,7 +170,7 @@ def test_wire_wires_nothing_for_a_user_scope_manifest(catalog):
     assert not (catalog / ".claude" / "settings.json").exists()
 
 
-def test_refresh_state_write_failure_restores_configs(catalog):
+def test_refresh_state_write_failure_writes_no_config(catalog):
     from aec.lib import catalog_hooks
     from aec.lib.hooks import installer
 
@@ -180,7 +184,7 @@ def test_refresh_state_write_failure_restores_configs(catalog):
 
     with patch.object(installer.hook_state, "save_state", side_effect=OSError("read-only")):
         [line] = catalog_hooks.refresh(catalog)
-    assert "not refreshed, previous hooks kept" in line
+    assert "not refreshed" in line
     assert settings.read_text() == before
 
 
@@ -206,37 +210,22 @@ def test_refresh_isolates_one_items_failure(catalog):
     assert load_state(catalog, "skill", "my-skill").item_version == "1.1.0"
 
 
-def test_failed_unwire_restores_hooks_and_state(catalog):
+def test_failed_unwire_keeps_state_and_a_rerun_finishes(catalog):
     from aec.lib import catalog_hooks
     from aec.lib.hooks import installer
     from aec.lib.hooks.state import load_state
 
     catalog_hooks.wire(catalog, "skill", "my-skill", assume_yes=True)
     settings = catalog / ".claude" / "settings.json"
-    before = settings.read_text()
     shutil.rmtree(catalog / ".claude" / "skills" / "my-skill")  # left the catalog
 
     with patch.object(installer.hook_state, "remove_state", side_effect=OSError("busy")):
         [line] = catalog_hooks.refresh(catalog)
     assert "not refreshed" in line
-    assert settings.read_text() == before
-    assert load_state(catalog, "skill", "my-skill").hooks_installed
+    assert load_state(catalog, "skill", "my-skill").hooks_installed  # removal is re-runnable
 
-
-def test_rollback_leaves_a_directory_in_the_way_alone(catalog):
-    from aec.lib.hooks import installer
-
-    blocker = catalog / ".gemini" / "settings.json"
-    blocker.mkdir(parents=True)
-    settings = catalog / ".claude" / "settings.json"
-    settings.parent.mkdir(parents=True, exist_ok=True)
-    settings.write_text("{}")
-
-    snap = installer._snapshot_configs(catalog, [], [])
-    settings.write_text('{"changed": true}')
-    installer._restore_configs(snap)
-    assert settings.read_text() == "{}"
-    assert blocker.is_dir()
+    assert catalog_hooks.refresh(catalog) == ["my-skill: removed from catalog, hooks unwired"]
+    assert "my-skill" not in settings.read_text()
 
 
 def test_refresh_unwires_when_hooks_json_goes_without_a_version_bump(catalog):

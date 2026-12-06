@@ -40,6 +40,31 @@ user's home, and one new manifest field selects it.
 - Org: an org `skills` item that names the skill already installs it through `_install_single_item`; the global
   scope now wires its user-scope hooks, covered by an apply test against a temp HOME.
 
+## Failure model: state first, no rollback (design reset, round 3)
+
+Rounds 1 to 3 kept finding holes in snapshot/restore rollback (a restore that deletes a link target, a state
+write that fails after the settings were restored, empty lists pruned that the item never emptied). Rollback is
+removed. The model is: record intent, then act, and make every operation re-runnable over the record.
+
+1. **State first.** `install_item_hooks` computes every agent file's final content in memory, saves the item's
+   state as a superset (old records plus the new ones, `created_event_lists`, the old version and file hash),
+   then writes each settings file, then saves the exact state with the new version. A write that fails part-way
+   raises and leaves the state covering whatever is live. The old version stays in the superset save, so the next
+   install, upgrade or refresh sees the item as out of date and redoes it.
+2. **Idempotent removal and repair.** `remove_item_hooks` works only from the recorded state: entries already
+   gone are skipped, it writes a file only when its content changes, and it deletes the state last. Re-running the
+   same uninstall, `aec hooks verify --repair` or install converges. There is no partial state to roll back.
+3. **Prune only what this item created.** State records `created_event_lists` (`<agent>/<event>`) for each event
+   list the install created. Only those are removed once empty. An empty list the user owns is never touched.
+4. **Migration order.** `migrate_item_to_global` places the global copy, wires its hooks (a failure raises and keeps
+   the repo copies and records), removes each repo's hooks, copy and record, then records the global install.
+5. **Uninstall resumes.** `_purge_scope` removes a scope's hooks, files and record independently and idempotently.
+   `aec uninstall <type> <name> -g --yes --repos all` processes the selected repos even when the global files are
+   already gone, so the same command resumes after a partial failure.
+6. **Symlinks.** User scope follows a symlinked `settings.json` (dotfiles) and keeps the link
+   (`follow_symlinks=True`). Repo scope never does: a repo file linked to user settings is replaced by a real file
+   in the repo (`atomic_write_*` defaults to `follow_symlinks=False`).
+
 ## Steps
 
 1. Schema, validator, dormant count (tests).

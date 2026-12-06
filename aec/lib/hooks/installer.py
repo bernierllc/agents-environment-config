@@ -8,7 +8,6 @@ I/O so they can be tested in isolation — this file grows across Tasks 9a-9g.
 from __future__ import annotations
 
 import json
-import os
 import re
 import shlex
 from pathlib import Path
@@ -314,23 +313,17 @@ def _merge_cursor_entries(config: dict, entries: List[dict]) -> dict:
     return cfg
 
 
-def _remove_from_claude(
-    config: dict, event_key: str, fingerprint: str, *, prune: bool = True
-) -> dict:
-    """Drop one entry. `prune=False` keeps an emptied event list in place so a
-    reinstall that re-adds to it doesn't move the key to the end of the file."""
+def _remove_from_claude(config: dict, event_key: str, fingerprint: str) -> dict:
+    """Drop one entry; an emptied event list stays (see `_prune_created_events`)."""
     settings = dict(config) if config else {}
     hooks = settings.get("hooks", {})
-    if event_key not in hooks:
-        return settings
-    hooks[event_key] = [e for e in hooks[event_key] if fingerprint_hook(e) != fingerprint]
-    if prune:
-        _prune_empty_events(settings, {event_key})
+    if event_key in hooks:
+        hooks[event_key] = [e for e in hooks[event_key] if fingerprint_hook(e) != fingerprint]
     return settings
 
 
 def _prune_empty_events(settings: dict, only: "frozenset | set") -> None:
-    """Drop the emptied event lists named in `only`; other empty lists are not ours."""
+    """Drop the empty event lists named in `only`; other empty lists are not ours."""
     hooks = settings.get("hooks", {})
     for key in [k for k, v in hooks.items() if not v and k in only]:
         del hooks[key]
@@ -338,12 +331,86 @@ def _prune_empty_events(settings: dict, only: "frozenset | set") -> None:
         settings.pop("hooks")
 
 
-def _remove_from_gemini(config: dict, event_key: str, fingerprint: str, **kw) -> dict:
-    return _remove_from_claude(config, event_key, fingerprint, **kw)
+def _remove_from_gemini(config: dict, event_key: str, fingerprint: str) -> dict:
+    return _remove_from_claude(config, event_key, fingerprint)
 
 
-def _remove_from_cursor(config: dict, event_key: str, fingerprint: str, **kw) -> dict:
-    return _remove_from_claude(config, event_key, fingerprint, **kw)
+def _remove_from_cursor(config: dict, event_key: str, fingerprint: str) -> dict:
+    return _remove_from_claude(config, event_key, fingerprint)
+
+
+# Agents whose hooks live in one JSON settings file under the config root.
+_SETTINGS_REL = {
+    "claude": ".claude/settings.json",
+    "gemini": ".gemini/settings.json",
+    "cursor": ".cursor/hooks.json",
+}
+_MERGE = {
+    "claude": _merge_claude_entries,
+    "gemini": _merge_gemini_entries,
+    "cursor": _merge_cursor_entries,
+}
+
+
+def _read_config(path: Path) -> dict:
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def _event_of(installed: dict) -> str:
+    return installed["target_json_pointer"].split("/")[2]
+
+
+def _co_owned(repo_root: Path, item_type: str, item_key: str) -> set:
+    """(agent, event, fingerprint) other items record: settings entries dedupe
+    on merge, so two items that render one payload share a single entry."""
+    return {
+        (h["agent"], _event_of(h), h["content_fingerprint"])
+        for other in hook_state.list_installed_items(repo_root)
+        if other != (item_type, item_key)
+        for h in hook_state.load_state(
+            repo_root, item_type=other[0], item_key=other[1]
+        ).hooks_installed
+    }
+
+
+def _record(entry: dict, agent: str, item_version: str, updated: dict) -> dict:
+    fp = fingerprint_hook(entry["payload"])
+    arr = updated.get("hooks", {}).get(entry["event_key"], [])
+    idx = next((i for i, e in enumerate(arr) if fingerprint_hook(e) == fp), -1)
+    return {
+        "hook_id": entry["source_hook_id"],
+        "agent": agent,
+        "target_json_pointer": f"/hooks/{entry['event_key']}/{idx}",
+        "content_fingerprint": fp,
+        "version": item_version,
+    }
+
+
+def _plan_settings(
+    repo_root: Path, agent: str, entries: List[dict], retire: List[dict],
+    created: set, item_version: str,
+):
+    """The final config of one agent file, computed in memory with no write.
+
+    Retires `retire` (recorded entries no longer wanted), merges `entries`, and
+    drops only the empty event lists this item created (`created` holds
+    "<agent>/<event>"). Returns (path, config, records, created').
+    """
+    path = repo_root / _SETTINGS_REL[agent]
+    config = _read_config(path)
+    for r in retire:
+        config = _remove_from_claude(config, _event_of(r), r["content_fingerprint"])
+    present = config.get("hooks", {})
+    created = set(created) | {
+        f"{agent}/{e['event_key']}" for e in entries if e["event_key"] not in present
+    }
+    config = _MERGE[agent](config, entries)
+    mine = {c.split("/", 1)[1] for c in created if c.startswith(f"{agent}/")}
+    _prune_empty_events(config, mine)
+    records = [_record(e, agent, item_version, config) for e in entries]
+    still = {c for c in created
+             if c.split("/", 1)[0] != agent or c.split("/", 1)[1] in config.get("hooks", {})}
+    return path, config, records, still
 
 
 def install_item_hooks(
@@ -358,9 +425,11 @@ def install_item_hooks(
     configure: bool = False,
     assume_yes: bool = False,
 ) -> None:
-    """End-to-end install: load → validate → translate → merge → record state.
+    """End-to-end install: load → validate → translate → record state → write.
 
-    Only `claude` is handled in this slice; other agents land in later tasks.
+    State goes first: it lists everything the writes below may leave behind, so
+    a write that fails part-way leaves hooks the record still covers. Re-running
+    the install, `verify --repair` or an uninstall converges from there.
     """
     hooks_json = item_dir / "hooks.json"
     if not hooks_json.exists():
@@ -434,192 +503,105 @@ def install_item_hooks(
             user_scope=user_scope)
         rendered.append((agent, translate_to_agent(filtered, agent, resolved_commands=resolved)))
 
-    # Retract whatever the previous install of this item put in the agent config
-    # files before merging the new payloads. The merge only dedupes on an exact
-    # content fingerprint, so without this a hook whose command changed (a
-    # version bump in an argument, say) leaves the old entry behind AND appends
-    # the new one — and the stale copy keeps firing.
-    snapshot = _snapshot_configs(repo_root, st.hooks_installed, rendered)
-    touched_events = {h["target_json_pointer"].split("/")[2] for h in st.hooks_installed}
-    touched_events |= {e["event_key"] for _, entries in rendered for e in entries}
-    try:
-        keep = frozenset(
-            (agent, e["event_key"], fingerprint_hook(e["payload"]))
-            for agent, entries in rendered if agent != "git" for e in entries
-        )
-        _remove_recorded_hooks(
-            repo_root, st.hooks_installed, item_type=item_type, item_key=item_key,
-            keep=keep, prune=False,
-        )
-        _install_rendered(
-            repo_root, rendered, st, skipped, item_type, item_key, item_version,
-            agents, hooks_json, allow_custom_check,
-        )
-        st.source_scope = "user" if user_scope else "repo"
-        _prune_agent_configs(repo_root, touched_events)
-        hook_state.save_state(repo_root, st)
-    except Exception:
-        # All or nothing: a config or state write that fails part-way must not
-        # leave earlier agents retracted, or hooks live that state doesn't record.
-        _restore_configs(snapshot)
-        raise
-
-
-def _prune_agent_configs(repo_root: Path, events: "set | frozenset") -> None:
-    """Drop the event lists this item's reinstall left empty (see `_remove_recorded_hooks`).
-
-    `events` are the event keys the item's old or new hooks live under; an
-    empty list anywhere else belongs to the user and is left as it is.
-    """
-    for rel in (".claude/settings.json", ".gemini/settings.json", ".cursor/hooks.json"):
-        path = repo_root / rel
-        if not path.is_file():
+    # Retract what the previous install put in the config files before merging
+    # the new payloads: the merge dedupes on an exact fingerprint only, so a
+    # hook whose command changed would otherwise keep its old entry firing.
+    # An unchanged hook (same agent, event, fingerprint) keeps its place.
+    prior = list(st.hooks_installed)
+    co_owned = _co_owned(repo_root, item_type, item_key)
+    keep = {
+        (agent, e["event_key"], fingerprint_hook(e["payload"]))
+        for agent, entries in rendered if agent != "git" for e in entries
+    }
+    retire = [h for h in prior if h["agent"] != "git"
+              and (h["agent"], _event_of(h), h["content_fingerprint"]) not in co_owned
+              and (h["agent"], _event_of(h), h["content_fingerprint"]) not in keep]
+    by_agent = dict(rendered)
+    created = set(st.created_event_lists)
+    plans = []
+    records: List[dict] = []
+    for agent in _SETTINGS_REL:
+        if agent not in by_agent and not any(h["agent"] == agent for h in retire):
             continue
-        config = json.loads(path.read_text())
-        if any(not v and k in events for k, v in config.get("hooks", {}).items()):
-            _prune_empty_events(config, events)
-            atomic_write_json(path, config)
+        path, config, recs, created = _plan_settings(
+            repo_root, agent, by_agent.get(agent, []),
+            [h for h in retire if h["agent"] == agent], created, item_version)
+        plans.append((path, config))
+        records += recs
+    git_entries = by_agent.get("git", [])
+    for entry in git_entries:
+        command = entry["payload"]["command"]
+        records.append({
+            "hook_id": entry["source_hook_id"],
+            "agent": "git",
+            "target_json_pointer": f"/git/{entry['event_key']}/{entry['source_hook_id']}",
+            "content_fingerprint": fingerprint_hook(
+                {"command": command, "hook_name": entry["event_key"]}),
+            "version": item_version,
+        })
 
-
-def _install_rendered(
-    repo_root, rendered, st, skipped, item_type, item_key, item_version,
-    agents, hooks_json, allow_custom_check,
-) -> None:
-    st.item_version = item_version
-    st.hooks_file_hash = fingerprint_hook(json.loads(hooks_json.read_text()))
     st.agents_targeted = list(agents)
-    st.hooks_installed = []
     st.hooks_skipped = skipped
+    st.source_scope = "user" if user_scope else "repo"
     if allow_custom_check:
         st.allow_custom_check = True
+    st.created_event_lists = sorted(created | set(st.created_event_lists))
+    # Superset first: the old records stay until their retraction is written.
+    # The version and file hash stay old too, so an interrupted install still
+    # reads as out of date and the next run redoes it.
+    st.hooks_installed = prior + [r for r in records if r not in prior]
+    hook_state.save_state(repo_root, st)
 
-    for agent, entries in rendered:
-        if agent == "claude":
-            _install_claude(repo_root, entries, st, item_version)
-        elif agent == "gemini":
-            _install_gemini(repo_root, entries, st, item_version)
-        elif agent == "cursor":
-            _install_cursor(repo_root, entries, st, item_version)
-        else:
-            _install_git(repo_root, entries, st, item_type, item_key, item_version)
+    for path, config in plans:
+        atomic_write_json(path, config, follow_symlinks=user_scope)
+    for h in prior:
+        if h["agent"] == "git":
+            _remove_git(repo_root, _event_of(h), h, item_type, item_key)
+    if git_entries:
+        _write_git(repo_root, git_entries, item_type, item_key, item_version)
 
-
-def _snapshot_configs(repo_root: Path, hooks_installed: List[dict], rendered: List) -> dict:
-    """Bytes and mode of every config file a (re)install may touch; None if absent.
-
-    A path that exists but is not a file (a directory in the way) is left out:
-    writes there fail before touching it, and restoring must not remove it.
-    """
-    paths = {repo_root / ".claude/settings.json", repo_root / ".gemini/settings.json",
-             repo_root / ".cursor/hooks.json"}
-    git_events = {h["target_json_pointer"].split("/")[2]
-                  for h in hooks_installed if h["agent"] == "git"}
-    git_events |= {e["event_key"] for agent, entries in rendered if agent == "git" for e in entries}
-    if git_events:
-        hooks_dir = resolve_hooks_dir(repo_root).hooks_dir
-        paths |= {hooks_dir / ev for ev in git_events}
-    return {p: (p.read_bytes(), p.stat().st_mode) if p.is_file() else None
-            for p in paths if p.is_file() or not p.exists()}
-
-
-def _restore_configs(snapshot: dict) -> None:
-    for path, saved in snapshot.items():
-        if saved is None:
-            # Remove the file a symlinked config resolves to, never the link.
-            Path(os.path.realpath(path)).unlink(missing_ok=True)
-        else:
-            path.write_bytes(saved[0])
-            os.chmod(path, saved[1])
-
-
-def _remove_recorded_hooks(
-    repo_root: Path, hooks_installed: List[dict], *, item_type: str, item_key: str,
-    keep: frozenset = frozenset(), prune: bool = True,
-) -> None:
-    """Delete every hook payload recorded in state from its agent config file.
-
-    `keep` holds (agent, event_key, fingerprint) triples a reinstall is about to
-    write again: they are left untouched, so an unchanged hook keeps its place
-    in the file and a reinstall with no change writes no diff. `prune=False`
-    leaves emptied event lists for the caller to prune once it has re-added.
-
-    Settings entries are deduped by fingerprint on merge, so two items that
-    render the same payload share one entry; it stays while another item's
-    state still records it. Git blocks are keyed per item and never shared.
-    """
-    co_owned = {
-        (h["agent"], h["target_json_pointer"].split("/")[2],
-         h["content_fingerprint"])
-        for other in hook_state.list_installed_items(repo_root)
-        if other != (item_type, item_key)
-        for h in hook_state.load_state(
-            repo_root, item_type=other[0], item_key=other[1]
-        ).hooks_installed
-    }
-    for installed in hooks_installed:
-        agent = installed["agent"]
-        event_key = installed["target_json_pointer"].split("/")[2]
-        fp = installed["content_fingerprint"]
-        if agent != "git" and ((agent, event_key, fp) in co_owned
-                               or (agent, event_key, fp) in keep):
-            continue
-        if agent == "claude":
-            _remove_claude(repo_root, event_key, fp, prune=prune)
-        elif agent == "gemini":
-            _remove_gemini(repo_root, event_key, fp, prune=prune)
-        elif agent == "cursor":
-            _remove_cursor(repo_root, event_key, fp, prune=prune)
-        elif agent == "git":
-            _remove_git(repo_root, event_key, installed, item_type, item_key)
+    st.item_version = item_version
+    st.hooks_file_hash = fingerprint_hook(json.loads(hooks_json.read_text()))
+    st.hooks_installed = records
+    st.created_event_lists = sorted(created)
+    hook_state.save_state(repo_root, st)
 
 
 def remove_item_hooks(
     *, item_type: str, item_key: str, repo_root: Path,
 ) -> None:
-    """Remove an item's hooks from all recorded agents, then drop state."""
+    """Remove an item's hooks from all recorded agents, then drop state.
+
+    Idempotent over the recorded state: entries already gone are skipped, and
+    state is deleted last, so a failure part-way is finished by running it
+    again. Only empty event lists this item created are pruned.
+    """
     st = hook_state.load_state(repo_root, item_type=item_type, item_key=item_key)
-    snapshot = _snapshot_configs(repo_root, st.hooks_installed, [])
-    try:
-        _remove_recorded_hooks(
-            repo_root, st.hooks_installed, item_type=item_type, item_key=item_key,
-        )
-        hook_state.remove_state(repo_root, item_type=item_type, item_key=item_key)
-    except Exception:
-        _restore_configs(snapshot)  # hooks and state stay in step
-        raise
+    follow = st.source_scope == "user"
+    co_owned = _co_owned(repo_root, item_type, item_key)
+    for agent in _SETTINGS_REL:
+        recs = [h for h in st.hooks_installed if h["agent"] == agent]
+        path = repo_root / _SETTINGS_REL[agent]
+        if not recs or not path.exists():
+            continue
+        config = _read_config(path)
+        before = json.dumps(config)
+        for h in recs:
+            if (agent, _event_of(h), h["content_fingerprint"]) not in co_owned:
+                config = _remove_from_claude(config, _event_of(h), h["content_fingerprint"])
+        _prune_empty_events(config, {
+            c.split("/", 1)[1] for c in st.created_event_lists if c.startswith(f"{agent}/")})
+        if json.dumps(config) != before:
+            atomic_write_json(path, config, follow_symlinks=follow)
+    for h in st.hooks_installed:
+        if h["agent"] == "git":
+            _remove_git(repo_root, _event_of(h), h, item_type, item_key)
+    hook_state.remove_state(repo_root, item_type=item_type, item_key=item_key)
 
 
-def _remove_claude(repo_root: Path, event_key: str, fp: str, *, prune: bool = True) -> None:
-    settings_path = repo_root / ".claude/settings.json"
-    if not settings_path.exists():
-        return
-    existing = json.loads(settings_path.read_text())
-    updated = _remove_from_claude(existing, event_key, fp, prune=prune)
-    atomic_write_json(settings_path, updated)
-
-
-def _remove_gemini(repo_root: Path, event_key: str, fp: str, *, prune: bool = True) -> None:
-    settings_path = repo_root / ".gemini/settings.json"
-    if not settings_path.exists():
-        return
-    existing = json.loads(settings_path.read_text())
-    updated = _remove_from_gemini(existing, event_key, fp, prune=prune)
-    atomic_write_json(settings_path, updated)
-
-
-def _remove_cursor(repo_root: Path, event_key: str, fp: str, *, prune: bool = True) -> None:
-    settings_path = repo_root / ".cursor/hooks.json"
-    if not settings_path.exists():
-        return
-    existing = json.loads(settings_path.read_text())
-    updated = _remove_from_cursor(existing, event_key, fp, prune=prune)
-    atomic_write_json(settings_path, updated)
-
-
-def _install_git(
+def _write_git(
     repo_root: Path,
     entries: List[dict],
-    st,
     item_type: str,
     item_key: str,
     item_version: str,
@@ -630,27 +612,14 @@ def _install_git(
     hooks_dir.mkdir(parents=True, exist_ok=True)
     header_line = HUSKY_V8_BOOTSTRAP if resolution.needs_v8_bootstrap else ""
     for entry in entries:
-        event_key = entry["event_key"]
-        payload = entry["payload"]
-        command = payload["command"]
-        hook_id = entry["source_hook_id"]
-        hook_file = hooks_dir / event_key
         git_blocks.write_block(
-            hook_file,
+            hooks_dir / entry["event_key"],
             item_key=item_ref,
-            hook_id=hook_id,
+            hook_id=entry["source_hook_id"],
             version=item_version,
-            command=command,
+            command=entry["payload"]["command"],
             header_line=header_line,
         )
-        fp = fingerprint_hook({"command": command, "hook_name": event_key})
-        st.hooks_installed.append({
-            "hook_id": hook_id,
-            "agent": "git",
-            "target_json_pointer": f"/git/{event_key}/{hook_id}",
-            "content_fingerprint": fp,
-            "version": item_version,
-        })
 
 
 def _remove_git(
@@ -664,58 +633,3 @@ def _remove_git(
         item_key=f"{item_type}:{item_key}",
         hook_id=installed["hook_id"],
     )
-
-
-def _install_claude(
-    repo_root: Path, entries: List[dict], st, item_version: str
-) -> None:
-    settings_path = repo_root / ".claude/settings.json"
-    existing = (
-        json.loads(settings_path.read_text()) if settings_path.exists() else {}
-    )
-    updated = _merge_claude_entries(existing, entries)
-    atomic_write_json(settings_path, updated)
-    _record_entries(st, entries, updated, agent="claude", item_version=item_version)
-
-
-def _install_gemini(
-    repo_root: Path, entries: List[dict], st, item_version: str
-) -> None:
-    settings_path = repo_root / ".gemini/settings.json"
-    existing = (
-        json.loads(settings_path.read_text()) if settings_path.exists() else {}
-    )
-    updated = _merge_gemini_entries(existing, entries)
-    atomic_write_json(settings_path, updated)
-    _record_entries(st, entries, updated, agent="gemini", item_version=item_version)
-
-
-def _install_cursor(
-    repo_root: Path, entries: List[dict], st, item_version: str
-) -> None:
-    settings_path = repo_root / ".cursor/hooks.json"
-    existing = (
-        json.loads(settings_path.read_text()) if settings_path.exists() else {}
-    )
-    updated = _merge_cursor_entries(existing, entries)
-    atomic_write_json(settings_path, updated)
-    _record_entries(st, entries, updated, agent="cursor", item_version=item_version)
-
-
-def _record_entries(
-    st, entries: List[dict], updated: dict, *, agent: str, item_version: str
-) -> None:
-    for entry in entries:
-        fp = fingerprint_hook(entry["payload"])
-        arr = updated.get("hooks", {}).get(entry["event_key"], [])
-        idx = next(
-            (i for i, e in enumerate(arr) if fingerprint_hook(e) == fp),
-            -1,
-        )
-        st.hooks_installed.append({
-            "hook_id": entry["source_hook_id"],
-            "agent": agent,
-            "target_json_pointer": f"/hooks/{entry['event_key']}/{idx}",
-            "content_fingerprint": fp,
-            "version": item_version,
-        })

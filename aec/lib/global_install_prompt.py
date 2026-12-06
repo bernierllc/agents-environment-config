@@ -139,15 +139,25 @@ def migrate_item_to_global(
     # Refuse before deleting the per-repo copies, so a refusal loses nothing.
     check_install_paths(gdir, name, gdst, existing_gdst)
     repo_keys = repo_keys_with_item(manifest, plural, name)
+
+    # Order: wire the global copy, remove the repo copies, then record global.
+    # A failure at any step leaves the repo copies (and their records) in place
+    # until the global hooks are live, and re-running the migration converges.
+    place_installed_item(src, gdst, gdir, name, replaces=existing_gdst)
+    # A user-scope skill gets its home hooks here; a repo-scope one wires none globally.
+    sync_item_hooks(
+        item_type=item_type,
+        item_key=name,
+        item_version=item_info.get("version", "0.0.0"),
+        item_dir=gdst,
+        scope_key="global",
+    )
     for rk in repo_keys:
         repo_path = Path(rk)
         scope_l = Scope(is_global=False, repo_path=repo_path)
-        # Retract the repo's hooks first; a failure stops before any copy is deleted.
         remove_hooks_for_item(item_type=item_type, item_key=name, repo_root=repo_path)
         _delete_item_at_scope(plural, name, scope_l)
         remove_install(manifest, rk, plural, name)
-
-    place_installed_item(src, gdst, gdir, name, replaces=existing_gdst)
 
     content_hash = hash_skill_directory(gdst) if gdst.is_dir() else ""
     record_install(
@@ -164,14 +174,6 @@ def migrate_item_to_global(
         name,
         item_info.get("version", "0.0.0"),
         content_hash,
-    )
-    # A user-scope skill gets its home hooks here; a repo-scope one wires none globally.
-    sync_item_hooks(
-        item_type=item_type,
-        item_key=name,
-        item_version=item_info.get("version", "0.0.0"),
-        item_dir=gdst,
-        scope_key="global",
     )
 
 
