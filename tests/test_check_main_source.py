@@ -107,7 +107,8 @@ def test_the_app_steps_wrap_the_decision_open_first_and_close_last_always():
     assert names[:2] == ["app", "open"]  # mint then open, before anything can fail or hang
     assert names[-1] == _close()["name"]
     assert names.index("decide") > names.index("open")
-    assert _close()["if"] == "${{ always() && steps.open.outputs.check_run_id != '' }}"
+    # gated on the token, not the open step's output: a cancel after the POST leaves no output but a live check
+    assert _close()["if"] == "${{ always() && steps.app.outputs.token != '' }}"
 
 
 def test_the_app_token_action_is_pinned_by_full_sha_and_reads_the_environment_credentials():
@@ -168,25 +169,114 @@ def test_the_close_step_takes_its_inputs_through_env_never_inline_in_the_script(
     assert close["env"]["CHECK_RUN_ID"] == "${{ steps.open.outputs.check_run_id }}"
     assert close["env"]["JOB_STATUS"] == "${{ job.status }}"
     assert close["env"]["APP_TOKEN"] == "${{ steps.app.outputs.token }}"
+    # what it needs to find this attempt's own checks without the open step's output
+    assert close["env"]["APP_ID"] == "${{ vars.CHECKS_APP_ID }}"
+    assert close["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    assert close["env"]["RUN_ID"] == "${{ github.run_id }}"
+    assert close["env"]["RUN_ATTEMPT"] == "${{ github.run_attempt }}"
 
 
-def _run_close(tmp_path, job_status, check_run_id="4242"):
-    bin_dir, log = _fake_gh(tmp_path)
+def _close_gh(tmp_path, listed="", list_rc=0, patch_rc=0):
+    """A `gh` for the close step: the listing prints `listed` (ids, one per line) and exits `list_rc`;
+    a PATCH exits `patch_rc`. Every argv is logged."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "gh.log"
+    gh = bin_dir / "gh"
+    gh.write_text(
+        "#!/bin/bash\n"
+        f'printf "%s\\n" "$*" >> {log}\n'
+        'case "$*" in\n'
+        f'  *"-X PATCH"*) exit {patch_rc} ;;\n'
+        f"  *) printf '%s' '{listed}'; exit {list_rc} ;;\n"
+        "esac\n"
+    )
+    gh.chmod(0o755)
+    return bin_dir, log
+
+
+def _run_close(tmp_path, job_status, check_run_id="4242", listed=None, list_rc=0, patch_rc=0, rc=0):
+    listed = check_run_id if listed is None else listed
+    bin_dir, log = _close_gh(tmp_path, listed, list_rc, patch_rc)
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "REPO": "my-org/my-repo",
            "JOB_STATUS": job_status, "CHECK_RUN_ID": check_run_id, "RUN_URL": "https://example.test/run/1",
-           "APP_TOKEN": "unused"}
+           "APP_TOKEN": "unused", "APP_ID": "6029937", "HEAD_SHA": "deadbeef", "RUN_ID": "777",
+           "RUN_ATTEMPT": "3"}
     proc = subprocess.run(["bash", "-c", _close()["run"]], env=env, capture_output=True, text=True)
-    assert proc.returncode == 0, proc.stderr
-    return log.read_text().splitlines()
+    assert (proc.returncode == 0) == (rc == 0), proc.stdout + proc.stderr
+    lines = log.read_text().splitlines()
+    return [c for c in lines if "-X PATCH" not in c], [c for c in lines if "-X PATCH" in c], proc
 
 
 @pytest.mark.parametrize("job_status,conclusion", [("success", "success"), ("failure", "failure"),
                                                     ("cancelled", "cancelled"), ("", "failure")])
 def test_the_close_step_closes_the_opened_check_with_the_mapped_conclusion(tmp_path, job_status, conclusion):
-    (call,) = _run_close(tmp_path, job_status, "9001")
+    _, (call,), _ = _run_close(tmp_path, job_status, "9001")
     assert call.startswith("api -X PATCH repos/my-org/my-repo/check-runs/9001")
     assert "status=completed" in call and f"conclusion={conclusion}" in call
     assert "-X POST" not in call  # never a second check run beside the one this attempt opened
+
+
+def test_the_close_step_lists_only_this_attempts_app_checks_by_external_id(tmp_path):
+    (listing,), _, _ = _run_close(tmp_path, "success", "9001")
+    assert "-X " not in listing and "--paginate" in listing
+    assert "repos/my-org/my-repo/commits/deadbeef/check-runs?" in listing
+    assert "check_name=PRs%20into%20main%20must%20come%20from%20staging" in listing
+    assert "app_id=6029937" in listing and "filter=all" in listing
+    assert 'select(.external_id == "777-3")' in listing
+
+
+def test_a_cancel_between_the_post_and_the_output_still_closes_the_check(tmp_path):
+    # the open step's POST created check 5150 but the job was cancelled before check_run_id was written
+    _, (call,), _ = _run_close(tmp_path, "cancelled", check_run_id="", listed="5150")
+    assert call.startswith("api -X PATCH repos/my-org/my-repo/check-runs/5150")
+    assert "conclusion=cancelled" in call
+
+
+def test_a_failed_response_after_the_post_still_closes_the_check_as_failure(tmp_path):
+    # the POST landed but its response was lost: the open step failed with no id, the check exists
+    _, (call,), _ = _run_close(tmp_path, "failure", check_run_id="", listed="5150")
+    assert call.startswith("api -X PATCH repos/my-org/my-repo/check-runs/5150")
+    assert "conclusion=failure" in call
+
+
+def test_a_recorded_id_and_listed_duplicates_are_each_closed_once(tmp_path):
+    _, calls, _ = _run_close(tmp_path, "success", check_run_id="9001", listed="9001\n9002")
+    assert sorted(c.split()[3] for c in calls) == ["repos/my-org/my-repo/check-runs/9001",
+                                                   "repos/my-org/my-repo/check-runs/9002"]
+
+
+def test_a_failed_listing_still_closes_the_recorded_check_and_fails_the_step(tmp_path):
+    _, (call,), proc = _run_close(tmp_path, "success", check_run_id="9001", listed="", list_rc=1, rc=1)
+    assert call.startswith("api -X PATCH repos/my-org/my-repo/check-runs/9001")
+    assert "could not list" in proc.stdout
+
+
+def test_ids_listed_before_a_later_page_fails_are_still_closed_and_the_step_fails(tmp_path):
+    # page 1 printed 5150, page 2 failed, and a cancel kept the open step from recording an id
+    _, (call,), proc = _run_close(tmp_path, "cancelled", check_run_id="", listed="5150", list_rc=1, rc=1)
+    assert call.startswith("api -X PATCH repos/my-org/my-repo/check-runs/5150")
+    assert "could not list" in proc.stdout
+
+
+def test_a_failed_listing_with_no_recorded_id_fails_the_step(tmp_path):
+    _, calls, _ = _run_close(tmp_path, "cancelled", check_run_id="", listed="", list_rc=1, rc=1)
+    assert calls == []
+
+
+def test_a_failed_patch_fails_the_step_and_still_tries_every_check(tmp_path):
+    _, calls, proc = _run_close(tmp_path, "success", check_run_id="9001", listed="9002", patch_rc=1, rc=1)
+    assert len(calls) == 2 and "stays in_progress" in proc.stdout
+
+
+def test_no_check_of_this_attempt_closes_nothing_and_passes(tmp_path):
+    _, calls, proc = _run_close(tmp_path, "failure", check_run_id="", listed="")
+    assert calls == [] and "nothing to close" in proc.stdout
+
+
+def test_listing_noise_is_never_patched(tmp_path):
+    _, calls, _ = _run_close(tmp_path, "success", check_run_id="", listed="null\n../1")
+    assert calls == []
 
 
 def test_permissions_are_minimal():
