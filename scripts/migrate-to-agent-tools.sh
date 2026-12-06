@@ -229,13 +229,15 @@ fi
 # --- Step 3: Backup existing symlinks ---
 echo -e "\n${BLUE}Step 3: Recording existing symlinks for backup...${NC}\n"
 
-# backup_symlink creates $BACKUP_DIR only when there is a link to record
-# Record old symlinks
-for symlink in \
-    "$CLAUDE_DIR/agents/agents-environment-config" \
-    "$CLAUDE_DIR/skills/agents-environment-config" \
-    "$CURSOR_DIR/rules/agents-environment-config" \
-    "$CURSOR_DIR/commands/agents-environment-config"; do
+# backup_symlink creates $BACKUP_DIR only when there is a link to record.
+# Record only links Step 5 removes: a Claude link AEC did not write is left in place, so rollback must not touch it.
+for kind in agents skills; do
+    if is_aec_written_link "$CLAUDE_DIR/$kind/agents-environment-config" \
+        "$AGENT_TOOLS_DIR/$kind/agents-environment-config" "$REPO_ROOT/.claude/$kind"; then
+        backup_symlink "$CLAUDE_DIR/$kind/agents-environment-config"
+    fi
+done
+for symlink in "$CURSOR_DIR/rules/agents-environment-config" "$CURSOR_DIR/commands/agents-environment-config"; do
     if [ -L "$symlink" ]; then
         backup_symlink "$symlink"
     fi

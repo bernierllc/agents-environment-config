@@ -178,6 +178,31 @@ class TestWindowsJunctions:
         # (junctions are not symlinks in the traditional sense)
 
 
+@pytest.mark.skipif(platform.system() != "Windows", reason="Windows only: needs a native junction")
+def test_catalog_cleanup_removes_native_junction_and_keeps_target(tmp_path):
+    """A real junction at AEC's catalog path is detected, matched by its Windows target spelling and removed; its target survives."""
+    import _winapi
+
+    from aec.commands.install import _cleanup_agents_catalog_link, is_aec_agents_catalog_link
+    from aec.lib import filesystem
+
+    agent_tools = tmp_path / "agent-tools"
+    target = agent_tools / "agents" / "agents-environment-config"
+    target.mkdir(parents=True)
+    (target / "keep.md").write_text("kept")
+    claude_agents = tmp_path / "claude" / "agents"
+    claude_agents.mkdir(parents=True)
+    link = claude_agents / "agents-environment-config"
+    _winapi.CreateJunction(str(target), str(link))
+
+    assert filesystem._is_junction(link)
+    assert os.readlink(link).removeprefix("\\\\?\\") == str(target)
+    assert is_aec_agents_catalog_link(link, agent_tools)
+    _cleanup_agents_catalog_link(claude_agents, agent_tools)
+    assert not os.path.lexists(link)
+    assert (target / "keep.md").read_text() == "kept"
+
+
 def test_junction_removed_without_cmd(monkeypatch, tmp_path):
     """A junction under a path with & is removed by os.rmdir, never through cmd's parser."""
     from aec.lib import filesystem

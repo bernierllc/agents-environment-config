@@ -346,7 +346,7 @@ echo "      ├── agents-environment-config/"
 echo "      └── [your commands here]"
 echo ""
 echo -e "${BLUE}Agent-Specific:${NC}"
-echo '  ~/.claude/agents/, ~/.claude/skills/: setup links nothing here and leaves existing entries alone; install one at a time with aec install agent <name> -g or aec install skill <name> -g'
+echo '  ~/.claude/agents/, ~/.claude/skills/: setup removes only the exact whole-catalog links AEC wrote, links nothing new, and leaves every other entry in place; install one at a time with aec install agent <name> -g or aec install skill <name> -g'
 echo "  ~/.cursor/rules/   → repo/.cursor/rules/ (with Cursor frontmatter)"
 echo "  ~/.cursor/commands/ → ~/.agent-tools/commands/"
 echo ""

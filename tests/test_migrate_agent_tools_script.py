@@ -106,3 +106,29 @@ def test_setup_removes_exact_catalog_links_and_keeps_foreign_across_reruns(tmp_p
     assert result.returncode == 0, result.stdout + result.stderr
     assert os.readlink(agents) == str(private)
     assert "Left alone" in result.stdout
+
+
+ROLLBACK = SCRIPT.parent / "rollback-agent-tools.sh"
+
+
+def test_rollback_restores_only_what_migration_changed(tmp_path: Path):
+    """A private Claude link migration left alone survives rollback with its raw target; the exact link comes back."""
+    home = _home(tmp_path)
+    private_target = str(tmp_path / "my-agents") + "\n"  # a name ending in a newline does not survive a manifest line
+    os.mkdir(private_target)
+    private = home / ".claude" / "agents" / "agents-environment-config"
+    private.symlink_to(private_target)
+    exact = home / ".claude" / "skills" / "agents-environment-config"
+    exact.symlink_to(REPO / ".claude" / "skills")
+
+    migrated = _run(home)
+    assert migrated.returncode == 0, migrated.stdout + migrated.stderr
+    backups = list(home.glob(".agent-tools-backup-*"))
+    assert len(backups) == 1
+    assert str(private) not in (backups[0] / "symlinks.txt").read_text()
+
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backups[0])], input="y\n", env=env, capture_output=True, text=True)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert os.readlink(private) == private_target
+    assert os.readlink(exact) == str(REPO / ".claude" / "skills")

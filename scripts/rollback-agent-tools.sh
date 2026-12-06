@@ -15,6 +15,9 @@ NC='\033[0m' # No Color
 AGENT_TOOLS_DIR="$HOME/.agent-tools"
 CLAUDE_DIR="$HOME/.claude"
 CURSOR_DIR="$HOME/.cursor"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source-path=SCRIPTDIR source=_aec-links.sh
+source "$SCRIPT_DIR/_aec-links.sh"
 
 # Check for backup directory argument
 BACKUP_DIR="$1"
@@ -97,9 +100,15 @@ remove_symlink() {
     fi
 }
 
-# Claude symlinks
-remove_symlink "$CLAUDE_DIR/agents/agents-environment-config"
-remove_symlink "$CLAUDE_DIR/skills/agents-environment-config"
+# Claude symlinks: current migration removes these and makes none, so a link here is the user's,
+# except the exact ~/.agent-tools link an older migration wrote
+for kind in agents skills; do
+    if is_aec_written_link "$CLAUDE_DIR/$kind/agents-environment-config" "$AGENT_TOOLS_DIR/$kind/agents-environment-config"; then
+        remove_symlink "$CLAUDE_DIR/$kind/agents-environment-config"
+    elif [ -L "$CLAUDE_DIR/$kind/agents-environment-config" ]; then
+        echo -e "  ${YELLOW}!${NC} Left alone: $CLAUDE_DIR/$kind/agents-environment-config (not a link AEC wrote)"
+    fi
+done
 
 # Cursor symlinks
 remove_symlink "$CURSOR_DIR/rules/agents-environment-config"
@@ -135,6 +144,11 @@ while IFS= read -r line; do
     symlink_target=$(echo "$line" | cut -d'>' -f2 | sed 's/^ //')
 
     if [ -n "$symlink_path" ] && [ -n "$symlink_target" ]; then
+        # Never replace an entry made after migration
+        if [ -e "$symlink_path" ] || [ -L "$symlink_path" ]; then
+            echo -e "  ${YELLOW}!${NC} Left alone: $symlink_path already exists; not restored"
+            continue
+        fi
         # Create parent directory if needed
         mkdir -p "$(dirname "$symlink_path")"
 
