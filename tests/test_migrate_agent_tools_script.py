@@ -1,0 +1,44 @@
+"""scripts/migrate-to-agent-tools.sh: only the exact Claude links AEC wrote are removed, and reruns succeed."""
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "migrate-to-agent-tools.sh"
+REPO = SCRIPT.parent.parent
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="bash script")
+
+
+def _run(home: Path, answer: str = "y\n") -> subprocess.CompletedProcess:
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    return subprocess.run(["bash", str(SCRIPT)], input=answer, env=env, capture_output=True, text=True)
+
+
+def _home(tmp_path: Path) -> Path:
+    home = tmp_path / "home"
+    (home / ".claude" / "agents").mkdir(parents=True)
+    (home / ".claude" / "skills").mkdir(parents=True)
+    return home
+
+
+def test_removes_exact_links_and_keeps_alias_across_reruns(tmp_path: Path):
+    home = _home(tmp_path)
+    exact = home / ".claude" / "skills" / "agents-environment-config"
+    exact.symlink_to(REPO / ".claude" / "skills")
+    private = tmp_path / "my-agents"
+    private.mkdir()
+    alias = home / ".claude" / "agents" / "agents-environment-config"
+    alias.symlink_to(private)
+
+    first = _run(home)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert not os.path.lexists(exact)
+    assert os.readlink(alias) == str(private)
+    assert "Left alone: Claude agents" in first.stdout
+
+    second = _run(home)  # marker now exists; the Claude skills link is absent
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert os.readlink(alias) == str(private)

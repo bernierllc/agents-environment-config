@@ -269,3 +269,18 @@ class TestSectionKeepsWarnings:
             with Console.section("b", delay=0):
                 Console.info("fine")
         assert self._run(monkeypatch, body).count(Console.CURSOR_UP) >= 1
+
+    def test_exception_in_plain_inner_section_keeps_outer(self, monkeypatch):
+        def body():
+            with pytest.raises(RuntimeError):
+                with Console.section("outer", delay=0):
+                    with Console.section("inner", collapse=False):
+                        raise RuntimeError("boom")
+        assert Console.CURSOR_UP not in self._run(monkeypatch, body)
+
+    def test_warning_outside_sections_does_not_leak_into_next(self, monkeypatch):
+        def body():
+            Console.warning("top-level")
+            with Console.section("s", delay=0):
+                Console.info("fine")
+        assert Console.CURSOR_UP in self._run(monkeypatch, body)

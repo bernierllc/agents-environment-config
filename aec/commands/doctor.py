@@ -307,7 +307,7 @@ def run_doctor() -> Tuple[bool, List[str]]:
 
         # AEC no longer links the whole agent catalog here (every agent in it lands in every prompt)
         agents_link = CLAUDE_DIR / "agents" / "agents-environment-config"
-        from .install import is_aec_agents_catalog_link, remove_link_command, resolves_to_aec_agents_catalog
+        from .install import is_aec_agents_catalog_link, resolves_to_aec_agents_catalog
 
         if is_aec_agents_catalog_link(agents_link):
             Console.warning("  └─ agents/agents-environment-config links the whole agent catalog")
@@ -315,7 +315,7 @@ def run_doctor() -> Tuple[bool, List[str]]:
             issues.append("legacy whole-catalog link at ~/.claude/agents/agents-environment-config")
         elif resolves_to_aec_agents_catalog(agents_link):
             Console.warning(f"  └─ agents/agents-environment-config -> {get_symlink_target(agents_link)} reaches the whole agent catalog through another path")
-            Console.info(f"     aec does not remove it automatically; if you did not make it: {Console.cmd(remove_link_command(agents_link))}")
+            Console.info("     aec does not remove it automatically; if you did not make it, delete that link (only the link, not the catalog)")
             issues.append("whole-catalog link at ~/.claude/agents/agents-environment-config (other spelling; remove by hand)")
         elif is_symlink(agents_link):
             Console.info(f"  └─ agents/agents-environment-config -> {get_symlink_target(agents_link)} (not AEC's; left alone)")

@@ -186,9 +186,25 @@ class TestAgentsCatalogLinkCleanup:
         os.symlink(str(alias / ".claude" / "agents"), link)
         self._run(claude_skills, tools)
         assert os.path.lexists(link)
-        from aec.commands.install import remove_link_command
+        out = capsys.readouterr().out
+        assert str(link) in out and "delete that link" in out
 
-        assert remove_link_command(link) in capsys.readouterr().out
+    def test_link_to_private_catalog_behind_agent_tools_slot_is_not_reported(self, temp_dir: Path, monkeypatch, capsys):
+        """The shared ~/.agent-tools slot may point at a user's own catalog; a link to that is theirs."""
+        claude_skills, claude_agents, tools = self._dirs(temp_dir)
+        private = temp_dir / "my-agents"
+        private.mkdir()
+        slot = tools / "agents" / "agents-environment-config"
+        slot.rmdir()
+        slot.symlink_to(private)
+        repo = temp_dir / "checkout"
+        (repo / ".claude" / "agents").mkdir(parents=True)
+        monkeypatch.setattr("aec.commands.install.get_repo_root", lambda: repo)
+        link = claude_agents / "agents-environment-config"
+        link.symlink_to(private)
+        self._run(claude_skills, tools)
+        assert os.readlink(link) == str(private)
+        assert "reaches AEC's whole agent catalog" not in capsys.readouterr().out
 
     @pytest.mark.skipif(os.name == "nt", reason="the \\\\?\\ prefix is only stripped for Windows junctions")
     def test_posix_keeps_link_spelled_with_windows_prefix(self, temp_dir: Path):
@@ -212,15 +228,6 @@ class TestAgentsCatalogLinkCleanup:
         self._run(claude_skills, tools)
         assert os.path.lexists(link)
         assert "reaches AEC's whole agent catalog" in capsys.readouterr().out
-
-    @pytest.mark.skipif(os.name == "nt", reason="POSIX quoting")
-    def test_removal_command_quotes_path_with_space(self, temp_dir: Path):
-        import shlex
-
-        from aec.commands.install import remove_link_command
-
-        path = temp_dir / "test home" / ".claude" / "agents" / "agents-environment-config"
-        assert shlex.split(remove_link_command(path)) == ["rm", str(path)]
 
     def test_keeps_aec_skills_target_in_agents_slot(self, temp_dir: Path):
         claude_skills, claude_agents, tools = self._dirs(temp_dir)

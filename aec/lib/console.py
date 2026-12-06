@@ -68,6 +68,7 @@ class Console:
     # Check if section-replace UX is enabled
     _sections_enabled: Optional[bool] = None
     _section_flagged: bool = False  # a warning or error was printed in the current section
+    _section_depth: int = 0  # sections currently open, so the flag is scoped to them
 
     @classmethod
     def _should_use_colors(cls) -> bool:
@@ -135,26 +136,23 @@ class Console:
         real_stdout.flush()
         subheader_lines = 2  # leading \n + text\n
 
-        if not collapse or not cls._should_use_sections():
-            # No collapsing — just yield and let output flow
-            yield
-            return
-
-        # Install line-counting stream
+        collapsing = collapse and cls._should_use_sections()
+        outer_flagged = cls._section_flagged if cls._section_depth else False
+        cls._section_depth += 1
         counter = _LineCountingStream(real_stdout)
-        sys.stdout = counter
-        outer_flagged, cls._section_flagged = cls._section_flagged, False
+        if collapsing:
+            sys.stdout = counter
+            cls._section_flagged = False
         try:
             yield
         except BaseException:
-            # On exception, restore stdout but do NOT collapse
-            sys.stdout = real_stdout
+            # An exception keeps this section and every enclosing one on screen, collapsing or not
             cls._section_flagged = True
             raise
         else:
             sys.stdout = real_stdout
-            if cls._section_flagged:
-                # A warning or error must stay on screen, so the section is not collapsed
+            if not collapsing or cls._section_flagged:
+                # Not collapsing, or a warning or error must stay on screen
                 return
             # Clean exit — collapse the section
             total_lines = counter.line_count + subheader_lines
@@ -169,8 +167,11 @@ class Console:
             real_stdout.write(f"  {symbol} {name}\n")
             real_stdout.flush()
         finally:
-            # An enclosing section must not collapse over a warning shown inside this one
-            cls._section_flagged = outer_flagged or cls._section_flagged
+            sys.stdout = real_stdout
+            cls._section_depth -= 1
+            # An enclosing section must not collapse over a warning shown inside this one;
+            # outside every section the flag is cleared
+            cls._section_flagged = (outer_flagged or cls._section_flagged) if cls._section_depth else False
 
     @classmethod
     def _colorize(cls, color: str, text: str) -> str:

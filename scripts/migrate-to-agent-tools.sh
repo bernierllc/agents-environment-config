@@ -112,9 +112,23 @@ backup_symlink() {
 remove_symlink() {
     local path="$1"
     local description="$2"
+    shift 2  # any further arguments: the only link targets AEC wrote here; other links are left alone
 
     if [ ! -L "$path" ]; then
-        return 1
+        return 0  # nothing to remove, e.g. a rerun now that the Claude links are no longer recreated
+    fi
+
+    if [ $# -gt 0 ]; then
+        local raw expected
+        raw="$(readlink "$path")"
+        for expected in "$@"; do
+            [ "$raw" = "$expected" ] && break
+            expected=""
+        done
+        if [ -z "$expected" ]; then
+            echo -e "  ${YELLOW}!${NC} Left alone: $description ($path -> $raw is not a link AEC wrote)"
+            return 0
+        fi
     fi
 
     if [ "$DRY_RUN" = true ]; then
@@ -266,8 +280,11 @@ fi
 echo -e "\n${BLUE}Step 5: Removing old symlinks...${NC}\n"
 
 # Remove old Claude symlinks
-remove_symlink "$CLAUDE_DIR/agents/agents-environment-config" "Claude agents"
-remove_symlink "$CLAUDE_DIR/skills/agents-environment-config" "Claude skills"
+# Claude links are not recreated, so only the exact links AEC wrote are removed (raw text, same rule as aec install)
+remove_symlink "$CLAUDE_DIR/agents/agents-environment-config" "Claude agents" \
+    "$AGENT_TOOLS_DIR/agents/agents-environment-config" "$REPO_ROOT/.claude/agents"
+remove_symlink "$CLAUDE_DIR/skills/agents-environment-config" "Claude skills" \
+    "$AGENT_TOOLS_DIR/skills/agents-environment-config" "$REPO_ROOT/.claude/skills"
 
 # Remove old Cursor symlinks
 remove_symlink "$CURSOR_DIR/rules/agents-environment-config" "Cursor rules"
