@@ -29,8 +29,8 @@ user's home, and one new manifest field selects it.
   home). Git hooks have no user scope.
 - A user-scope manifest may not use `when`, `directories` or git hooks/events (all repo-relative); the validator
   rejects them.
-- Commands render the script as an absolute path guarded by `if [ -f ... ]`, so a missing script is dormant, not
-  a failing hook. No `$CLAUDE_PROJECT_DIR`, no main-checkout fallback.
+- Commands render the script as an absolute path guarded by `if [ -f ... ]` for Claude and Gemini, so a missing
+  script is dormant, not a failing hook (Cursor commands stay unguarded, as for repo scope). No `$CLAUDE_PROJECT_DIR`, no main-checkout fallback.
 - State lives at `~/.aec/installed-hooks/<type>.<key>.json` with `source_scope: user`, so verify, repair and
   uninstall reuse the repo code path against the home directory.
 - `aec install skill <name> -g` wires a user-scope skill; the dormant guard no longer counts user-scope hooks and
@@ -49,6 +49,8 @@ user's home, and one new manifest field selects it.
 
 ## Out of scope
 
-- The Nevar catalog entry `plugin-hook-trim` (separate repo, follows this).
-- The related FYIs on the ACK log (plan-labels enforce marker copy, prune-merged-worktrees exit codes): separate
-  plan steps and PRs after this one.
+- A downstream org catalog entry that ships a user-scope skill (separate repo, follows this).
+- Unrelated cleanups noticed while working (plan-label marker copying, worktree-pruning exit codes): separate PRs.
+- Known limit, same as repo scope: a hook entry that exactly matches one already in the settings file is treated
+  as aec's own, so uninstall removes it. Distinguishing a hand-written identical entry needs an ownership marker in
+  the settings schema; follow-up.

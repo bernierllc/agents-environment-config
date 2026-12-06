@@ -297,9 +297,19 @@ def repair_repo(repo_root: Path) -> List[RepairResult]:
             # The repo-local source is the truth repair converges on, version
             # included: an item updated in place (new hooks.json, bumped
             # version) is drift the recorded version would refuse to install.
+            declared = load_hooks_file(src / "hooks.json")
+            if (declared.scope == "user") != (st.source_scope == "user"):
+                # Repairing here would render the new manifest for the old
+                # scope (project-relative paths in user settings, or the reverse).
+                results.append(RepairResult(
+                    item_type, item_key, repaired=False,
+                    detail=(f"manifest now declares scope '{declared.scope}' but its hooks "
+                            f"were wired as '{st.source_scope}'; reinstall the item to move them"),
+                ))
+                continue
             install_hooks_for_item(
                 item_type=item_type, item_key=item_key,
-                item_version=load_hooks_file(src / "hooks.json").version,
+                item_version=declared.version,
                 item_dir=src, repo_root=repo_root, agents=agents,
                 allow_custom_check=st.allow_custom_check,
             )

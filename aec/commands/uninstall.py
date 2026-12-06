@@ -215,23 +215,31 @@ def _prompt_repo_selection(item_type: str, name: str, candidates: list[str]) -> 
         return []  # "g", empty, or a repeated "s" → only globally
 
 
+def _remove_scope_hooks(item_type: str, name: str, scope: Scope) -> bool:
+    """Remove the hooks this scope recorded for the item; True if there were any.
+
+    A global install wires user-scope hooks into the home directory; a repo
+    install wires into the repo. State records which, so removal is a no-op
+    where the item wired nothing, and it works with the item's files gone.
+    """
+    hooks_root = Path.home() if scope.repo_path is None else scope.repo_path
+    try:
+        from ..lib.hooks.lifecycle import remove_hooks_for_item
+        return remove_hooks_for_item(
+            item_type=item_type, item_key=name, repo_root=hooks_root,
+        )
+    except Exception as e:  # noqa: BLE001 — never block uninstall on hook removal
+        Console.warning(f"hooks removal failed for {name}: {e}")
+        return False
+
+
 def _purge_scope(item_type: str, name: str, plural: str, scope: Scope,
                  manifest: dict) -> None:
     """Remove the item dir, its hooks, and its manifest entry for one scope."""
     target_dir = getattr(scope, f"{plural}_dir")
     item_path = resolve_installed_path(target_dir, name)
     if item_path.exists():
-        # A global install wires user-scope hooks into the home directory; a
-        # repo install wires into the repo. State records which, so removal is
-        # a no-op where the item wired nothing.
-        hooks_root = Path.home() if scope.repo_path is None else scope.repo_path
-        try:
-            from ..lib.hooks.lifecycle import remove_hooks_for_item
-            remove_hooks_for_item(
-                item_type=item_type, item_key=name, repo_root=hooks_root,
-            )
-        except Exception as e:  # noqa: BLE001 — never block uninstall on hook removal
-            Console.warning(f"hooks removal failed for {name}: {e}")
+        _remove_scope_hooks(item_type, name, scope)
         remove_installed_item(item_path)
     scope_key = "global" if scope.is_global else str(scope.repo_path.resolve())
     remove_install(manifest, scope_key, plural, name)
@@ -297,7 +305,11 @@ def run_uninstall(
     item_path = resolve_installed_path(target_dir, name)
 
     if not item_path.exists():
-        Console.warning(f"{item_type.title()} not found: {name}")
+        # Its files may be gone while its hooks are still wired.
+        if _remove_scope_hooks(item_type, name, scope):
+            Console.success(f"{name}: files were already gone; removed its recorded hooks")
+        else:
+            Console.warning(f"{item_type.title()} not found: {name}")
         return
 
     mp = _manifest_path()

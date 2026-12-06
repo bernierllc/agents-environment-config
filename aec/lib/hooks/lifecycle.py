@@ -19,13 +19,11 @@ def hooks_root_for(item_dir: Path, scope_key: str) -> Path | None:
     the repo only. Anything else wires nothing (the dormant guard covers the
     repo-scope-on-global case).
     """
-    from .schema import HooksSchemaError, load_hooks_file
+    from .schema import load_hooks_file
 
-    try:
-        declared = load_hooks_file(item_dir / "hooks.json").scope
-    except (HooksSchemaError, OSError):
-        declared = "repo"  # install_item_hooks reports the real error
-    if declared == "user":
+    # A malformed manifest (e.g. an unknown scope) raises HooksSchemaError: the
+    # caller reports it rather than recording an install with zero hooks.
+    if load_hooks_file(item_dir / "hooks.json").scope == "user":
         return Path.home() if scope_key == "global" else None
     return None if scope_key == "global" else Path(scope_key)
 

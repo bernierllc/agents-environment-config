@@ -335,16 +335,16 @@ def _install_single_item(
 
     if install_hooks:
         from ..lib.hooks.lifecycle import hooks_root_for, sync_item_hooks
-        if (
-            scope_key != "global"
-            and (dst / "hooks.json").is_file()
-            and hooks_root_for(dst, scope_key) is None
-        ):
-            Console.warning(
-                f"{name}'s hooks are user-scope and not wired by a repo install; "
-                f"run: aec install {item_type} {name} -g"
-            )
         try:
+            if (
+                scope_key != "global"
+                and (dst / "hooks.json").is_file()
+                and hooks_root_for(dst, scope_key) is None
+            ):
+                Console.warning(
+                    f"{name}'s hooks are user-scope and not wired by a repo install; "
+                    f"run: aec install {item_type} {name} -g"
+                )
             sync_item_hooks(
                 item_type=item_type, item_key=name,
                 item_version=item_info.get("version", "0.0.0"),

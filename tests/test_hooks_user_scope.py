@@ -210,6 +210,42 @@ def test_repo_skill_that_becomes_user_scope_loses_its_repo_hooks(home, tmp_path)
     assert not settings.get("hooks", {}).get("SessionStart")
 
 
+def test_install_writes_through_a_symlinked_settings_file(home, tmp_path):
+    real = tmp_path / "dotfiles" / "settings.json"
+    real.parent.mkdir()
+    real.write_text("{}")
+    (home / ".claude" / "settings.json").symlink_to(real)
+    _install(_make_skill(tmp_path / "src"), home)
+    assert (home / ".claude" / "settings.json").is_symlink()
+    assert json.loads(real.read_text())["hooks"]["SessionStart"]
+
+
+def test_repair_refuses_when_the_manifest_scope_changed(home, tmp_path):
+    dst = _install(_make_skill(tmp_path / "src"), home)
+    data = json.loads((dst / "hooks.json").read_text())
+    data["scope"] = "repo"
+    (dst / "hooks.json").write_text(json.dumps(data))
+    (home / ".claude" / "settings.json").write_text("{}")
+    (result,) = repair_repo(home)
+    assert not result.repaired and "scope" in result.detail
+    assert _settings(home) == {}
+
+
+def test_global_install_with_an_unknown_scope_fails_loudly(home, tmp_path):
+    with pytest.raises(HooksSchemaError):
+        _install(_make_skill(tmp_path / "src", scope="users"), home)
+
+
+def test_uninstall_removes_hooks_after_the_skill_files_are_gone(home, tmp_path):
+    import shutil
+
+    dst = _install(_make_skill(tmp_path / "src"), home)
+    shutil.rmtree(dst)
+    run_uninstall("skill", NAME, global_flag=True, yes=True)
+    assert _commands(home) == []
+    assert not (home / ".aec" / "installed-hooks" / f"skill.{NAME}.json").exists()
+
+
 class TestManifest:
     def _load(self, tmp_path, scope):
         return load_hooks_file(_make_skill(tmp_path, scope=scope) / "hooks.json")

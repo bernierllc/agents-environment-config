@@ -12,6 +12,9 @@ def atomic_write_text(path: Path, content: str) -> None:
     permission bits. Uses os.replace() for an atomic rename that works on
     both POSIX and Windows.
     """
+    # Write through a symlink (e.g. a dotfiles-managed settings.json) rather
+    # than replacing the link with a regular file.
+    path = Path(os.path.realpath(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     try:

@@ -246,7 +246,8 @@ def _resolve_script_commands(
                     _reject_gemini_substituted(
                         h.id,
                         [script_name, *extra, *interpreter_for(script_path), item_ref, h.id,
-                         str(_relative_or_self(script_path, repo_root))],
+                         str(script_path) if user_scope
+                         else str(_relative_or_self(script_path, repo_root))],
                     )
                 # Run through the interpreter rather than exec'ing the path: git
                 # tracks +x itself, so a chmod here is an unstaged mode change

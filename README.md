@@ -259,7 +259,7 @@ answer. Moving shared resources and their installed consumers is not an install
 operation. Unmet detection conditions are reported, never silently
 skipped. See [declaring hook resources](docs/contributors/adding-hook-support.md).
 
-Hooks are **repo-scoped** — a skill's hooks are wired into `<repo>/.claude/settings.json` at install time, so a global install wires no hooks.
+Hooks are **repo-scoped** by default — a skill's hooks are wired into `<repo>/.claude/settings.json` at install time, so a global install wires no hooks, unless the skill declares `"scope": "user"` (see User-scope hooks below).
 
 - **`aec hooks verify`** — reports recorded hooks that have drifted out of the settings files (e.g. an out-of-band edit clobbered them). Add **`--repair`** to re-wire the missing hooks from source. `aec doctor` also surfaces a drift count across all tracked repos.
 - **Installing a hook-bearing skill globally** (`aec install skill <name> --global`) warns that its repo-scope hooks stay dormant and lets you bail. Non-interactive runs must pass `--allow-dormant-hooks` to proceed.
