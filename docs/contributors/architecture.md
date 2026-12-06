@@ -23,6 +23,8 @@ agents.json                          # Single source of truth for agent definiti
     └── commands/agents-environment-config -> repo/.cursor/commands/
 ```
 
+`~/.claude/agents/` holds only agents installed one at a time (`aec install agent <name> [-g]`). aec never links the whole catalog there: Claude Code lists every agent in that directory in every prompt, and `aec install` removes the old `~/.claude/agents/agents-environment-config` link.
+
 ## Library Modules (`aec/lib/`)
 
 | Module | Purpose |

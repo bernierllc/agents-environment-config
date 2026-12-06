@@ -149,22 +149,9 @@ def setup(dry_run: bool = False) -> None:
             if not (CLAUDE_DIR / "skills").exists():
                 Console.info(f"Would create: {CLAUDE_DIR / 'skills'}")
 
-        # Claude symlinks point through ~/.agent-tools/
-        claude_links = [
-            (AGENT_TOOLS_DIR / "agents" / "agents-environment-config",
-             CLAUDE_DIR / "agents" / "agents-environment-config", "Claude agents"),
-        ]
-
-        for source, target, name in claude_links:
-            if is_symlink(target) and not _is_stale_managed_link(source, target):
-                Console.success(f"{name} (already linked)")
-            elif dry_run:
-                Console.info(f"Would create symlink: {target} -> {source}")
-            else:
-                if create_symlink(source, target):
-                    Console.success(name)
-                else:
-                    Console.error(f"Failed to create {name} symlink")
+        # No whole-catalog link into ~/.claude/agents: Claude Code lists every agent found there
+        # in every prompt (~300 agents, ~17k tokens per turn). Agents install one at a time with
+        # `aec install agent <name> [-g]`, like skills; install's legacy cleanup removes the old link.
     else:
         Console.info("Claude Code not detected - skipping Claude symlinks")
 

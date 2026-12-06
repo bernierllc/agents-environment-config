@@ -65,8 +65,9 @@ def _cleanup_legacy_symlinks(
     claude_skills_dir: Optional[Path] = None,
     agent_tools_skills_dir: Optional[Path] = None,
     dry_run: bool = False,
+    claude_agents_dir: Optional[Path] = None,
 ) -> None:
-    """Remove AEC-created skill symlinks from known paths.
+    """Remove AEC-created whole-catalog skill and Claude agent symlinks from known paths.
 
     Only removes symlinks whose targets contain 'agent-tools' or
     'agents-environment-config' in the resolution chain.
@@ -77,10 +78,13 @@ def _cleanup_legacy_symlinks(
     if agent_tools_skills_dir is None:
         from ..lib import AGENT_TOOLS_DIR
         agent_tools_skills_dir = AGENT_TOOLS_DIR / "skills"
+    if claude_agents_dir is None:
+        claude_agents_dir = claude_skills_dir.parent / "agents"  # sibling of skills in the same .claude dir
 
     targets = [
         claude_skills_dir / "agents-environment-config",
         agent_tools_skills_dir / "agents-environment-config",
+        claude_agents_dir / "agents-environment-config",
     ]
 
     for link_path in targets:

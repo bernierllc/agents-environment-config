@@ -158,3 +158,48 @@ class TestParseSelection:
         from aec.commands.skills import _parse_selection
 
         assert _parse_selection("", 10) == set()
+
+
+class TestAgentCatalogLink:
+    """The whole-catalog Claude agents link put ~300 agents into every prompt; aec no longer makes it."""
+
+    def test_cleanup_removes_aec_claude_agents_link(self, temp_dir: Path):
+        claude = temp_dir / ".claude"
+        (claude / "skills").mkdir(parents=True)
+        (claude / "agents").mkdir()
+        catalog = temp_dir / ".agent-tools" / "agents" / "agents-environment-config"
+        catalog.mkdir(parents=True)
+        link = claude / "agents" / "agents-environment-config"
+        link.symlink_to(catalog)
+        kept = claude / "agents" / "engineering-code-reviewer.md"
+        kept.write_text("installed one at a time")
+
+        from aec.commands.install import _cleanup_legacy_symlinks
+
+        _cleanup_legacy_symlinks(
+            claude_skills_dir=claude / "skills",
+            agent_tools_skills_dir=temp_dir / ".agent-tools" / "skills",
+            dry_run=False,
+        )
+
+        assert not link.is_symlink()
+        assert catalog.is_dir()  # the catalog itself is untouched
+        assert kept.exists()  # individually installed agents stay
+
+    def test_setup_does_not_link_agent_catalog_into_claude(self, temp_dir: Path, monkeypatch):
+        from aec.commands import agent_tools
+
+        checkout = temp_dir / "agents-environment-config"
+        for sub in (".agent-rules", ".claude/agents", ".cursor/commands"):
+            (checkout / sub).mkdir(parents=True)
+        claude = temp_dir / ".claude"
+        monkeypatch.setattr(agent_tools, "AGENT_TOOLS_DIR", temp_dir / ".agent-tools")
+        monkeypatch.setattr(agent_tools, "CLAUDE_DIR", claude)
+        monkeypatch.setattr(agent_tools, "_is_claude_installed", lambda: True)
+        monkeypatch.setattr(agent_tools, "_is_cursor_installed", lambda: False)
+        monkeypatch.setattr("aec.lib.config.get_repo_root", lambda: checkout)
+
+        agent_tools.setup()
+
+        assert (claude / "agents").is_dir()
+        assert not (claude / "agents" / "agents-environment-config").is_symlink()
