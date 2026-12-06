@@ -311,7 +311,7 @@ def run_doctor() -> Tuple[bool, List[str]]:
 
         if is_aec_agents_catalog_link(agents_link):
             Console.warning("  └─ agents/agents-environment-config links the whole agent catalog")
-            Console.info(f"     Run: {Console.cmd('aec install')} to remove it; add agents with {Console.cmd('aec install agent <name>')}")
+            Console.info(f"     Run: {Console.cmd('aec install')} to remove it; add agents with {Console.cmd('aec install agent <name> -g')}")
             issues.append("legacy whole-catalog link at ~/.claude/agents/agents-environment-config")
         elif resolves_to_aec_agents_catalog(agents_link):
             Console.warning(f"  └─ agents/agents-environment-config -> {get_symlink_target(agents_link)} reaches the whole agent catalog through another path")

@@ -15,6 +15,8 @@ NC='\033[0m' # No Color
 # Get the repository root
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source-path=SCRIPTDIR source=_aec-links.sh
+source "$SCRIPT_DIR/_aec-links.sh"
 
 # Target directories
 AGENT_TOOLS_DIR="$HOME/.agent-tools"
@@ -112,6 +114,16 @@ if is_claude_installed; then
 
     # No whole-catalog links: the catalog stays in ~/.agent-tools/ and agents and
     # skills install one at a time (aec install agent|skill <name>), as in aec agent-tools setup.
+    # Remove the whole-catalog links earlier versions wrote; only the exact links AEC wrote, never a user's own
+    for kind in agents skills; do
+        link="$CLAUDE_DIR/$kind/agents-environment-config"
+        if is_aec_written_link "$link" "$AGENT_TOOLS_DIR/$kind/agents-environment-config" "$REPO_ROOT/.claude/$kind"; then
+            rm "$link"
+            echo -e "  ${GREEN}✓${NC} Removed legacy whole-catalog link: $link"
+        elif [ -L "$link" ]; then
+            echo -e "  ${YELLOW}!${NC} Left alone: $link -> $(readlink "$link") is not a link AEC wrote"
+        fi
+    done
 else
     echo -e "  ${YELLOW}⚠${NC} Claude Code not detected - skipping Claude symlinks"
     echo -e "     (Install later and re-run this script)"

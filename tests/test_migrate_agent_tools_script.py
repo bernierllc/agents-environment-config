@@ -79,3 +79,30 @@ def test_claude_summary_line_prints_literally(script):
     out = subprocess.run(["bash", "-c", line], capture_output=True, text=True)
     assert out.returncode == 0 and out.stderr == ""
     assert "aec install agent <name> -g or aec install skill <name> -g" in out.stdout
+
+
+SETUP = SCRIPT.parent / "setup-agent-tools.sh"
+
+
+def test_setup_removes_exact_catalog_links_and_keeps_foreign_across_reruns(tmp_path: Path):
+    """setup.sh hands an existing install to setup-agent-tools.sh, so it must clean the legacy links too."""
+    home = _home(tmp_path)
+    tools = home / ".agent-tools"
+    agents = home / ".claude" / "agents" / "agents-environment-config"
+    agents.symlink_to(tools / "agents" / "agents-environment-config")  # the ~/.agent-tools spelling
+    skills = home / ".claude" / "skills" / "agents-environment-config"
+    skills.symlink_to(REPO / ".claude" / "skills")  # the direct-to-repo spelling
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+
+    for _ in range(2):
+        result = subprocess.run(["bash", str(SETUP)], input="", env=env, capture_output=True, text=True)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not os.path.lexists(agents) and not os.path.lexists(skills)
+
+    private = tmp_path / "my-agents"
+    private.mkdir()
+    agents.symlink_to(private)
+    result = subprocess.run(["bash", str(SETUP)], input="", env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert os.readlink(agents) == str(private)
+    assert "Left alone" in result.stdout

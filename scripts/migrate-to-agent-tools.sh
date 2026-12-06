@@ -17,6 +17,8 @@ NC='\033[0m' # No Color
 # Get the repository root
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source-path=SCRIPTDIR source=_aec-links.sh
+source "$SCRIPT_DIR/_aec-links.sh"
 
 # Target directories
 AGENT_TOOLS_DIR="$HOME/.agent-tools"
@@ -119,19 +121,9 @@ remove_symlink() {
         return 0  # nothing to remove, e.g. a rerun now that the Claude links are no longer recreated
     fi
 
-    if [ $# -gt 0 ]; then
-        local raw expected
-        # -n: no delimiter on GNU or BSD; the sentinel stops $( ) stripping newlines that belong to the target
-        raw="$(readlink -n "$path"; printf x)"
-        raw="${raw%x}"
-        for expected in "$@"; do
-            [ "$raw" = "$expected" ] && break
-            expected=""
-        done
-        if [ -z "$expected" ]; then
-            echo -e "  ${YELLOW}!${NC} Left alone: $description ($path -> $raw is not a link AEC wrote)"
-            return 0
-        fi
+    if [ $# -gt 0 ] && ! is_aec_written_link "$path" "$@"; then
+        echo -e "  ${YELLOW}!${NC} Left alone: $description ($path -> $(readlink "$path") is not a link AEC wrote)"
+        return 0
     fi
 
     if [ "$DRY_RUN" = true ]; then
