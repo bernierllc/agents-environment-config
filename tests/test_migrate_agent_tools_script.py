@@ -132,3 +132,53 @@ def test_rollback_restores_only_what_migration_changed(tmp_path: Path):
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     assert os.readlink(private) == private_target
     assert os.readlink(exact) == str(REPO / ".claude" / "skills")
+
+
+def _migrate_then_rollback(home: Path) -> subprocess.CompletedProcess:
+    backups = list(home.glob(".agent-tools-backup-*"))
+    assert len(backups) == 1
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    return subprocess.run(["bash", str(ROLLBACK), str(backups[0])], input="y\n", env=env, capture_output=True, text=True)
+
+
+def test_rollback_keeps_a_claude_link_made_after_migration(tmp_path: Path):
+    """A link made in the vacated slot after migration, even with an older migration's exact target, survives rollback."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(REPO / ".claude" / "agents")
+    migrated = _run(home)
+    assert migrated.returncode == 0, migrated.stdout + migrated.stderr
+    assert not os.path.lexists(slot)
+    new_target = str(home / ".agent-tools" / "agents" / "agents-environment-config")
+    slot.symlink_to(new_target)
+
+    rolled = _migrate_then_rollback(home)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert os.readlink(slot) == new_target
+    assert os.path.exists(slot)
+
+
+def test_rollback_keeps_agent_tools_for_a_preserved_link(tmp_path: Path):
+    """A relative Claude link through ~/.agent-tools that migration left in place still resolves after rollback."""
+    home = _home(tmp_path)
+    agents = home / ".claude" / "agents" / "agents-environment-config"
+    agents.symlink_to("../../.agent-tools/agents/agents-environment-config")
+    (home / ".claude" / "skills" / "agents-environment-config").symlink_to(REPO / ".claude" / "skills")
+    migrated = _run(home)
+    assert migrated.returncode == 0, migrated.stdout + migrated.stderr
+    assert os.path.exists(agents)
+
+    rolled = _migrate_then_rollback(home)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert os.readlink(agents) == "../../.agent-tools/agents/agents-environment-config"
+    assert os.path.exists(agents), "preserved link must still resolve"
+
+
+def test_migration_summary_describes_claude_removal(tmp_path: Path):
+    """With no Cursor directory the summary names the Claude removal and per-item installs, not the retired layout."""
+    home = _home(tmp_path)
+    (home / ".claude" / "agents" / "agents-environment-config").symlink_to(REPO / ".claude" / "agents")
+    migrated = _run(home)
+    assert migrated.returncode == 0, migrated.stdout + migrated.stderr
+    assert "Updated agent-specific symlinks" not in migrated.stdout
+    assert "aec install agent <name> -g" in migrated.stdout

@@ -74,9 +74,10 @@ echo ""
 
 # Confirm
 echo -e "${YELLOW}WARNING: This will:${NC}"
-echo "  1. Remove current ~/.agent-tools/ directory"
-echo "  2. Remove current agent symlinks (agents-environment-config)"
-echo "  3. Restore the old symlinks from backup"
+echo "  1. Remove current Cursor and ~/.agent-tools/ symlinks (agents-environment-config)"
+echo "  2. Remove ~/.agent-tools/ (kept while a link in a Claude catalog slot remains)"
+echo "  3. Restore the old symlinks from backup into empty slots"
+echo "  Nothing under ~/.claude is removed or replaced."
 echo ""
 echo -e "${BLUE}Note:${NC} Your custom content was never moved, so it's still in place."
 echo ""
@@ -100,13 +101,13 @@ remove_symlink() {
     fi
 }
 
-# Claude symlinks: current migration removes these and makes none, so a link here is the user's,
-# except the exact ~/.agent-tools link an older migration wrote
+# Claude: migration makes no links here, so any link in a catalog slot was left by migration or made after it.
+# Rollback never removes or replaces it, and keeps ~/.agent-tools so such a link still resolves.
+KEEP_AGENT_TOOLS=false
 for kind in agents skills; do
-    if is_aec_written_link "$CLAUDE_DIR/$kind/agents-environment-config" "$AGENT_TOOLS_DIR/$kind/agents-environment-config"; then
-        remove_symlink "$CLAUDE_DIR/$kind/agents-environment-config"
-    elif [ -L "$CLAUDE_DIR/$kind/agents-environment-config" ]; then
-        echo -e "  ${YELLOW}!${NC} Left alone: $CLAUDE_DIR/$kind/agents-environment-config (not a link AEC wrote)"
+    if [ -L "$CLAUDE_DIR/$kind/agents-environment-config" ]; then
+        KEEP_AGENT_TOOLS=true
+        echo -e "  ${YELLOW}!${NC} Left alone: $CLAUDE_DIR/$kind/agents-environment-config (rollback never touches ~/.claude links)"
     fi
 done
 
@@ -114,16 +115,20 @@ done
 remove_symlink "$CURSOR_DIR/rules/agents-environment-config"
 remove_symlink "$CURSOR_DIR/commands/agents-environment-config"
 
-# ~/.agent-tools/ symlinks
-remove_symlink "$AGENT_TOOLS_DIR/rules/agents-environment-config"
-remove_symlink "$AGENT_TOOLS_DIR/agents/agents-environment-config"
-remove_symlink "$AGENT_TOOLS_DIR/skills/agents-environment-config"
-remove_symlink "$AGENT_TOOLS_DIR/commands/agents-environment-config"
+# ~/.agent-tools/ symlinks, unless a Claude slot link may resolve through them
+if [ "$KEEP_AGENT_TOOLS" = false ]; then
+    remove_symlink "$AGENT_TOOLS_DIR/rules/agents-environment-config"
+    remove_symlink "$AGENT_TOOLS_DIR/agents/agents-environment-config"
+    remove_symlink "$AGENT_TOOLS_DIR/skills/agents-environment-config"
+    remove_symlink "$AGENT_TOOLS_DIR/commands/agents-environment-config"
+fi
 
 # --- Step 2: Remove ~/.agent-tools/ ---
 echo -e "\n${BLUE}Step 2: Removing ~/.agent-tools/...${NC}\n"
 
-if [ -d "$AGENT_TOOLS_DIR" ]; then
+if [ "$KEEP_AGENT_TOOLS" = true ]; then
+    echo -e "  ${YELLOW}!${NC} Kept ~/.agent-tools/: a link in a Claude catalog slot may resolve through it"
+elif [ -d "$AGENT_TOOLS_DIR" ]; then
     # Only remove if it's empty or only contains our structure
     if [ -f "$AGENT_TOOLS_DIR/.aec-managed" ]; then
         rm -rf "$AGENT_TOOLS_DIR"

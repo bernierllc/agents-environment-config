@@ -371,8 +371,11 @@ else
     echo ""
     echo -e "${BLUE}What changed:${NC}"
     echo "  • Created ~/.agent-tools/ with repo symlinks"
-    echo "  • Updated agent-specific symlinks to point through ~/.agent-tools/"
-    echo "  • Cursor rules still point directly to repo (keeps frontmatter)"
+    echo "  • Claude: removed only the exact whole-catalog links AEC wrote; linked nothing new under ~/.claude"
+    echo "    Install one at a time: 'aec install agent <name> -g' or 'aec install skill <name> -g'"
+    if [ -d "$CURSOR_DIR" ]; then
+        echo "  • Cursor commands point through ~/.agent-tools/; Cursor rules point directly to repo (keeps frontmatter)"
+    fi
     echo ""
     echo -e "${BLUE}Your content:${NC}"
     echo "  • Stayed in place (NOT moved)"
