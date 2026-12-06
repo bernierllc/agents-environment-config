@@ -228,3 +228,44 @@ class TestConsoleSection:
 
         captured = capsys.readouterr()
         assert "My Section" in captured.out
+
+
+class TestSectionKeepsWarnings:
+    """A collapsing section stays on screen when it printed a warning or error."""
+
+    def _run(self, monkeypatch, body):
+        out = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", out)
+        monkeypatch.setattr(Console, "_sections_enabled", True)
+        body()
+        return out.getvalue()
+
+    def test_clean_section_collapses(self, monkeypatch):
+        def body():
+            with Console.section("s", delay=0):
+                Console.info("fine")
+        assert Console.CURSOR_UP in self._run(monkeypatch, body)
+
+    @pytest.mark.parametrize("emit", ["warning", "error"])
+    def test_flagged_section_stays(self, monkeypatch, emit):
+        def body():
+            with Console.section("s", delay=0):
+                getattr(Console, emit)("look at this: rm x")
+        out = self._run(monkeypatch, body)
+        assert Console.CURSOR_UP not in out
+        assert "look at this: rm x" in out
+
+    def test_outer_section_stays_when_inner_warned(self, monkeypatch):
+        def body():
+            with Console.section("outer", delay=0):
+                with Console.section("inner", delay=0):
+                    Console.warning("keep me")
+        assert Console.CURSOR_UP not in self._run(monkeypatch, body)
+
+    def test_next_section_collapses_again(self, monkeypatch):
+        def body():
+            with Console.section("a", delay=0):
+                Console.warning("w")
+            with Console.section("b", delay=0):
+                Console.info("fine")
+        assert self._run(monkeypatch, body).count(Console.CURSOR_UP) >= 1

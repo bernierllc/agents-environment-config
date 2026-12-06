@@ -67,6 +67,7 @@ class Console:
 
     # Check if section-replace UX is enabled
     _sections_enabled: Optional[bool] = None
+    _section_flagged: bool = False  # a warning or error was printed in the current section
 
     @classmethod
     def _should_use_colors(cls) -> bool:
@@ -142,15 +143,20 @@ class Console:
         # Install line-counting stream
         counter = _LineCountingStream(real_stdout)
         sys.stdout = counter
+        outer_flagged, cls._section_flagged = cls._section_flagged, False
         try:
             yield
         except BaseException:
             # On exception, restore stdout but do NOT collapse
             sys.stdout = real_stdout
+            cls._section_flagged = True
             raise
         else:
-            # Clean exit — collapse the section
             sys.stdout = real_stdout
+            if cls._section_flagged:
+                # A warning or error must stay on screen, so the section is not collapsed
+                return
+            # Clean exit — collapse the section
             total_lines = counter.line_count + subheader_lines
             time.sleep(delay)
 
@@ -162,6 +168,9 @@ class Console:
             symbol = cls._colorize(cls.GREEN, "✓")
             real_stdout.write(f"  {symbol} {name}\n")
             real_stdout.flush()
+        finally:
+            # An enclosing section must not collapse over a warning shown inside this one
+            cls._section_flagged = outer_flagged or cls._section_flagged
 
     @classmethod
     def _colorize(cls, color: str, text: str) -> str:
@@ -180,6 +189,7 @@ class Console:
     @classmethod
     def error(cls, msg: str, indent: int = 2) -> None:
         """Print an error message with red X."""
+        cls._section_flagged = True
         prefix = " " * indent
         symbol = cls._colorize(cls.RED, "✗")
         print(f"{prefix}{symbol} {msg}")
@@ -187,6 +197,7 @@ class Console:
     @classmethod
     def warning(cls, msg: str, indent: int = 2) -> None:
         """Print a warning message with yellow symbol."""
+        cls._section_flagged = True
         prefix = " " * indent
         symbol = cls._colorize(cls.YELLOW, "⚠")
         print(f"{prefix}{symbol} {msg}")

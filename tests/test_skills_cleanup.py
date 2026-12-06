@@ -186,7 +186,41 @@ class TestAgentsCatalogLinkCleanup:
         os.symlink(str(alias / ".claude" / "agents"), link)
         self._run(claude_skills, tools)
         assert os.path.lexists(link)
-        assert "rm " in capsys.readouterr().out
+        from aec.commands.install import remove_link_command
+
+        assert remove_link_command(link) in capsys.readouterr().out
+
+    @pytest.mark.skipif(os.name == "nt", reason="the \\\\?\\ prefix is only stripped for Windows junctions")
+    def test_posix_keeps_link_spelled_with_windows_prefix(self, temp_dir: Path):
+        claude_skills, claude_agents, tools = self._dirs(temp_dir)
+        link = claude_agents / "agents-environment-config"
+        target = "\\\\?\\" + str(tools / "agents" / "agents-environment-config")
+        os.symlink(target, link)
+        self._run(claude_skills, tools)
+        assert os.readlink(link) == target
+
+    def test_case_variant_of_catalog_is_reported_not_removed(self, temp_dir: Path, monkeypatch, capsys):
+        claude_skills, claude_agents, tools = self._dirs(temp_dir)
+        repo = temp_dir / "checkout"
+        (repo / ".claude" / "agents").mkdir(parents=True)
+        variant = temp_dir / "CHECKOUT"
+        if not variant.exists():
+            pytest.skip("case-sensitive filesystem")
+        monkeypatch.setattr("aec.commands.install.get_repo_root", lambda: repo)
+        link = claude_agents / "agents-environment-config"
+        os.symlink(str(variant / ".claude" / "agents"), link)
+        self._run(claude_skills, tools)
+        assert os.path.lexists(link)
+        assert "reaches AEC's whole agent catalog" in capsys.readouterr().out
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX quoting")
+    def test_removal_command_quotes_path_with_space(self, temp_dir: Path):
+        import shlex
+
+        from aec.commands.install import remove_link_command
+
+        path = temp_dir / "test home" / ".claude" / "agents" / "agents-environment-config"
+        assert shlex.split(remove_link_command(path)) == ["rm", str(path)]
 
     def test_keeps_aec_skills_target_in_agents_slot(self, temp_dir: Path):
         claude_skills, claude_agents, tools = self._dirs(temp_dir)

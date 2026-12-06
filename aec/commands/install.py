@@ -89,7 +89,7 @@ def is_aec_agents_catalog_link(link_path: Path, agent_tools_dir: Optional[Path] 
         raw = os.readlink(link_path)
     except OSError:
         return False
-    if raw.startswith("\\\\?\\"):  # Windows junctions read back with the \\?\ prefix
+    if os.name == "nt" and raw.startswith("\\\\?\\"):  # Windows junctions read back with the \\?\ prefix
         raw = raw[4:]
     return raw in _aec_agents_catalog_targets(agent_tools_dir)
 
@@ -100,13 +100,28 @@ def resolves_to_aec_agents_catalog(link_path: Path, agent_tools_dir: Optional[Pa
     The old shell installer wrote the checkout path as seen through `pwd`, so a checkout reached
     through a symlinked directory left a link that is AEC's but does not match exactly. Such a link
     still loads the whole catalog, so it is reported with the command to remove it, never deleted.
+    Identity is the filesystem's (os.path.samefile), so case-insensitive volumes match too.
     """
     from ..lib import is_symlink
 
-    if not is_symlink(link_path) or not link_path.exists():
+    if not is_symlink(link_path):
         return False
-    real = os.path.realpath(link_path)
-    return any(os.path.realpath(t) == real for t in _aec_agents_catalog_targets(agent_tools_dir))
+    for target in _aec_agents_catalog_targets(agent_tools_dir):
+        try:
+            if os.path.samefile(link_path, target):
+                return True
+        except OSError:  # dangling link or missing target: not the catalog
+            continue
+    return False
+
+
+def remove_link_command(link_path: Path) -> str:
+    """The shell command a user runs to remove one link by hand, with the path quoted."""
+    if os.name == "nt":
+        return f'rmdir "{link_path}"'
+    import shlex
+
+    return f"rm {shlex.quote(str(link_path))}"
 
 
 def _cleanup_agents_catalog_link(
@@ -120,7 +135,7 @@ def _cleanup_agents_catalog_link(
         if resolves_to_aec_agents_catalog(link_path, agent_tools_dir):
             Console.warning(
                 f"{link_path} -> {get_symlink_target(link_path)} reaches AEC's whole agent catalog through another path. "
-                f"Not removed automatically; if you did not make it, remove it with: rm {link_path}"
+                f"Not removed automatically; if you did not make it, remove it with: {remove_link_command(link_path)}"
             )
         elif is_symlink(link_path):
             Console.info(f"Left alone: {link_path} -> {get_symlink_target(link_path)} is not AEC's catalog link")
