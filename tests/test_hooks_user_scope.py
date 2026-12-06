@@ -174,6 +174,42 @@ def test_org_apply_installs_user_scope_hook_on_clean_home(home, tmp_path):
     assert len(_commands(home)) == 1
 
 
+def test_global_upgrade_refreshes_user_scope_hooks(home, tmp_path):
+    from aec.commands.upgrade import _refresh_upgrade_hooks
+    dst = _install(_make_skill(tmp_path / "v1"), home)
+    assert len(_commands(home)) == 1
+    hooks = json.loads((dst / "hooks.json").read_text())
+    (dst / "scripts" / "other.py").write_text("print('other')\n")
+    hooks["hooks"].append({"id": "second", "event": "session_start",
+                           "command": f"aec run-script {NAME} other.py", "description": "d"})
+    (dst / "hooks.json").write_text(json.dumps(hooks))
+    _refresh_upgrade_hooks("global", "skills", NAME, "1.0.0", dst, True)
+    assert len(_commands(home)) == 2
+    (dst / "hooks.json").unlink()
+    _refresh_upgrade_hooks("global", "skills", NAME, "1.0.0", dst, True)
+    assert _commands(home) == []
+
+
+def test_repo_skill_that_becomes_user_scope_loses_its_repo_hooks(home, tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True)
+    dst = repo / ".claude" / "skills" / NAME
+
+    def install(src):
+        _install_single_item(
+            item_type="skill", plural="skills", name=NAME, src=src, dst=dst,
+            target_dir=dst.parent, scope_key=str(repo),
+            manifest_file=home / "manifest.json", item_info={"version": "1.0.0"}, yes=True,
+        )
+
+    install(_make_skill(tmp_path / "r", scope="repo"))
+    assert (repo / ".aec" / "installed-hooks" / f"skill.{NAME}.json").is_file()
+    install(_make_skill(tmp_path / "u", scope="user"))
+    assert not (repo / ".aec" / "installed-hooks" / f"skill.{NAME}.json").exists()
+    settings = json.loads((repo / ".claude" / "settings.json").read_text())
+    assert not settings.get("hooks", {}).get("SessionStart")
+
+
 class TestManifest:
     def _load(self, tmp_path, scope):
         return load_hooks_file(_make_skill(tmp_path, scope=scope) / "hooks.json")

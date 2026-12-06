@@ -30,6 +30,36 @@ def hooks_root_for(item_dir: Path, scope_key: str) -> Path | None:
     return None if scope_key == "global" else Path(scope_key)
 
 
+def sync_item_hooks(
+    *,
+    item_type: str,
+    item_key: str,
+    item_version: str,
+    item_dir: Path,
+    scope_key: str,
+    allow_custom_check: bool = False,
+    assume_yes: bool = False,
+) -> bool:
+    """Make the hooks wired for an install at `scope_key` match the item's manifest.
+
+    Wires the manifest where `hooks_root_for` says. When the manifest has no
+    hooks, or now declares a scope that does not belong to this install (a
+    repo skill that became `scope: user`, or the reverse), the hooks this
+    install recorded earlier are removed instead of being left firing.
+    Returns True if hooks were wired.
+    """
+    scope_root = Path.home() if scope_key == "global" else Path(scope_key)
+    target = hooks_root_for(item_dir, scope_key) if (item_dir / "hooks.json").is_file() else None
+    if target is None:
+        remove_hooks_for_item(item_type=item_type, item_key=item_key, repo_root=scope_root)
+        return False
+    return install_hooks_for_item(
+        item_type=item_type, item_key=item_key, item_version=item_version,
+        item_dir=item_dir, repo_root=target,
+        allow_custom_check=allow_custom_check, assume_yes=assume_yes,
+    )
+
+
 def install_hooks_for_item(
     *,
     item_type: str,
@@ -80,7 +110,12 @@ def remove_hooks_for_item(
     """
     from .state import _state_path, load_state, remove_state
 
-    sp = _state_path(repo_root, item_type=item_type, item_key=item_key)
+    try:
+        sp = _state_path(repo_root, item_type=item_type, item_key=item_key)
+    except ValueError:
+        # A grouped key such as "group/rule" is rejected as a state key, so
+        # hooks were never recorded for it and there is nothing to remove.
+        return False
     if not sp.exists():
         return False
     state = load_state(repo_root, item_type=item_type, item_key=item_key)

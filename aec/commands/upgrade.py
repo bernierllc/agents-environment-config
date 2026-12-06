@@ -652,17 +652,11 @@ def _upgrade_scope(
 
 def _refresh_upgrade_hooks(scope, item_type, name, version, item_dir, yes):
     """Finish setup before recording the new version, including retry/adoption."""
-    if scope == "global":
-        return
-    from ..lib.hooks.lifecycle import install_hooks_for_item, remove_hooks_for_item
+    from ..lib.hooks.lifecycle import sync_item_hooks
 
-    repo_root = Path(scope)
-    if not (item_dir / "hooks.json").exists():
-        remove_hooks_for_item(item_type=item_type[:-1], item_key=name, repo_root=repo_root)
-        return
-    install_hooks_for_item(
+    sync_item_hooks(
         item_type=item_type[:-1], item_key=name, item_version=version,
-        item_dir=item_dir, repo_root=repo_root,
+        item_dir=item_dir, scope_key=scope,
         allow_custom_check=yes, assume_yes=yes,
     )
 
