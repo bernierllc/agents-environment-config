@@ -126,6 +126,20 @@ remove_symlink() {
     echo -e "  ${GREEN}✓${NC} Removed: $description ($path)"
 }
 
+# AEC's whole-catalog Claude link: absent is fine (a rerun), a user's own link stays.
+remove_catalog_link() {
+    local path="$1" kind="$2" description="$3"
+    [ -L "$path" ] || return 0
+    local target
+    target=$(readlink "$path")
+    case "$target" in
+        "$REPO_ROOT/.claude/$kind"|"$AGENT_TOOLS_DIR/$kind/agents-environment-config")
+            remove_symlink "$path" "$description" ;;
+        *)
+            echo -e "  ${YELLOW}⚠${NC} $path -> $target is not AEC's catalog link - left alone" ;;
+    esac
+}
+
 create_dir() {
     local path="$1"
 
@@ -266,8 +280,8 @@ fi
 echo -e "\n${BLUE}Step 5: Removing old symlinks...${NC}\n"
 
 # Remove old Claude symlinks
-remove_symlink "$CLAUDE_DIR/agents/agents-environment-config" "Claude agents"
-remove_symlink "$CLAUDE_DIR/skills/agents-environment-config" "Claude skills"
+remove_catalog_link "$CLAUDE_DIR/agents/agents-environment-config" agents "Claude agents"
+remove_catalog_link "$CLAUDE_DIR/skills/agents-environment-config" skills "Claude skills"
 
 # Remove old Cursor symlinks
 remove_symlink "$CURSOR_DIR/rules/agents-environment-config" "Cursor rules"

@@ -1,6 +1,7 @@
 """Install command: aec install - Full setup of agents-environment-config."""
 
 import json
+import os
 import shlex
 from pathlib import Path
 from typing import Optional
@@ -61,6 +62,33 @@ def _update_submodules_from_config(repo_root: Path, dry_run: bool = False) -> No
                 Console.warning(f"{display}: {result}")
 
 
+def is_aec_catalog_link(link_path: Path, agent_tools_dir: Optional[Path] = None) -> bool:
+    """True when AEC made this whole-catalog link (cleanup and doctor both ask this).
+
+    Exact targets only: the catalog paths AEC's Python and shell installers
+    linked to, or AEC's managed-symlink record once that record file exists.
+    The record's pre-file adoption guesses by substring, so it is not used here:
+    a user's own link at the same path is left alone.
+    """
+    from ..lib import AGENT_TOOLS_DIR, get_repo_root, get_symlink_target, is_our_symlink, is_symlink
+    from ..lib import managed_symlinks
+
+    if not is_symlink(link_path):
+        return False
+    name = "agents-environment-config"
+    tools = agent_tools_dir or AGENT_TOOLS_DIR
+    known = [tools / "agents" / name, tools / "skills" / name]
+    repo = get_repo_root()
+    if repo is not None:
+        known += [repo / ".claude" / "agents", repo / ".claude" / "skills"]
+    target = get_symlink_target(link_path)
+    if target is not None and managed_symlinks.normalize_target(link_path, str(target)) in {
+        os.path.normpath(str(p)) for p in known
+    }:
+        return True
+    return managed_symlinks.MANAGED_SYMLINKS_PATH.exists() and is_our_symlink(link_path)
+
+
 def _cleanup_legacy_symlinks(
     claude_skills_dir: Optional[Path] = None,
     agent_tools_skills_dir: Optional[Path] = None,
@@ -69,9 +97,9 @@ def _cleanup_legacy_symlinks(
 ) -> None:
     """Remove AEC-created whole-catalog skill and Claude agent links from known paths.
 
-    Ownership is AEC's managed-symlink record (is_our_symlink), which also
-    adopts pre-record links at these fixed paths; a user's own link is left
-    alone. remove_symlink handles Windows junctions and forgets the record.
+    Ownership is is_aec_catalog_link (exact targets or AEC's record); a user's
+    own link is left alone. remove_symlink handles Windows junctions and
+    forgets the record.
     """
     if claude_skills_dir is None:
         from ..lib import CLAUDE_DIR
@@ -88,10 +116,10 @@ def _cleanup_legacy_symlinks(
         claude_agents_dir / "agents-environment-config",
     ]
 
-    from ..lib import is_our_symlink, remove_symlink
+    from ..lib import remove_symlink
 
     for link_path in targets:
-        if not is_our_symlink(link_path):
+        if not is_aec_catalog_link(link_path, agent_tools_skills_dir.parent):
             continue
         if dry_run:
             Console.info(f"Would remove legacy symlink: {link_path}")

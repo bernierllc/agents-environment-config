@@ -15,7 +15,6 @@ from ..lib import (
     CLAUDE_DIR,
     CURSOR_DIR,
     is_symlink,
-    is_our_symlink,
     get_symlink_target,
     list_repos,
 )
@@ -309,7 +308,9 @@ def run_doctor() -> Tuple[bool, List[str]]:
         # The whole-catalog agents link put every catalog agent into every prompt;
         # agents now install one at a time, and `aec install` removes this link.
         agents_link = CLAUDE_DIR / "agents" / "agents-environment-config"
-        if is_our_symlink(agents_link):
+        from .install import is_aec_catalog_link
+
+        if is_aec_catalog_link(agents_link):
             Console.warning(f"  └─ agents/agents-environment-config links the whole agent catalog")
             Console.info(f"     Run: {Console.cmd('aec install')} to remove it; add agents with {Console.cmd('aec install agent <name>')}")
             issues.append("legacy whole-catalog link at ~/.claude/agents/agents-environment-config")

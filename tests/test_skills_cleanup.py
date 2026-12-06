@@ -260,10 +260,53 @@ class TestAgentCatalogLink:
         (claude / "skills").mkdir(parents=True)
         junction = claude / "agents" / "agents-environment-config"
         junction.mkdir(parents=True)  # stands in for a junction: a dir that is_symlink() misses
+        catalog = temp_dir / ".agent-tools" / "agents" / "agents-environment-config"
         removed = []
-        monkeypatch.setattr("aec.lib.is_our_symlink", lambda p: Path(p) == junction)
+        monkeypatch.setattr("aec.lib.is_symlink", lambda p: Path(p) == junction)
+        monkeypatch.setattr("aec.lib.get_symlink_target", lambda p: catalog)
         monkeypatch.setattr("aec.lib.remove_symlink", lambda p: removed.append(Path(p)) or True)
 
         self._cleanup(claude, temp_dir)
 
         assert removed == [junction]
+
+    def test_cleanup_without_record_keeps_link_that_only_looks_like_aec(self, temp_dir: Path):
+        """No record file: only an exact AEC target counts, not a substring like .agent-tools."""
+        claude = temp_dir / ".claude"
+        (claude / "skills").mkdir(parents=True)
+        (claude / "agents").mkdir()
+        mine = temp_dir / "archive" / ".agent-tools" / "custom-agents"
+        mine.mkdir(parents=True)
+        link = claude / "agents" / "agents-environment-config"
+        link.symlink_to(mine)
+
+        self._cleanup(claude, temp_dir)
+
+        assert link.is_symlink()
+
+    def test_cleanup_removes_old_shell_installer_link_when_record_exists(self, temp_dir: Path, monkeypatch):
+        """The old shell installer never recorded its links; its exact target still marks them AEC's."""
+        from aec.lib.managed_symlinks import record_symlink
+
+        tools = temp_dir / ".agent-tools"
+        monkeypatch.setattr("aec.lib.AGENT_TOOLS_DIR", tools)
+        claude = temp_dir / ".claude"
+        (claude / "skills").mkdir(parents=True)
+        (claude / "agents").mkdir()
+        record_symlink(temp_dir / "unrelated", temp_dir)  # the record file exists
+        links = []
+        for kind in ("agents", "skills"):
+            catalog = tools / kind / "agents-environment-config"
+            catalog.mkdir(parents=True)
+            link = claude / kind / "agents-environment-config"
+            link.symlink_to(catalog)
+            links.append(link)
+
+        self._cleanup(claude, temp_dir)
+
+        assert not any(link.is_symlink() for link in links)
+
+        from aec.commands.install import is_aec_catalog_link
+        link = links[0]
+        link.symlink_to(tools / "agents" / "agents-environment-config")
+        assert is_aec_catalog_link(link)  # doctor's check agrees

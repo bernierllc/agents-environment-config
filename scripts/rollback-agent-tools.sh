@@ -97,9 +97,15 @@ remove_symlink() {
     fi
 }
 
-# Claude symlinks
-remove_symlink "$CLAUDE_DIR/agents/agents-environment-config"
-remove_symlink "$CLAUDE_DIR/skills/agents-environment-config"
+# Claude catalog links: migration no longer makes them, so only AEC's own target goes
+for kind in agents skills; do
+    link="$CLAUDE_DIR/$kind/agents-environment-config"
+    if [ -L "$link" ] && [ "$(readlink "$link")" = "$AGENT_TOOLS_DIR/$kind/agents-environment-config" ]; then
+        remove_symlink "$link"
+    elif [ -L "$link" ]; then
+        echo -e "  ${YELLOW}⚠${NC} $link is not AEC's catalog link - left alone"
+    fi
+done
 
 # Cursor symlinks
 remove_symlink "$CURSOR_DIR/rules/agents-environment-config"
@@ -135,6 +141,12 @@ while IFS= read -r line; do
     symlink_target=$(echo "$line" | cut -d'>' -f2 | sed 's/^ //')
 
     if [ -n "$symlink_path" ] && [ -n "$symlink_target" ]; then
+        # A path someone filled after migration is theirs: never overwrite it
+        if [ -e "$symlink_path" ] || [ -L "$symlink_path" ]; then
+            echo -e "  ${YELLOW}⚠${NC} $symlink_path is in use - not restored"
+            continue
+        fi
+
         # Create parent directory if needed
         mkdir -p "$(dirname "$symlink_path")"
 
