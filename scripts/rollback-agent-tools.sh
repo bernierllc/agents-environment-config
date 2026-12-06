@@ -13,11 +13,7 @@ NC='\033[0m' # No Color
 
 # Target directories
 AGENT_TOOLS_DIR="$HOME/.agent-tools"
-CLAUDE_DIR="$HOME/.claude"
 CURSOR_DIR="$HOME/.cursor"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source-path=SCRIPTDIR source=_aec-links.sh
-source "$SCRIPT_DIR/_aec-links.sh"
 
 # Check for backup directory argument
 BACKUP_DIR="$1"
@@ -74,10 +70,9 @@ echo ""
 
 # Confirm
 echo -e "${YELLOW}WARNING: This will:${NC}"
-echo "  1. Remove current Cursor and ~/.agent-tools/ symlinks (agents-environment-config)"
-echo "  2. Remove ~/.agent-tools/ (kept while a link in a Claude catalog slot remains)"
-echo "  3. Restore the old symlinks from backup into empty slots"
-echo "  Nothing under ~/.claude is removed or replaced."
+echo "  Restore each backed-up symlink into its slot when the slot is empty, or when it holds"
+echo "  the exact link migration put there. Any other entry is left alone and reported."
+echo "  Nothing else is removed: ~/.agent-tools/ and every other link stay in place."
 echo ""
 echo -e "${BLUE}Note:${NC} Your custom content was never moved, so it's still in place."
 echo ""
@@ -88,60 +83,29 @@ if [[ ! $REPLY =~ ^[Yy]$ ]]; then
     exit 0
 fi
 
-# --- Step 1: Remove new symlinks ---
-echo -e "\n${BLUE}Step 1: Removing current symlinks...${NC}\n"
+# --- Restore old symlinks ---
+echo -e "\n${BLUE}Restoring old symlinks...${NC}\n"
 
-remove_symlink() {
-    local path="$1"
-    if [ -L "$path" ]; then
-        rm "$path"
-        echo -e "  ${GREEN}✓${NC} Removed: $path"
-    elif [ -e "$path" ]; then
-        echo -e "  ${YELLOW}⚠${NC} $path exists but is not a symlink - skipping"
-    fi
+# raw_target <path>: the link text byte for byte (-n: no delimiter on GNU or BSD; the sentinel keeps trailing newlines)
+raw_target() {
+    local raw
+    raw="$(readlink -n "$1"; printf x)"
+    printf '%s' "${raw%x}"
 }
 
-# Claude: migration makes no links here, so any link in a catalog slot was left by migration or made after it.
-# Rollback never removes or replaces it, and keeps ~/.agent-tools so such a link still resolves.
-KEEP_AGENT_TOOLS=false
-for kind in agents skills; do
-    if [ -L "$CLAUDE_DIR/$kind/agents-environment-config" ]; then
-        KEEP_AGENT_TOOLS=true
-        echo -e "  ${YELLOW}!${NC} Left alone: $CLAUDE_DIR/$kind/agents-environment-config (rollback never touches ~/.claude links)"
-    fi
-done
-
-# Cursor symlinks
-remove_symlink "$CURSOR_DIR/rules/agents-environment-config"
-remove_symlink "$CURSOR_DIR/commands/agents-environment-config"
-
-# ~/.agent-tools/ symlinks, unless a Claude slot link may resolve through them
-if [ "$KEEP_AGENT_TOOLS" = false ]; then
-    remove_symlink "$AGENT_TOOLS_DIR/rules/agents-environment-config"
-    remove_symlink "$AGENT_TOOLS_DIR/agents/agents-environment-config"
-    remove_symlink "$AGENT_TOOLS_DIR/skills/agents-environment-config"
-    remove_symlink "$AGENT_TOOLS_DIR/commands/agents-environment-config"
+# The exact link migrate-to-agent-tools.sh writes into a slot it replaces, or nothing.
+# The rules link names the checkout, which the migration marker records.
+MIGRATED_REPO_ROOT=""
+if [ -f "$AGENT_TOOLS_DIR/.aec-managed" ]; then
+    MIGRATED_REPO_ROOT="$(sed -n 's/^# Source: //p' "$AGENT_TOOLS_DIR/.aec-managed" | head -1)"
 fi
-
-# --- Step 2: Remove ~/.agent-tools/ ---
-echo -e "\n${BLUE}Step 2: Removing ~/.agent-tools/...${NC}\n"
-
-if [ "$KEEP_AGENT_TOOLS" = true ]; then
-    echo -e "  ${YELLOW}!${NC} Kept ~/.agent-tools/: a link in a Claude catalog slot may resolve through it"
-elif [ -d "$AGENT_TOOLS_DIR" ]; then
-    # Only remove if it's empty or only contains our structure
-    if [ -f "$AGENT_TOOLS_DIR/.aec-managed" ]; then
-        rm -rf "$AGENT_TOOLS_DIR"
-        echo -e "  ${GREEN}✓${NC} Removed ~/.agent-tools/"
-    else
-        echo -e "  ${YELLOW}⚠${NC} ~/.agent-tools/ doesn't have .aec-managed marker - preserving"
-    fi
-else
-    echo -e "  ${YELLOW}⚠${NC} ~/.agent-tools/ not found"
-fi
-
-# --- Step 3: Restore old symlinks ---
-echo -e "\n${BLUE}Step 3: Restoring old symlinks...${NC}\n"
+migration_link_for() {
+    case "$1" in
+        "$CURSOR_DIR/commands/agents-environment-config") printf '%s' "$AGENT_TOOLS_DIR/commands/agents-environment-config" ;;
+        "$CURSOR_DIR/rules/agents-environment-config") [ -n "$MIGRATED_REPO_ROOT" ] && printf '%s' "$MIGRATED_REPO_ROOT/.cursor/rules" ;;
+    esac
+    return 0
+}
 
 while IFS= read -r line; do
     # Parse "path -> target" format
@@ -149,28 +113,46 @@ while IFS= read -r line; do
     symlink_target=$(echo "$line" | cut -d'>' -f2 | sed 's/^ //')
 
     if [ -n "$symlink_path" ] && [ -n "$symlink_target" ]; then
-        # Never replace an entry made after migration
-        if [ -e "$symlink_path" ] || [ -L "$symlink_path" ]; then
-            echo -e "  ${YELLOW}!${NC} Left alone: $symlink_path already exists; not restored"
+        if [ -L "$symlink_path" ]; then
+            current="$(raw_target "$symlink_path")"
+            migrated="$(migration_link_for "$symlink_path")"
+            if [ "$current" = "$symlink_target" ]; then
+                echo -e "  ${GREEN}✓${NC} Already in place: $symlink_path → $symlink_target"
+                continue
+            elif [ -n "$migrated" ] && [ "$current" = "$migrated" ]; then
+                rm "$symlink_path"
+            else
+                echo -e "  ${YELLOW}!${NC} Left alone: $symlink_path → $current (not the link migration made); not restored"
+                continue
+            fi
+        elif [ -e "$symlink_path" ]; then
+            echo -e "  ${YELLOW}!${NC} Left alone: $symlink_path exists and is not a symlink; not restored"
             continue
         fi
-        # Create parent directory if needed
         mkdir -p "$(dirname "$symlink_path")"
 
-        # Check if target exists
-        if [ -e "$symlink_target" ]; then
-            ln -s "$symlink_target" "$symlink_path"
+        # A relative target is relative to the link's directory, not to the cwd
+        case "$symlink_target" in
+            /*) resolved="$symlink_target" ;;
+            *) resolved="$(dirname "$symlink_path")/$symlink_target" ;;
+        esac
+        ln -s "$symlink_target" "$symlink_path"
+        if [ -e "$resolved" ]; then
             echo -e "  ${GREEN}✓${NC} Restored: $symlink_path → $symlink_target"
         else
-            echo -e "  ${YELLOW}⚠${NC} Target doesn't exist, creating anyway: $symlink_path → $symlink_target"
-            ln -s "$symlink_target" "$symlink_path"
+            echo -e "  ${YELLOW}⚠${NC} Restored, but the target does not exist: $symlink_path → $symlink_target"
         fi
     fi
 done < "$BACKUP_DIR/symlinks.txt"
 
+if [ -d "$AGENT_TOOLS_DIR" ]; then
+    echo -e "\n  ${BLUE}Note:${NC} ~/.agent-tools/ is kept; links may still resolve through it."
+    echo "  Delete it yourself once nothing points into it."
+fi
+
 # --- Summary ---
 echo -e "\n${BLUE}=== Rollback Complete ===${NC}\n"
-echo -e "${GREEN}✓${NC} Restored old symlink structure"
+echo -e "${GREEN}✓${NC} Restored the backed-up symlinks that could be restored"
 echo ""
 echo -e "${BLUE}Note:${NC} The backup directory has been preserved at:"
 echo "  $BACKUP_DIR"

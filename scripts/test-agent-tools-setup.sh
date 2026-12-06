@@ -284,8 +284,8 @@ test_rollback() {
 
     echo -e "\n${BLUE}Verifying rollback results...${NC}\n"
 
-    # ~/.agent-tools/ should be removed
-    assert_not_exists "$TEST_HOME/.agent-tools" "~/.agent-tools/ (should be removed)"
+    # Rollback deletes nothing: ~/.agent-tools/ stays so links through it still resolve
+    assert_dir_exists "$TEST_HOME/.agent-tools" "~/.agent-tools/ (kept)"
 
     # Old symlinks should be restored (pointing to repo, not ~/.agent-tools/)
     assert_symlink_exists "$TEST_HOME/.claude/agents/agents-environment-config" "Restored Claude agents symlink"

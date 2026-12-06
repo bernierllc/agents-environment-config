@@ -182,3 +182,67 @@ def test_migration_summary_describes_claude_removal(tmp_path: Path):
     assert migrated.returncode == 0, migrated.stdout + migrated.stderr
     assert "Updated agent-specific symlinks" not in migrated.stdout
     assert "aec install agent <name> -g" in migrated.stdout
+
+
+def test_rollback_restores_an_agent_tools_spelling_that_resolves(tmp_path: Path):
+    """Codex r14: a backed-up exact `~/.agent-tools` Claude link comes back working, since rollback keeps ~/.agent-tools."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    spelled = str(home / ".agent-tools" / "agents" / "agents-environment-config")
+    slot.symlink_to(spelled)
+    assert _run(home).returncode == 0
+    assert not os.path.lexists(slot)
+
+    rolled = _migrate_then_rollback(home)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert os.readlink(slot) == spelled
+    assert os.path.exists(slot), "restored link must resolve"
+
+
+def test_rollback_keeps_per_item_links_into_agent_tools_working(tmp_path: Path):
+    """Codex r14: a user's per-item link into ~/.agent-tools still resolves after rollback."""
+    home = _home(tmp_path)
+    (home / ".claude" / "skills" / "agents-environment-config").symlink_to(REPO / ".claude" / "skills")
+    assert _run(home).returncode == 0
+    agent = next((home / ".agent-tools" / "agents" / "agents-environment-config").glob("*.md"))
+    mine = home / ".claude" / "agents" / "my-agent.md"
+    mine.symlink_to(agent)
+
+    rolled = _migrate_then_rollback(home)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert mine.exists(), "per-item link must still resolve"
+
+
+def test_rollback_restores_cursor_links_migration_replaced_and_keeps_later_ones(tmp_path: Path):
+    """Rollback replaces only the exact Cursor links migration wrote; a link the user made after migration stays."""
+    home = _home(tmp_path)
+    old_rules, old_commands = tmp_path / "old-rules", tmp_path / "old-commands"
+    old_rules.mkdir()
+    old_commands.mkdir()
+    rules = home / ".cursor" / "rules" / "agents-environment-config"
+    commands = home / ".cursor" / "commands" / "agents-environment-config"
+    rules.parent.mkdir(parents=True)
+    commands.parent.mkdir(parents=True)
+    rules.symlink_to(old_rules)
+    commands.symlink_to(old_commands)
+    assert _run(home).returncode == 0
+    assert os.readlink(commands) == str(home / ".agent-tools" / "commands" / "agents-environment-config")
+    commands.unlink()
+    commands.symlink_to(tmp_path)  # the user's own link, made after migration
+
+    rolled = _migrate_then_rollback(home)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert os.readlink(rules) == str(old_rules)
+    assert os.readlink(commands) == str(tmp_path)
+    assert "Left alone" in rolled.stdout
+
+
+def test_rollback_runs_through_a_symlink_in_another_directory(tmp_path: Path):
+    """Codex r14: rollback needs no sibling files, so a symlinked copy still prints its usage."""
+    link = tmp_path / "bin" / "rollback"
+    link.parent.mkdir()
+    link.symlink_to(ROLLBACK)
+    env = {"HOME": str(_home(tmp_path)), "PATH": os.environ["PATH"]}
+    result = subprocess.run(["bash", str(link)], input="", env=env, capture_output=True, text=True)
+    assert result.returncode == 1
+    assert "Usage:" in result.stdout, result.stdout + result.stderr
