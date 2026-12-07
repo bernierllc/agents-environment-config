@@ -14,6 +14,7 @@ from ..lib import (
     ensure_directory,
     create_symlink,
     remove_symlink,
+    remove_link_if,
     is_symlink,
     is_our_symlink,
     get_symlink_target,
@@ -201,28 +202,6 @@ def setup(dry_run: bool = False) -> None:
         Console.print("      └── [for future use - Cursor global commands currently broken]")
 
 
-def _remove_recorded_link(slot: Path, recorded: str, aside: Path) -> bool:
-    """Remove `slot` only while it is still the link recorded in the backup.
-
-    The entry is renamed aside before it is checked, so the entry checked is the entry deleted.
-    A different entry stays at the slot if it was there before the move, or is kept at `aside` if it
-    was swapped in during it; either way it is named, never removed.
-    """
-    if not is_symlink(slot) or os.readlink(slot) != recorded:
-        Console.notice(f"Left alone: {slot} changed after the backup; not removed")
-        return False
-    try:
-        os.rename(slot, aside)
-    except FileNotFoundError:
-        Console.notice(f"Left alone: {slot} was removed after the backup")
-        return False
-    if is_symlink(aside) and os.readlink(aside) == recorded:
-        remove_symlink(aside)
-        return True
-    Console.notice(f"Left alone: {slot} changed after the backup; it is kept at {aside}")
-    return False
-
-
 def migrate(dry_run: bool = False) -> None:
     """Migrate from old symlink structure to new."""
     Console.header("Agent Tools Migration")
@@ -268,24 +247,27 @@ def migrate(dry_run: bool = False) -> None:
 
     # setup no longer relinks the Claude agents slot, so only AEC's exact link leaves it; any other
     # link there (an alias, a private catalog) may carry per-agent links and is left alone, as in the shell script.
-    from .install import is_aec_agents_catalog_link
+    from .install import is_aec_agents_catalog_target
 
     claude_agents_link = CLAUDE_DIR / "agents" / "agents-environment-config"
-    if is_symlink(claude_agents_link) and not is_aec_agents_catalog_link(claude_agents_link, AGENT_TOOLS_DIR):
-        symlinks_to_backup.remove(claude_agents_link)
-        Console.notice(f"Left alone: {claude_agents_link} -> {get_symlink_target(claude_agents_link)} is not AEC's catalog link")
 
     backup_content = []
-    recorded = {}  # slot -> raw link text, so removal deletes only the link that was recorded
+    recorded = {}  # slot -> raw link text, read once: the ownership check, the backup and the removal all use it
     for symlink in symlinks_to_backup:
-        if is_symlink(symlink):
-            recorded[symlink] = os.readlink(symlink)
-            target = get_symlink_target(symlink)
-            backup_content.append(f"{symlink} -> {target}")
-            if dry_run:
-                Console.info(f"Would record: {symlink}")
-            else:
-                Console.success(f"Recorded: {symlink}")
+        try:
+            raw = os.readlink(symlink)
+        except OSError:  # nothing there, or not a link: nothing to record
+            continue
+        if symlink == claude_agents_link and not is_aec_agents_catalog_target(raw, AGENT_TOOLS_DIR):
+            Console.notice(f"Left alone: {symlink} -> {raw} is not AEC's catalog link")
+            continue
+        recorded[symlink] = raw
+        target = raw[4:] if os.name == "nt" and raw.startswith("\\\\?\\") else raw
+        backup_content.append(f"{symlink} -> {target}")
+        if dry_run:
+            Console.info(f"Would record: {symlink}")
+        else:
+            Console.success(f"Recorded: {symlink}")
 
     if not dry_run and backup_content:
         (backup_dir / "symlinks.txt").write_text("\n".join(backup_content))
@@ -293,12 +275,19 @@ def migrate(dry_run: bool = False) -> None:
 
     # Remove old symlinks
     Console.subheader("Removing old symlinks...")
-    for i, symlink in enumerate(symlinks_to_backup):
-        if symlink in recorded:
-            if dry_run:
-                Console.info(f"Would remove: {symlink}")
-            elif _remove_recorded_link(symlink, recorded[symlink], backup_dir / f"removed-{i}"):
-                Console.success(f"Removed: {symlink}")
+    for symlink, raw in recorded.items():
+        if dry_run:
+            Console.info(f"Would remove: {symlink}")
+            continue
+        outcome, kept = remove_link_if(symlink, lambda now, raw=raw: now == raw)
+        if outcome == "removed":
+            Console.success(f"Removed: {symlink}")
+        elif outcome == "kept":
+            Console.notice(f"Left alone: {symlink} changed after the backup; it is kept at {kept}")
+        elif outcome == "absent":
+            Console.notice(f"Left alone: {symlink} was removed after the backup")
+        else:
+            Console.notice(f"Left alone: {symlink} changed after the backup; not removed")
 
     # Run setup to create new structure
     if not dry_run:

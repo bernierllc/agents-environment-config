@@ -14,6 +14,49 @@ NC='\033[0m' # No Color
 # Target directories
 AGENT_TOOLS_DIR="$HOME/.agent-tools"
 
+# --- begin shared: a copy of scripts/_aec-links.sh, so rollback runs with no sibling files (a test keeps them equal) ---
+# is_aec_written_link <path> <expected-target>...
+# True when <path> is a symlink whose raw target text equals one of the expected targets
+# (same rule as aec install: no resolving, so an alias or a look-alike is never treated as AEC's).
+is_aec_written_link() {
+    local path="$1" raw expected
+    shift
+    [ -L "$path" ] || return 1
+    # -n: no delimiter on GNU or BSD; the sentinel stops $( ) stripping newlines that belong to the target
+    raw="$(readlink -n "$path"; printf x)"
+    raw="${raw%x}"
+    for expected in "$@"; do
+        [ "$raw" = "$expected" ] && return 0
+    done
+    return 1
+}
+
+# remove_aec_link <path> <expected-target>...
+# Removes <path> only when is_aec_written_link accepts it, checking the entry that is deleted: the entry is
+# moved into a fresh directory beside the slot (same filesystem) and checked again there, so one swapped in
+# after the first check is kept at $KEPT, never deleted.
+# Status: 0 removed; 1 absent or not accepted (left in place); 2 changed during the move (kept at $KEPT);
+# 3 no aside directory could be made (left in place).
+# shellcheck disable=SC2034  # KEPT is read by the callers
+remove_aec_link() {
+    local path="$1" aside_dir
+    shift
+    KEPT=""
+    is_aec_written_link "$path" "$@" || return 1
+    aside_dir="$(mktemp -d "$(dirname -- "$path")/.aec-aside.XXXXXX" 2>/dev/null)" || return 3
+    if ! mv -- "$path" "$aside_dir/entry" 2>/dev/null; then
+        rmdir -- "$aside_dir"
+        return 1
+    fi
+    if is_aec_written_link "$aside_dir/entry" "$@" && rm -- "$aside_dir/entry"; then
+        rmdir -- "$aside_dir"
+        return 0
+    fi
+    KEPT="$aside_dir/entry"
+    return 2
+}
+# --- end shared ---
+
 # Check for backup directory argument
 BACKUP_DIR="$1"
 
@@ -117,26 +160,18 @@ while IFS= read -r line <&3; do
                 printf "  ${YELLOW}!${NC} Left alone: %q → %q; not restored\n" "$symlink_path" "$current"
                 continue
             fi
-            # The slot may have changed while the prompt waited; consent covered only what was shown.
-            if [ ! -L "$symlink_path" ] || { raw_target "$symlink_path"; [ "$RAW" != "$current" ]; }; then
-                printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; not restored\n" "$symlink_path"
-                continue
-            fi
-            # Move the entry aside before deleting it, so the entry checked is the entry deleted; one
-            # swapped in after the check above is kept and named, never removed.
-            aside_dir="$(mktemp -d "$(dirname "$symlink_path")/.aec-rollback.XXXXXX")"
-            if ! mv -- "$symlink_path" "$aside_dir/old" 2>/dev/null; then
-                rmdir -- "$aside_dir"
-                printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; not restored\n" "$symlink_path"
-                continue
-            fi
-            if [ -L "$aside_dir/old" ] && { raw_target "$aside_dir/old"; [ "$RAW" = "$current" ]; }; then
-                rm -- "$aside_dir/old"
-                rmdir -- "$aside_dir"
-            else
-                printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; it is kept at %q; not restored\n" "$symlink_path" "$aside_dir/old"
-                continue
-            fi
+            # Consent covered only what was shown, so only that exact link is removed.
+            rc=0
+            remove_aec_link "$symlink_path" "$current" || rc=$?
+            case $rc in
+                0) ;;
+                2) printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; it is kept at %q; not restored\n" "$symlink_path" "$KEPT"
+                   continue ;;
+                3) printf "  ${YELLOW}!${NC} Left alone: %q; no directory could be made beside it to replace it safely; not restored\n" "$symlink_path"
+                   continue ;;
+                *) printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; not restored\n" "$symlink_path"
+                   continue ;;
+            esac
         elif [ -e "$symlink_path" ]; then
             echo -e "  ${YELLOW}!${NC} Left alone: $symlink_path exists and is not a symlink; not restored"
             continue
@@ -148,9 +183,9 @@ while IFS= read -r line <&3; do
             /*) resolved="$symlink_target" ;;
             *) resolved="$(dirname "$symlink_path")/$symlink_target" ;;
         esac
-        # --: a target spelled like an option (-f) is a target. ln -s without -f never replaces what is there.
-        # shortcut: a directory created at the slot in the instant since the move gets the link inside it; reported below, not undone.
-        if ! ln -s -- "$symlink_target" "$symlink_path" 2>/dev/null || [ ! -L "$symlink_path" ]; then
+        # symlink(2) makes the link at exactly this path or fails if anything is there, even a directory;
+        # ln would put it inside a directory. The target is an argument, so one spelled like an option (-f) is literal.
+        if ! python3 -c 'import os, sys; os.symlink(sys.argv[1], sys.argv[2])' "$symlink_target" "$symlink_path" 2>/dev/null; then
             printf "  ${YELLOW}!${NC} Not restored: %q was taken again\n" "$symlink_path"
             continue
         fi

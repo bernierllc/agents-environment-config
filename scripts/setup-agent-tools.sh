@@ -117,12 +117,16 @@ if is_claude_installed; then
     # Remove the whole-catalog links earlier versions wrote; only the exact links AEC wrote, never a user's own
     for kind in agents skills; do
         link="$CLAUDE_DIR/$kind/agents-environment-config"
-        if is_aec_written_link "$link" "$AGENT_TOOLS_DIR/$kind/agents-environment-config" "$REPO_ROOT/.claude/$kind"; then
-            rm "$link"
-            echo -e "  ${GREEN}✓${NC} Removed legacy whole-catalog link: $link"
-        elif [ -L "$link" ]; then
-            echo -e "  ${YELLOW}!${NC} Left alone: $link -> $(readlink "$link") is not a link AEC wrote"
-        fi
+        rc=0
+        remove_aec_link "$link" "$AGENT_TOOLS_DIR/$kind/agents-environment-config" "$REPO_ROOT/.claude/$kind" || rc=$?
+        case $rc in
+            0) echo -e "  ${GREEN}✓${NC} Removed legacy whole-catalog link: $link" ;;
+            2) printf "  ${YELLOW}!${NC} Left alone: %q changed while it was being removed; it is kept at %q\n" "$link" "$KEPT" ;;
+            3) printf "  ${YELLOW}!${NC} Left alone: %q; no directory could be made beside it to remove it safely\n" "$link" ;;
+            *) if [ -L "$link" ]; then
+                   echo -e "  ${YELLOW}!${NC} Left alone: $link -> $(readlink "$link") is not a link AEC wrote"
+               fi ;;
+        esac
     done
 else
     echo -e "  ${YELLOW}⚠${NC} Claude Code not detected - skipping Claude symlinks"

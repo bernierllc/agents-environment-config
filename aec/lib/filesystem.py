@@ -5,8 +5,9 @@ import platform
 import shutil
 import stat
 import subprocess
+import tempfile
 from pathlib import Path
-from typing import Optional, Union
+from typing import Callable, Optional, Tuple, Union
 
 from .config import IS_WINDOWS
 
@@ -143,6 +144,43 @@ def remove_symlink(path: Path) -> bool:
         return False
     except Exception:
         return False
+
+
+def remove_link_if(slot: Path, accepts: Callable[[str], bool]) -> Tuple[str, Optional[Path]]:
+    """Remove the link at `slot` only if `accepts` its raw link text, checking the entry that is deleted.
+
+    The link text is read once. The entry is then renamed into a fresh directory beside the slot (the
+    same directory, so the rename never crosses volumes) and read again there, so an entry swapped in
+    after the first read is never deleted: it is kept, and its new path is returned.
+
+    Returns ("removed", None); ("absent", None) when nothing is at the slot; ("refused", None) when
+    what is there is not a link `accepts` (left in place); ("kept", path) when the entry changed during
+    the move or could not be removed (it is now at `path`).
+    """
+    try:
+        raw = os.readlink(slot)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:  # not a link
+        return "refused", None
+    if not accepts(raw):
+        return "refused", None
+    aside_dir = Path(tempfile.mkdtemp(prefix=".aec-aside.", dir=slot.parent))
+    aside = aside_dir / slot.name
+    try:
+        os.rename(slot, aside)
+    except FileNotFoundError:
+        aside_dir.rmdir()
+        return "absent", None
+    try:
+        moved = os.readlink(aside)
+    except OSError:  # something other than a link was swapped in
+        return "kept", aside
+    if not accepts(moved) or not remove_symlink(aside):
+        return "kept", aside
+    aside_dir.rmdir()
+    _forget_symlink(slot)
+    return "removed", None
 
 
 def _forget_symlink(path: Path) -> None:

@@ -131,7 +131,21 @@ remove_symlink() {
         return 0
     fi
 
-    rm "$path"
+    if [ $# -eq 0 ]; then
+        rm "$path"  # a slot with no table of AEC's targets yet (plans/2026-12-06-catalog-link-ownership.md, O3)
+    else
+        rc=0
+        remove_aec_link "$path" "$@" || rc=$?
+        case $rc in
+            0) ;;
+            2) printf "  ${YELLOW}!${NC} Left alone: %s; %q changed while it was being removed; it is kept at %q\n" "$description" "$path" "$KEPT"
+               return 0 ;;
+            3) printf "  ${YELLOW}!${NC} Left alone: %s; no directory could be made beside %q to remove it safely\n" "$description" "$path"
+               return 0 ;;
+            *) printf "  ${YELLOW}!${NC} Left alone: %s; %q changed before it could be removed\n" "$description" "$path"
+               return 0 ;;
+        esac
+    fi
     echo -e "  ${GREEN}✓${NC} Removed: $description ($path)"
 }
 

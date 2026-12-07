@@ -328,7 +328,7 @@ class TestAgentsCatalogLinkCleanup:
 
         monkeypatch.setattr(os, "rename", swap_then_rename)
         agent_tools.migrate(dry_run=False)
-        kept = list(temp_dir.glob(".agent-tools-backup-*/removed-*"))
+        kept = list((claude / "agents").glob(".aec-aside.*/agents-environment-config"))
         assert len(kept) == 1 and os.readlink(kept[0]) == str(private)
 
 

@@ -89,6 +89,11 @@ def is_aec_agents_catalog_link(link_path: Path, agent_tools_dir: Optional[Path] 
         raw = os.readlink(link_path)
     except OSError:
         return False
+    return is_aec_agents_catalog_target(raw, agent_tools_dir)
+
+
+def is_aec_agents_catalog_target(raw: str, agent_tools_dir: Optional[Path] = None) -> bool:
+    """True when `raw`, a link's text as read, is one of the targets AEC wrote at the Claude agents slot."""
     if os.name == "nt" and raw.startswith("\\\\?\\"):  # Windows junctions read back with the \\?\ prefix
         raw = raw[4:]
     return raw in _aec_agents_catalog_targets(agent_tools_dir)
@@ -118,10 +123,21 @@ def _cleanup_agents_catalog_link(
     claude_agents_dir: Path, agent_tools_dir: Path, dry_run: bool = False
 ) -> None:
     """Remove AEC's old whole-catalog link from ~/.claude/agents, and nothing else there."""
-    from ..lib import get_symlink_target, is_symlink, remove_symlink
+    from ..lib import get_symlink_target, is_symlink, remove_link_if
 
     link_path = claude_agents_dir / "agents-environment-config"
-    if not is_aec_agents_catalog_link(link_path, agent_tools_dir):
+    if dry_run and is_aec_agents_catalog_link(link_path, agent_tools_dir):
+        Console.info(f"Would remove legacy symlink: {link_path}")
+        return
+    if dry_run:
+        outcome, kept = "refused", None
+    else:
+        outcome, kept = remove_link_if(link_path, lambda raw: is_aec_agents_catalog_target(raw, agent_tools_dir))
+    if outcome == "removed":
+        Console.success(f"Cleaned up legacy symlink: {link_path}")
+    elif outcome == "kept":
+        Console.warning(f"Left alone: {link_path} changed while it was being removed; it is kept at {kept}")
+    elif outcome == "refused":
         if resolves_to_aec_agents_catalog(link_path, agent_tools_dir):
             Console.warning(
                 f"{link_path} -> {get_symlink_target(link_path)} reaches AEC's whole agent catalog through another path. "
@@ -129,13 +145,6 @@ def _cleanup_agents_catalog_link(
             )
         elif is_symlink(link_path):
             Console.notice(f"Left alone: {link_path} -> {get_symlink_target(link_path)} is not AEC's catalog link")
-        return
-    if dry_run:
-        Console.info(f"Would remove legacy symlink: {link_path}")
-    elif remove_symlink(link_path):
-        Console.success(f"Cleaned up legacy symlink: {link_path}")
-    else:
-        Console.warning(f"Could not remove legacy symlink: {link_path}")
 
 
 def _cleanup_legacy_symlinks(

@@ -354,9 +354,70 @@ def test_rollback_keeps_an_entry_swapped_in_after_the_last_check(tmp_path: Path)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
-    kept = list(slot.parent.glob(".aec-rollback.*/old"))
+    kept = list(slot.parent.glob(".aec-aside.*/entry"))
     assert len(kept) == 1 and kept[0].read_text() == "mine\n", rolled.stdout
     assert "kept at" in rolled.stdout
+
+
+@pytest.mark.parametrize("taken_by", ["directory", "link to a directory"])
+def test_rollback_never_restores_into_something_that_took_the_slot(tmp_path: Path, taken_by: str):
+    """Codex r19: a directory, or a link to one, that takes the slot after the removal is reported, and nothing lands inside it."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    backup = _backup_for(home, slot, tmp_path / "original")
+    other = tmp_path / "other"
+    other.mkdir()
+    take = f'mkdir "{slot}"' if taken_by == "directory" else f'ln -s "{other}" "{slot}"'
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "rm").write_text(f'#!/bin/bash\n/bin/rm "$@" || exit $?\ncase "$2" in */.aec-aside.*/entry) {take} ;; esac\n')
+    (shim / "rm").chmod(0o755)
+    env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert "Not restored" in rolled.stdout and "✓ Restored" not in rolled.stdout, rolled.stdout
+    assert not any(other.iterdir())
+    if taken_by == "directory":
+        assert not any(slot.iterdir())
+
+
+@pytest.mark.parametrize("swap", [None, "file", "user link"])
+def test_remove_aec_link_checks_the_entry_it_deletes(tmp_path: Path, swap):
+    """Codex r19: the shared shell helper removes AEC's link, and keeps (status 2, $KEPT) an entry swapped in during the move."""
+    slot = tmp_path / "slot"
+    slot.symlink_to("/aec/target")
+    put = {None: "", "file": f'/bin/rm "$2"; echo mine > "$2"', "user link": f'/bin/rm "$2"; ln -s /mine "$2"'}[swap]
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "mv").write_text(f'#!/bin/bash\n{put}\nexec /bin/mv "$@"\n')
+    (shim / "mv").chmod(0o755)
+    helper = SCRIPT.parent / "_aec-links.sh"
+    run = subprocess.run(
+        ["bash", "-c", f'source "{helper}"; rc=0; remove_aec_link "{slot}" /aec/target || rc=$?; printf "%s|%s" "$rc" "$KEPT"'],
+        env={"PATH": f"{shim}:{os.environ['PATH']}"}, capture_output=True, text=True)
+    rc, kept = run.stdout.split("|")
+    assert not os.path.lexists(slot)
+    if swap is None:
+        assert (rc, kept) == ("0", "") and not list(tmp_path.glob(".aec-aside.*"))
+    else:
+        assert rc == "2" and Path(kept).parent.parent == tmp_path and os.path.lexists(kept)
+
+
+def test_rollback_carries_the_shared_link_helpers_unchanged():
+    """Rollback keeps its own copy of _aec-links.sh (it runs with no sibling files); the copy must not drift."""
+    names = "is_aec_written_link remove_aec_link"
+    lib = subprocess.run(["bash", "-c", f'source "{SCRIPT.parent / "_aec-links.sh"}"; declare -f {names}'], capture_output=True, text=True)
+    copy = subprocess.run(["bash", "-c", f'eval "$(sed -n "/^# --- begin shared/,/^# --- end shared/p" "{ROLLBACK}")"; declare -f {names}'], capture_output=True, text=True)
+    assert lib.stdout and lib.stdout == copy.stdout, copy.stderr
+
+
+def test_remove_aec_link_leaves_a_user_link(tmp_path: Path):
+    slot = tmp_path / "slot"
+    slot.symlink_to("/mine")
+    helper = SCRIPT.parent / "_aec-links.sh"
+    run = subprocess.run(["bash", "-c", f'source "{helper}"; remove_aec_link "{slot}" /aec/target; echo $?'], capture_output=True, text=True)
+    assert run.stdout.strip() == "1" and os.readlink(slot) == "/mine"
 
 
 def test_rollback_restores_a_target_spelled_like_an_option(tmp_path: Path):
