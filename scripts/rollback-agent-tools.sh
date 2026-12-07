@@ -31,14 +31,13 @@ is_aec_written_link() {
     return 1
 }
 
-# remove_aec_link <path> <expected-target>...
-# Removes <path> only when is_aec_written_link accepts it, checking the entry that is deleted: the entry is
-# moved into a fresh directory beside the slot (same filesystem) and checked again there, so one swapped in
-# after the first check is kept at $KEPT, never deleted.
-# Status: 0 removed; 1 absent or not accepted (left in place); 2 changed during the move (kept at $KEPT);
-# 3 no aside directory could be made (left in place).
+# move_aec_link_aside <path> <expected-target>...
+# Moves <path> into a fresh directory beside the slot (same filesystem) only when is_aec_written_link accepts
+# it, and checks the moved entry again there, so one swapped in after the first check is never taken for AEC's.
+# Status: 0 moved and still accepted (now at $KEPT); 1 absent or not accepted (left in place);
+# 2 changed during the move (kept at $KEPT); 3 no aside directory could be made (left in place).
 # shellcheck disable=SC2034  # KEPT is read by the callers
-remove_aec_link() {
+move_aec_link_aside() {
     local path="$1" aside_dir
     shift
     KEPT=""
@@ -48,12 +47,23 @@ remove_aec_link() {
         rmdir -- "$aside_dir"
         return 1
     fi
-    if is_aec_written_link "$aside_dir/entry" "$@" && rm -- "$aside_dir/entry"; then
-        rmdir -- "$aside_dir"
-        return 0
-    fi
     KEPT="$aside_dir/entry"
-    return 2
+    is_aec_written_link "$KEPT" "$@" || return 2
+    return 0
+}
+
+# remove_aec_link <path> <expected-target>...
+# Removes <path> only when is_aec_written_link accepts it, checking the entry that is deleted (move_aec_link_aside).
+# Status: 0 removed; 1 absent or not accepted (left in place); 2 changed during the move, or could not be
+# deleted (kept at $KEPT); 3 no aside directory could be made (left in place).
+remove_aec_link() {
+    local rc=0
+    move_aec_link_aside "$@" || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    rm -- "$KEPT" || return 2
+    rmdir -- "$(dirname -- "$KEPT")"
+    KEPT=""
+    return 0
 }
 # --- end shared ---
 
@@ -147,7 +157,8 @@ raw_target() {
 # shortcut: one "path -> target" per line cannot hold a newline in a path or target; O4's manifest fixes that.
 failed=0
 while IFS= read -r line <&3; do
-    previous=""  # the link this run removed from the slot, put back if the backed-up one cannot be made
+    previous=""  # the link this run moved out of the slot, put back if the backed-up one cannot be made
+    aside=""     # where that link waits until the slot is settled, so no failure (python3 not starting included) loses it
     symlink_path="${line%% -> *}"
     symlink_target="${line#* -> }"
     [ "$symlink_path" != "$line" ] || continue
@@ -169,11 +180,12 @@ while IFS= read -r line <&3; do
                 printf "  ${YELLOW}!${NC} Left alone: %q → %q; not restored\n" "$symlink_path" "$current"
                 continue
             fi
-            # Consent covered only what was shown, so only that exact link is removed.
+            # Consent covered only what was shown, so only that exact link is moved out, and it is kept aside
+            # until the backed-up link is made.
             rc=0
-            remove_aec_link "$symlink_path" "$current" || rc=$?
+            move_aec_link_aside "$symlink_path" "$current" || rc=$?
             case $rc in
-                0) previous="$current" ;;
+                0) previous="$current"; aside="$KEPT" ;;
                 2) printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; it is kept at %q; not restored\n" "$symlink_path" "$KEPT"
                    continue ;;
                 3) printf "  ${YELLOW}!${NC} Left alone: %q; no directory could be made beside it to replace it safely; not restored\n" "$symlink_path"
@@ -212,9 +224,17 @@ except OSError as e:
         sys.exit(2)
     print("; the link that was there is back", end="")
     sys.exit(1)' "$symlink_target" "$symlink_path" "$previous" 2>&1)" || rc=$?
+        # 0: the backed-up link is in the slot; 1: it is not, and the link that was there is back (or there was none).
+        # Anything else (2, or python3 not starting) leaves that link only aside, so it stays there and is named.
+        if [ -n "$aside" ] && [ "$rc" -le 1 ]; then
+            rm -- "$aside" && rmdir -- "$(dirname -- "$aside")" ||
+                printf "  ${YELLOW}!${NC} A copy of the replaced link is left at %q\n" "$aside"
+        fi
         if [ "$rc" -ne 0 ]; then
             printf "  ${YELLOW}!${NC} Not restored: %q: %s\n" "$symlink_path" "$err"
-            [ "$rc" -ne 2 ] || printf "      it was → %q\n" "$previous"
+            if [ -n "$aside" ] && [ "$rc" -gt 1 ]; then
+                printf "      the link that was there is kept at %q → %q\n" "$aside" "$previous"
+            fi
             failed=1
             continue
         fi

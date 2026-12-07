@@ -1,6 +1,7 @@
 """scripts/migrate-to-agent-tools.sh: only the exact Claude links AEC wrote are removed, and reruns succeed."""
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -371,8 +372,9 @@ def test_rollback_never_restores_into_something_that_took_the_slot(tmp_path: Pat
     take = f'mkdir "{slot}"' if taken_by == "directory" else f'ln -s "{other}" "{slot}"'
     shim = tmp_path / "shim"
     shim.mkdir()
-    (shim / "rm").write_text(f'#!/bin/bash\n/bin/rm "$@" || exit $?\ncase "$2" in */.aec-aside.*/entry) {take} ;; esac\n')
-    (shim / "rm").chmod(0o755)
+    # the slot is taken right after the old link is moved aside (Codex r22: it stays aside until the restore)
+    (shim / "mv").write_text(f'#!/bin/bash\n/bin/mv "$@" || exit $?\ncase "$3" in */.aec-aside.*/entry) {take} ;; esac\n')
+    (shim / "mv").chmod(0o755)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
     assert rolled.returncode == 1  # Codex r21: a link not restored fails the run, rolled.stdout + rolled.stderr
@@ -405,13 +407,15 @@ def test_rollback_names_the_error_when_a_link_cannot_be_made(tmp_path: Path):
     backup = _backup_for(home, slot, tmp_path / "original")
     shim = tmp_path / "shim"
     shim.mkdir()
-    (shim / "rm").write_text(f'#!/bin/bash\n/bin/rm "$@" || exit $?\ncase "$2" in */.aec-aside.*/entry) echo mine > "{slot}" ;; esac\n')
-    (shim / "rm").chmod(0o755)
+    (shim / "mv").write_text(f'#!/bin/bash\n/bin/mv "$@" || exit $?\ncase "$3" in */.aec-aside.*/entry) echo mine > "{slot}" ;; esac\n')
+    (shim / "mv").chmod(0o755)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "File exists" in rolled.stdout, rolled.stdout
-    assert "could not be put back" in rolled.stdout and str(tmp_path / "now") in rolled.stdout
+    assert "could not be put back" in rolled.stdout and "kept at" in rolled.stdout and str(tmp_path / "now") in rolled.stdout
+    kept = list(slot.parent.glob(".aec-aside.*/entry"))
+    assert len(kept) == 1 and os.readlink(kept[0]) == str(tmp_path / "now")
     assert slot.read_text() == "mine\n"
 
 
@@ -425,7 +429,28 @@ def test_rollback_puts_the_link_back_when_the_backup_cannot_be_made(tmp_path: Pa
                             capture_output=True, text=True)
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "the link that was there is back" in rolled.stdout, rolled.stdout
-    assert os.readlink(slot) == str(tmp_path / "now")
+    assert os.readlink(slot) == str(tmp_path / "now") and not list(slot.parent.glob(".aec-aside.*"))
+
+
+def test_rollback_keeps_the_replaced_link_when_python_cannot_start(tmp_path: Path):
+    """Codex r22: python3 failing to start after the old link is moved out (e.g. E2BIG) leaves that link aside, named."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    backup = _backup_for(home, slot, tmp_path / "original")
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    real = shutil.which("python3")
+    (fake / "python3").write_text(
+        f'#!/bin/bash\n[ "$2" = "import os" ] && exec "{real}" "$@"\necho "Argument list too long" >&2\nexit 126\n')
+    (fake / "python3").chmod(0o755)
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
+                            env={"HOME": str(home), "PATH": f"{fake}:{os.environ['PATH']}"}, capture_output=True, text=True)
+    assert rolled.returncode == 1, rolled.stdout + rolled.stderr
+    assert "Not restored" in rolled.stdout and "kept at" in rolled.stdout, rolled.stdout
+    kept = list(slot.parent.glob(".aec-aside.*/entry"))
+    assert len(kept) == 1 and os.readlink(kept[0]) == str(tmp_path / "now") and str(kept[0]) in rolled.stdout.replace("\\", "")
+    assert not os.path.lexists(slot)
 
 
 def test_migrate_removes_only_the_link_text_it_recorded(tmp_path: Path):
@@ -472,7 +497,7 @@ def test_remove_aec_link_checks_the_entry_it_deletes(tmp_path: Path, swap):
 
 def test_rollback_carries_the_shared_link_helpers_unchanged():
     """Rollback keeps its own copy of _aec-links.sh (it runs with no sibling files); the copy must not drift."""
-    names = "is_aec_written_link remove_aec_link"
+    names = "is_aec_written_link move_aec_link_aside remove_aec_link"
     lib = subprocess.run(["bash", "-c", f'source "{SCRIPT.parent / "_aec-links.sh"}"; declare -f {names}'], capture_output=True, text=True)
     copy = subprocess.run(["bash", "-c", f'eval "$(sed -n "/^# --- begin shared/,/^# --- end shared/p" "{ROLLBACK}")"; declare -f {names}'], capture_output=True, text=True)
     assert lib.stdout and lib.stdout == copy.stdout, copy.stderr

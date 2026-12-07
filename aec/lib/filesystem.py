@@ -186,16 +186,16 @@ def remove_link_if(slot: Path, accepts: Callable[[str], bool]) -> Tuple[str, Opt
         return "kept", aside
     if not accepts(moved) or not remove_symlink(aside):
         return "kept", aside
-    aside_dir.rmdir()
+    _drop_aside_dir(aside_dir)
     _forget_symlink(slot)
     return "removed", None
 
 
 def _drop_aside_dir(aside_dir: Path) -> None:
-    """Remove the empty aside directory after a rename that did not happen."""
+    """Remove the empty aside directory; the outcome the caller reports is the rename's or the removal's."""
     try:
         aside_dir.rmdir()
-    except OSError:  # an empty directory beside the slot is harmless; the caller reports the rename's outcome
+    except OSError:  # an empty directory beside the slot is harmless and never changes what happened to the link
         pass
 
 

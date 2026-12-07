@@ -369,6 +369,23 @@ class TestRemoveLinkIfFailures:
         assert outcome == "failed" and error.errno == 16
         assert os.readlink(slot) == "/aec/target" and not list(temp_dir.glob(".aec-aside.*"))
 
+    def test_removed_even_when_aside_cleanup_fails(self, temp_dir: Path, monkeypatch):
+        """Codex r22: an aside directory that cannot be removed after the unlink never aborts the removal."""
+        from pathlib import Path as P
+
+        from aec.lib import remove_link_if
+
+        slot = temp_dir / "slot"
+        slot.symlink_to("/aec/target")
+
+        def denied(self):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(P, "rmdir", denied)
+        outcome, error = remove_link_if(slot, lambda raw: True)
+        assert outcome == "removed" and error is None
+        assert not os.path.lexists(slot)
+
     def test_rename_and_cleanup_fail(self, temp_dir: Path, monkeypatch):
         """Codex r21: a cleanup failure never hides the rename error or raises."""
         from pathlib import Path as P

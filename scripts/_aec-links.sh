@@ -18,14 +18,13 @@ is_aec_written_link() {
     return 1
 }
 
-# remove_aec_link <path> <expected-target>...
-# Removes <path> only when is_aec_written_link accepts it, checking the entry that is deleted: the entry is
-# moved into a fresh directory beside the slot (same filesystem) and checked again there, so one swapped in
-# after the first check is kept at $KEPT, never deleted.
-# Status: 0 removed; 1 absent or not accepted (left in place); 2 changed during the move (kept at $KEPT);
-# 3 no aside directory could be made (left in place).
+# move_aec_link_aside <path> <expected-target>...
+# Moves <path> into a fresh directory beside the slot (same filesystem) only when is_aec_written_link accepts
+# it, and checks the moved entry again there, so one swapped in after the first check is never taken for AEC's.
+# Status: 0 moved and still accepted (now at $KEPT); 1 absent or not accepted (left in place);
+# 2 changed during the move (kept at $KEPT); 3 no aside directory could be made (left in place).
 # shellcheck disable=SC2034  # KEPT is read by the callers
-remove_aec_link() {
+move_aec_link_aside() {
     local path="$1" aside_dir
     shift
     KEPT=""
@@ -35,10 +34,21 @@ remove_aec_link() {
         rmdir -- "$aside_dir"
         return 1
     fi
-    if is_aec_written_link "$aside_dir/entry" "$@" && rm -- "$aside_dir/entry"; then
-        rmdir -- "$aside_dir"
-        return 0
-    fi
     KEPT="$aside_dir/entry"
-    return 2
+    is_aec_written_link "$KEPT" "$@" || return 2
+    return 0
+}
+
+# remove_aec_link <path> <expected-target>...
+# Removes <path> only when is_aec_written_link accepts it, checking the entry that is deleted (move_aec_link_aside).
+# Status: 0 removed; 1 absent or not accepted (left in place); 2 changed during the move, or could not be
+# deleted (kept at $KEPT); 3 no aside directory could be made (left in place).
+remove_aec_link() {
+    local rc=0
+    move_aec_link_aside "$@" || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    rm -- "$KEPT" || return 2
+    rmdir -- "$(dirname -- "$KEPT")"
+    KEPT=""
+    return 0
 }
