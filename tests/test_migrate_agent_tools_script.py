@@ -27,9 +27,11 @@ def _aside_entries(slot: Path) -> list:
     return [Path(p) for p in glob.glob(glob.escape(str(slot.parent)) + "/.aec-aside.*/entry")]
 
 
-def _bash_q(path: Path) -> str:
-    """A path as the scripts print it (printf %q), so a temp dir with glob or shell characters still matches."""
-    return subprocess.run(["bash", "-c", 'printf %q "$1"', "_", str(path)], capture_output=True, text=True, check=True).stdout
+def _bash_q(path: Path, env: dict) -> str:
+    """A path as the scripts print it (printf %q), so a temp dir with glob or shell characters still matches. Run with
+    the script's own env: %q's escaping depends on the locale."""
+    return subprocess.run(["bash", "-c", 'printf %q "$1"', "_", str(path)], env=env, capture_output=True, text=True,
+                          check=True).stdout
 
 
 def _home(tmp_path: Path) -> Path:
@@ -427,9 +429,10 @@ def test_rollback_names_the_error_when_a_link_cannot_be_made(tmp_path: Path):
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "File exists" in rolled.stdout, rolled.stdout
-    assert "could not be put back" in rolled.stdout and "kept at" in rolled.stdout and _bash_q(tmp_path / "now") in rolled.stdout
+    assert "could not be put back" in rolled.stdout, rolled.stdout
     kept = _aside_entries(slot)
     assert len(kept) == 1 and os.readlink(kept[0]) == str(tmp_path / "now")
+    assert f"kept at {_bash_q(kept[0], env)} → {_bash_q(tmp_path / 'now', env)}" in rolled.stdout, rolled.stdout
     assert slot.read_text() == "mine\n"
 
 
@@ -569,12 +572,13 @@ def test_rollback_keeps_the_replaced_link_when_python_cannot_start(tmp_path: Pat
     (fake / "python3").write_text(
         f'#!/bin/bash\n[ "$2" = "import os" ] && exec "{real}" "$@"\necho "Argument list too long" >&2\nexit {code}\n')
     (fake / "python3").chmod(0o755)
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
-                            env={"HOME": str(home), "PATH": f"{fake}:{os.environ['PATH']}"}, capture_output=True, text=True)
+    env = {"HOME": str(home), "PATH": f"{fake}:{os.environ['PATH']}"}
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
-    assert "Not restored" in rolled.stdout and "kept at" in rolled.stdout, rolled.stdout
+    assert "Not restored" in rolled.stdout, rolled.stdout
     kept = _aside_entries(slot)
-    assert len(kept) == 1 and os.readlink(kept[0]) == str(tmp_path / "now") and str(kept[0]) in rolled.stdout.replace("\\", "")
+    assert len(kept) == 1 and os.readlink(kept[0]) == str(tmp_path / "now")
+    assert f"kept at {_bash_q(kept[0], env)} → {_bash_q(tmp_path / 'now', env)}" in rolled.stdout, rolled.stdout
     assert not os.path.lexists(slot)
 
 
