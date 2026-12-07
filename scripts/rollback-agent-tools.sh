@@ -190,7 +190,9 @@ while IFS= read -r line <&3; do
                 0) previous="$current"; aside="$KEPT" ;;
                 2) printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; it is kept at %q; not restored\n" "$symlink_path" "$KEPT"
                    continue ;;
-                3) printf "  ${YELLOW}!${NC} Left alone: %q; no directory could be made beside it to replace it safely; not restored\n" "$symlink_path"
+                # Consent was given and the link could not be replaced, so the rollback did not do what was asked.
+                3) printf "  ${YELLOW}!${NC} Not restored: %q: no directory could be made beside it to replace it safely; it is left as it was\n" "$symlink_path"
+                   failed=1
                    continue ;;
                 *) printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; not restored\n" "$symlink_path"
                    continue ;;

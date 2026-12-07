@@ -449,6 +449,27 @@ def test_rollback_names_an_empty_aside_dir_left_after_restoring(tmp_path: Path):
     assert not list(slot.parent.glob(".aec-aside.*/entry"))
 
 
+def test_rollback_fails_when_a_confirmed_replacement_cannot_be_made(tmp_path: Path):
+    """Codex r25: a read-only parent leaves the link as it was, names it, and exits 1, and later slots still run."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    other = home / ".claude" / "skills-other"
+    backup = _backup_for(home, slot, tmp_path / "original")
+    with (backup / "symlinks.txt").open("a") as f:
+        f.write(f"{other} -> {tmp_path / 'other'}\n")
+    slot.parent.chmod(0o555)
+    try:
+        rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
+                                env={"HOME": str(home), "PATH": os.environ["PATH"]}, capture_output=True, text=True)
+    finally:
+        slot.parent.chmod(0o755)
+    assert rolled.returncode == 1, rolled.stdout + rolled.stderr
+    assert "Not restored" in rolled.stdout and "no directory could be made beside it" in rolled.stdout, rolled.stdout
+    assert os.readlink(slot) == str(tmp_path / "now")
+    assert os.readlink(other) == str(tmp_path / "other"), rolled.stdout
+
+
 def _failing_mkdir_p(tmp_path: Path) -> Path:
     shim = tmp_path / "bin"
     shim.mkdir()
