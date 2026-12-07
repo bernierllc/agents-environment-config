@@ -146,7 +146,7 @@ def remove_symlink(path: Path) -> bool:
         return False
 
 
-def remove_link_if(slot: Path, accepts: Callable[[str], bool]) -> Tuple[str, Optional[Path]]:
+def remove_link_if(slot: Path, accepts: Callable[[str], bool]) -> Tuple[str, Optional[Union[Path, OSError]]]:
     """Remove the link at `slot` only if `accepts` its raw link text, checking the entry that is deleted.
 
     The link text is read once. The entry is then renamed into a fresh directory beside the slot (the
@@ -155,7 +155,8 @@ def remove_link_if(slot: Path, accepts: Callable[[str], bool]) -> Tuple[str, Opt
 
     Returns ("removed", None); ("absent", None) when nothing is at the slot; ("refused", None) when
     what is there is not a link `accepts` (left in place); ("kept", path) when the entry changed during
-    the move or could not be removed (it is now at `path`).
+    the move or could not be removed (it is now at `path`); ("failed", error) when the entry could not be
+    moved aside, e.g. in a read-only directory (left in place; `error` is the OSError, for the caller to report).
     """
     try:
         raw = os.readlink(slot)
@@ -165,13 +166,19 @@ def remove_link_if(slot: Path, accepts: Callable[[str], bool]) -> Tuple[str, Opt
         return "refused", None
     if not accepts(raw):
         return "refused", None
-    aside_dir = Path(tempfile.mkdtemp(prefix=".aec-aside.", dir=slot.parent))
+    try:
+        aside_dir = Path(tempfile.mkdtemp(prefix=".aec-aside.", dir=slot.parent))
+    except OSError as error:  # nothing changed yet
+        return "failed", error
     aside = aside_dir / slot.name
     try:
         os.rename(slot, aside)
     except FileNotFoundError:
         aside_dir.rmdir()
         return "absent", None
+    except OSError as error:
+        aside_dir.rmdir()
+        return "failed", error
     try:
         moved = os.readlink(aside)
     except OSError:  # something other than a link was swapped in

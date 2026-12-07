@@ -382,6 +382,58 @@ def test_rollback_never_restores_into_something_that_took_the_slot(tmp_path: Pat
         assert not any(slot.iterdir())
 
 
+def test_rollback_without_python3_changes_nothing(tmp_path: Path):
+    """Codex r20: with no working python3, rollback stops before removing the link the person agreed to replace."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    backup = _backup_for(home, slot, tmp_path / "original")
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "python3").write_text("#!/bin/bash\nexit 127\n")
+    (shim / "python3").chmod(0o755)
+    env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
+    assert rolled.returncode != 0 and "python3 is required" in rolled.stderr, rolled.stdout + rolled.stderr
+    assert os.readlink(slot) == str(tmp_path / "now")
+
+
+def test_rollback_names_the_error_when_a_link_cannot_be_made(tmp_path: Path):
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    backup = _backup_for(home, slot, tmp_path / "original")
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "rm").write_text(f'#!/bin/bash\n/bin/rm "$@" || exit $?\ncase "$2" in */.aec-aside.*/entry) echo mine > "{slot}" ;; esac\n')
+    (shim / "rm").chmod(0o755)
+    env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert "Not restored" in rolled.stdout and "File exists" in rolled.stdout, rolled.stdout
+    assert slot.read_text() == "mine\n"
+
+
+def test_migrate_removes_only_the_link_text_it_recorded(tmp_path: Path):
+    """Codex r20: a slot switched to another AEC target after the backup is left alone, not removed unrecorded."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(REPO / ".claude" / "agents")
+    other = home / ".agent-tools" / "agents" / "agents-environment-config"
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "mkdir").write_text(
+        f'#!/bin/bash\ncase "$2" in */.agent-tools/rules) /bin/rm "{slot}"; /bin/ln -s "{other}" "{slot}" ;; esac\nexec /bin/mkdir "$@"\n')
+    (shim / "mkdir").chmod(0o755)
+    env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
+    migrated = subprocess.run(["bash", str(SCRIPT)], input="y\n", env=env, capture_output=True, text=True)
+    assert migrated.returncode == 0, migrated.stdout + migrated.stderr
+    assert os.readlink(slot) == str(other), migrated.stdout
+    assert "Left alone: Claude agents" in migrated.stdout
+    (backup,) = home.glob(".agent-tools-backup-*")
+    assert f"{slot} -> {REPO / '.claude' / 'agents'}" in (backup / "symlinks.txt").read_text()
+
+
 @pytest.mark.parametrize("swap", [None, "file", "user link"])
 def test_remove_aec_link_checks_the_entry_it_deletes(tmp_path: Path, swap):
     """Codex r19: the shared shell helper removes AEC's link, and keeps (status 2, $KEPT) an entry swapped in during the move."""

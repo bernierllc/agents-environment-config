@@ -57,6 +57,13 @@ remove_aec_link() {
 }
 # --- end shared ---
 
+# Restoring makes each link with symlink(2) through python3 (ln would put it inside a directory). Check python3 runs
+# before any slot is changed, so a replacement the person agreed to never leaves the slot empty for want of it.
+if ! python3 -c 'import os' >/dev/null 2>&1; then
+    echo -e "${RED}Error: python3 is required to restore links; nothing was changed${NC}" >&2
+    exit 1
+fi
+
 # Check for backup directory argument
 BACKUP_DIR="$1"
 
@@ -185,8 +192,13 @@ while IFS= read -r line <&3; do
         esac
         # symlink(2) makes the link at exactly this path or fails if anything is there, even a directory;
         # ln would put it inside a directory. The target is an argument, so one spelled like an option (-f) is literal.
-        if ! python3 -c 'import os, sys; os.symlink(sys.argv[1], sys.argv[2])' "$symlink_target" "$symlink_path" 2>/dev/null; then
-            printf "  ${YELLOW}!${NC} Not restored: %q was taken again\n" "$symlink_path"
+        # A failure prints the OS error (e.g. File exists when the slot was taken again), not a guess.
+        if ! err="$(python3 -c 'import os, sys
+try:
+    os.symlink(sys.argv[1], sys.argv[2])
+except OSError as e:
+    sys.exit(e.strerror or str(e))' "$symlink_target" "$symlink_path" 2>&1)"; then
+            printf "  ${YELLOW}!${NC} Not restored: %q: %s\n" "$symlink_path" "$err"
             continue
         fi
         if [ -e "$resolved" ]; then

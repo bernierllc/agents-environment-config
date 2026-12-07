@@ -332,6 +332,44 @@ class TestAgentsCatalogLinkCleanup:
         assert len(kept) == 1 and os.readlink(kept[0]) == str(private)
 
 
+class TestRemoveLinkIfFailures:
+    """Codex r20: an aside directory or a rename that fails leaves the link and is reported, never raised."""
+
+    @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permissions, not root")
+    def test_read_only_directory(self, temp_dir: Path, capsys):
+        from aec.commands.install import _cleanup_agents_catalog_link
+        from aec.lib import remove_link_if
+
+        agents, tools = temp_dir / ".claude" / "agents", temp_dir / ".agent-tools"
+        agents.mkdir(parents=True)
+        slot = agents / "agents-environment-config"
+        slot.symlink_to(tools / "agents" / "agents-environment-config")
+        agents.chmod(0o555)
+        try:
+            outcome, error = remove_link_if(slot, lambda raw: True)
+            assert outcome == "failed" and isinstance(error, PermissionError)
+            _cleanup_agents_catalog_link(agents, tools)
+            assert os.path.islink(slot) and not list(agents.glob(".aec-aside.*"))
+        finally:
+            agents.chmod(0o755)
+        printed = capsys.readouterr()
+        assert "could not be removed" in printed.out + printed.err
+
+    def test_rename_fails(self, temp_dir: Path, monkeypatch):
+        from aec.lib import remove_link_if
+
+        slot = temp_dir / "slot"
+        slot.symlink_to("/aec/target")
+
+        def busy(*a, **k):
+            raise OSError(16, "Device or resource busy")
+
+        monkeypatch.setattr(os, "rename", busy)
+        outcome, error = remove_link_if(slot, lambda raw: True)
+        assert outcome == "failed" and error.errno == 16
+        assert os.readlink(slot) == "/aec/target" and not list(temp_dir.glob(".aec-aside.*"))
+
+
 class TestParseSelection:
     """Test range/selection parsing for skill install prompt."""
 

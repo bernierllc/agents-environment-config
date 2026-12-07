@@ -286,6 +286,8 @@ def migrate(dry_run: bool = False) -> None:
             Console.notice(f"Left alone: {symlink} changed after the backup; it is kept at {kept}")
         elif outcome == "absent":
             Console.notice(f"Left alone: {symlink} was removed after the backup")
+        elif outcome == "failed":
+            Console.warning(f"Left alone: {symlink} could not be removed ({kept})")
         else:
             Console.notice(f"Left alone: {symlink} changed after the backup; not removed")
 

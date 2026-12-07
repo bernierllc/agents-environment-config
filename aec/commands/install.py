@@ -137,6 +137,8 @@ def _cleanup_agents_catalog_link(
         Console.success(f"Cleaned up legacy symlink: {link_path}")
     elif outcome == "kept":
         Console.warning(f"Left alone: {link_path} changed while it was being removed; it is kept at {kept}")
+    elif outcome == "failed":
+        Console.warning(f"Left alone: {link_path} could not be removed ({kept}); delete only the link by hand if you want it gone")
     elif outcome == "refused":
         if resolves_to_aec_agents_catalog(link_path, agent_tools_dir):
             Console.warning(
