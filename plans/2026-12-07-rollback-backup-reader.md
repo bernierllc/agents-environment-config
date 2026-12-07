@@ -23,13 +23,14 @@ Each round fixed the reader or the restore of one rollback at a time. The shell 
 3. **A failed Windows replacement loses the current junction** (regression from 122dc84). The Windows branch removes the current junction before `os.replace`; a `PermissionError` there leaves the slot empty while the message says the current link was kept.
 4. **The shell accepts lossy and failed reads.** `scripts/rollback-agent-tools.sh`: a legacy `symlinks.txt` record whose target holds a NUL (`/a\0b`) is read line by line by Bash, which drops the NUL (Bash 5 installs `/ab`, Bash 3.2 `/a`) and exits 0. `is_aec_written_link` (shared copy of `scripts/_aec-links.sh`) reads `readlink -n …; printf x`, so a failed `readlink` that printed `/partial` is accepted, and `move_aec_link_aside` can discard an entry it never verified.
 
-Round 38's fifth P1 (Bash 3.2 kept the backslash of `${x//\/\//\/}`, so a legacy record under a home spelled with `//` was refused) is fixed in #241 itself: macOS CI failed on it and the cop asked for it in the same push.
+Round 38's P1 4 (Bash 3.2 kept the backslash of `${x//\/\//\/}`, so a legacy record under a home spelled with `//` was refused) is fixed in #241 itself: macOS CI failed on it and the cop asked for it in the same push.
 
 ## Correct fix
 
 - **One reader, bytes first.** Before either rollback reads lines, validate every backup file as bytes: refuse a NUL anywhere in `symlinks.txt` or `links/*` (the `links/` NUL check exists; extend it to the legacy file in the shell, as Python already does).
 - **Every read stops on failure.** `is_aec_written_link` uses `$(readlink -n "$path" && printf x) || return 1`, in `_aec-links.sh` and its rollback copy together (the equality test keeps them equal), so `move_aec_link_aside`'s first check and its re-check both fail closed.
-- **Python rollback matches the shell** (O4): it never runs `rmtree` on `~/.agent-tools/`; it restores into an empty slot with a no-clobber create (`os.symlink` to the slot path fails with `EEXIST`); an occupied slot that is a link is replaced only on the person's yes, through the move-aside-then-check rule (`remove_link_if`), and a non-link entry, including one that appears during restore, is reported and left. On Windows the current junction is moved aside (renamed beside the slot) until the new one is in place, and moved back if creating it fails.
+- **Python rollback matches the shell** (O4): it never runs `rmtree` on `~/.agent-tools/`; it restores into an empty slot with a no-clobber create (`os.symlink` to the slot path fails with `EEXIST`); an occupied slot that is a link is replaced only on the person's yes, through the move-aside-then-check rule, and a non-link entry, including one that appears during restore, is reported and left. On both platforms the verified entry stays aside (renamed beside the slot) until the new link is in place: `remove_link_if` as it stands deletes the aside entry before returning (`aec/lib/filesystem.py`), so the restore needs a variant that returns the aside path and deletes it only after the install succeeds. If the install fails, the aside entry is moved back with a no-clobber rename; if something new occupies the slot by then, the entry stays aside and the run prints where it is kept, as the shell's `move_aec_link_aside` already does.
+- **One exit contract.** Both rollbacks exit nonzero when any recorded slot is not restored: the shell's `Left alone: … exists and is not a symlink` branch (`scripts/rollback-agent-tools.sh`) sets `failed=1`, as its `Not restored` branches already do.
 
 ## Affected surfaces
 
@@ -39,6 +40,7 @@ Round 38's fifth P1 (Bash 3.2 kept the backslash of `${x//\/\//\/}`, so a legacy
 
 - Both rollbacks: a regular file with user data in a recorded slot survives, the run says so, and exits nonzero.
 - Python rollback: a marked `~/.agent-tools` with a user file and a target the OS refuses: the tree, the file and the current link all survive; exit 1.
+- Both platforms: an existing link in the slot, the person says yes, and the new target is refused (`ENAMETOOLONG` for an 8,192-byte target): the original link is back in the slot; if a regular file appeared in the slot meanwhile, it is untouched and the original link is kept aside at the printed path.
 - Windows branch (fault injection): `PermissionError` on the final install leaves the original junction in the slot.
 - Shell rollback, Bash 3.2 and 5: a legacy record with a NUL in its target is refused; a `readlink` shim that prints `/partial` and exits 1 makes `move_aec_link_aside` return 1 and leaves the entry.
 - Run every script test through the script's shebang interpreter (as #241 now does), so macOS `/bin/bash` 3.2 runs locally too.

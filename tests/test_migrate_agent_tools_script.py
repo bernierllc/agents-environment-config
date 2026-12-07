@@ -29,8 +29,10 @@ def _aside_entries(slot: Path) -> list:
 
 def _bash_q(path: Path, env: dict) -> str:
     """A path as the scripts print it (printf %q), so a temp dir with glob or shell characters still matches. Run with
-    the script's own env: %q's escaping depends on the locale."""
-    return subprocess.run(["bash", "-c", 'printf %q "$1"', "_", str(path)], env=env, capture_output=True, encoding="utf-8",
+    the script's own env and its shebang interpreter: %q's escaping depends on the locale and on the Bash version
+    (3.2 prints a non-ASCII byte as octal, 5 prints it as is)."""
+    shell = SCRIPT.read_text(encoding="utf-8").splitlines()[0][2:].split()
+    return subprocess.run([*shell, "-c", 'printf %q "$1"', "_", str(path)], env=env, capture_output=True, encoding="utf-8",
                           check=True).stdout
 
 
