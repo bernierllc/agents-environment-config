@@ -258,6 +258,12 @@ for kind in agents skills; do
     raw="$(readlink -n "$slot"; printf x)"  # the sentinel keeps trailing newlines that belong to the target
     raw="${raw%x}"
     if [ "$raw" = "$AGENT_TOOLS_DIR/$kind/agents-environment-config" ] || [ "$raw" = "$REPO_ROOT/.claude/$kind" ]; then
+        # rollback reads one record per line, so a link it could not read back is not recorded, and so not removed
+        case "$slot$raw" in
+            *$'\n'*)
+                printf "  ${YELLOW}!${NC} Left alone: %q: its path or target holds a newline, so rollback could not restore it\n" "$slot"
+                continue ;;
+        esac
         printf -v "RECORDED_$kind" '%s' "$raw"
         backup_symlink "$slot" "$raw"
     fi

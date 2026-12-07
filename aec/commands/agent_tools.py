@@ -261,8 +261,12 @@ def migrate(dry_run: bool = False) -> None:
         if symlink == claude_agents_link and not is_aec_agents_catalog_target(raw, AGENT_TOOLS_DIR):
             Console.notice(f"Left alone: {symlink} -> {raw} is not AEC's catalog link")
             continue
-        recorded[symlink] = raw
         target = raw[4:] if os.name == "nt" and raw.startswith("\\\\?\\") else raw
+        if "\n" in str(symlink) + target:
+            # rollback reads one record per line: not recorded, so not removed
+            Console.notice(f"Left alone: {symlink!r}: its path or target holds a newline")
+            continue
+        recorded[symlink] = raw
         backup_content.append(f"{symlink} -> {target}")
         if dry_run:
             Console.info(f"Would record: {symlink}")
@@ -270,7 +274,7 @@ def migrate(dry_run: bool = False) -> None:
             Console.success(f"Recorded: {symlink}")
 
     if not dry_run and backup_content:
-        (backup_dir / "symlinks.txt").write_text("\n".join(backup_content))
+        (backup_dir / "symlinks.txt").write_text("".join(f"{line}\n" for line in backup_content), encoding="utf-8")
         Console.success(f"Backup saved to: {backup_dir / 'symlinks.txt'}")
 
     # Remove old symlinks
@@ -324,9 +328,27 @@ def rollback(backup_dir: str) -> None:
 
     # Show what will be restored
     Console.subheader("Backed up symlinks:")
-    content = symlinks_file.read_text()
-    for line in content.strip().split("\n"):
-        Console.print(f"  {line}")
+    content = symlinks_file.read_text(encoding="utf-8")
+    # "<slot> -> <target>" with <slot> one of the four links migrate records, matched whole (as the shell rollback
+    # does), so a home or target holding " -> " splits one way only; any other line refuses the backup unchanged
+    slots = [str(CLAUDE_DIR / "agents" / "agents-environment-config"), str(CLAUDE_DIR / "skills" / "agents-environment-config"),
+             str(CURSOR_DIR / "rules" / "agents-environment-config"), str(CURSOR_DIR / "commands" / "agents-environment-config")]
+    records, unreadable = [], []
+    for line in content.splitlines():
+        if not line:
+            continue
+        slot = next((s for s in slots if line.startswith(f"{s} -> ")), None)
+        if slot is None:
+            unreadable.append(line)
+        else:
+            records.append((slot, line[len(slot) + 4:]))
+    for line in unreadable:
+        Console.error(f"Not a record of a migrated link: {line!r}")
+    if unreadable:
+        Console.error("Nothing was changed; restore those links by hand")
+        raise SystemExit(1)
+    for slot, target in records:
+        Console.print(f"  {slot} -> {target}")
 
     Console.print()
     Console.warning("This will:")
@@ -361,7 +383,7 @@ def rollback(backup_dir: str) -> None:
 
     # migrate removes a Claude slot only when it records it, and never recreates it, so a Claude slot
     # the backup does not list (an alias migrate left alone, or a later link) is not rollback's to remove.
-    recorded = {line.split(" -> ", 1)[0].strip() for line in content.splitlines() if " -> " in line}
+    recorded = {slot for slot, _ in records}
     for symlink in symlinks_to_remove:
         if symlink.parent.parent == CLAUDE_DIR and str(symlink) not in recorded:
             continue
@@ -381,13 +403,9 @@ def rollback(backup_dir: str) -> None:
 
     # Restore old symlinks
     Console.subheader("Restoring old symlinks...")
-    for line in content.strip().split("\n"):
-        if " -> " not in line:
-            continue
-
-        symlink_path, target = line.split(" -> ", 1)
-        symlink_path = Path(symlink_path.strip())
-        target = Path(target.strip())
+    for slot, raw_target in records:
+        symlink_path = Path(slot)
+        target = Path(raw_target)
 
         ensure_directory(symlink_path.parent)
 

@@ -123,12 +123,42 @@ fi
 echo -e "${BLUE}=== Agent Tools Rollback ===${NC}\n"
 echo -e "Backup source: ${GREEN}$BACKUP_DIR${NC}\n"
 
-# Show what was backed up
+# Each record is "<slot> -> <target>", <slot> one of the four links migrate records, matched whole, so a home or a
+# target holding " -> " splits one way only. A line that is not such a record (a path or target split by a newline,
+# a path migrate never records) refuses the whole backup before any change.
+SLOTS=("$HOME/.claude/agents/agents-environment-config" "$HOME/.claude/skills/agents-environment-config"
+       "$HOME/.cursor/rules/agents-environment-config" "$HOME/.cursor/commands/agents-environment-config")
+# split_record <line>: sets REC_PATH and REC_TARGET; status 1 when <line> is not a record
+split_record() {
+    local slot
+    for slot in "${SLOTS[@]}"; do
+        if [ "${1#"$slot -> "}" != "$1" ]; then
+            REC_PATH="$slot"
+            REC_TARGET="${1#"$slot -> "}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# `|| [ -n "$line" ]` reads a last record with no newline (aec agent-tools migrate wrote them so).
 echo -e "${BLUE}Backed up symlinks:${NC}"
-cat "$BACKUP_DIR/symlinks.txt" | while read -r line; do
-    echo "  $line"
-done
+unreadable=0
+while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    if split_record "$line"; then
+        echo "  $line"
+    else
+        printf "  ${RED}✗${NC} Not a record of a migrated link: %q\n" "$line"
+        unreadable=1
+    fi
+done < "$BACKUP_DIR/symlinks.txt"
 echo ""
+if [ "$unreadable" = 1 ]; then
+    echo -e "${RED}Error: a line above is not \"<link> -> <target>\" for a link migrate records; nothing was changed.${NC}"
+    echo "Restore those links by hand."
+    exit 1
+fi
 
 # Confirm
 echo -e "${YELLOW}WARNING: This will:${NC}"
@@ -139,7 +169,7 @@ echo ""
 echo -e "${BLUE}Note:${NC} Your custom content was never moved, so it's still in place."
 echo ""
 printf "Continue with rollback? (y/N): "  # read -p prints nothing when stdin is not a terminal
-read -r REPLY || REPLY=""
+read -r REPLY || true  # EOF: keeps what was typed before it
 if [[ ! $REPLY =~ ^[Yy]$ ]]; then
     echo -e "\n${YELLOW}Rollback cancelled${NC}"
     exit 0
@@ -157,14 +187,14 @@ raw_target() {
 
 # Rollback cannot tell who made a link that is in a slot now, so it never decides: the person does.
 # symlinks.txt is read on fd 3 so the answers come from stdin.
-# shortcut: one "path -> target" per line cannot hold a newline in a path or target; O4's manifest fixes that.
+# shortcut: one record per line cannot hold a newline in a path or target (such a backup is refused above); O4's manifest fixes that.
 failed=0
-while IFS= read -r line <&3; do
+while IFS= read -r line <&3 || [ -n "$line" ]; do
     previous=""  # the link this run moved out of the slot, put back if the backed-up one cannot be made
     aside=""     # where that link waits until the slot is settled, so no failure (python3 not starting included) loses it
-    symlink_path="${line%% -> *}"
-    symlink_target="${line#* -> }"
-    [ "$symlink_path" != "$line" ] || continue
+    split_record "$line" || continue  # only a blank line: every other line was checked above
+    symlink_path="$REC_PATH"
+    symlink_target="$REC_TARGET"
 
     if [ -n "$symlink_path" ] && [ -n "$symlink_target" ]; then
         # Read before anything is moved, so no command between the move-aside and the restore can exit the script.
@@ -180,7 +210,7 @@ while IFS= read -r line <&3; do
             printf "  ${YELLOW}?${NC} %q now → %q\n" "$symlink_path" "$current"
             printf "      backup → %q\n" "$symlink_target"
             printf "      Replace it with the backed-up link? (y/N): "
-            read -r answer || answer=""
+            read -r answer || true  # EOF: keeps what was typed before it
             if [[ ! $answer =~ ^[Yy]$ ]]; then
                 printf "  ${YELLOW}!${NC} Left alone: %q → %q; not restored\n" "$symlink_path" "$current"
                 continue
