@@ -172,3 +172,24 @@ Use a second scratch repo holding `.agent-rules/team/example-rule.md` (`name: ex
 10. With `AEC_AUTHORITY_FILE` set to a valid policy, run `check` with `--policy ""`; then unset the flag and set `AEC_AUTHORITY_FILE=""`. Both answer `human`, exit 1 (an empty selection never falls through).
 11. Run `check a.b.c --policy /tmp/authority.json` with no `--actor`, then with a trailing bare `--gate`, then with an unknown option. Each prints `human` with a `bad arguments` or `--actor` reason and exits 1, never 2 (2 means veto).
 12. Point `--policy` at a file over 4 MiB (`truncate -s 5M /tmp/big.json`). It answers `human` at once ("larger than"), exit 1.
+
+## Whole-catalog Claude link cleanup (`aec install`, `aec doctor`, migrate script)
+
+Use a throwaway `HOME` (for example `HOME=$(mktemp -d)`) so your real links are not touched.
+
+### Exact target removed
+1. Link `~/.claude/agents/agents-environment-config` to `~/.agent-tools/agents/agents-environment-config`, or to this checkout's `.claude/agents`.
+2. Run `aec install`. The link is gone.
+
+### Alias kept and reported, warning stays visible
+1. Link `~/.claude/agents/agents-environment-config` to this checkout's `.claude/agents` through a symlinked parent directory (another spelling of the same path).
+2. Run `aec install` in an interactive terminal. The link is still there, and the warning naming its path stays on screen after the cleanup section ends (the section does not collapse over it).
+3. Run `aec doctor`. It lists the same link as an issue.
+
+### Private catalog is not reported
+1. Point `~/.agent-tools/agents/agents-environment-config` at a directory of your own, and link `~/.claude/agents/agents-environment-config` to that same directory.
+2. Run `aec install` and `aec doctor`. The link stays in place. Both may mention it in an informational `Left alone:` line, but neither flags it as a whole-catalog issue or warning.
+
+### Migrate script reruns
+1. With an alias link as above, run `scripts/migrate-to-agent-tools.sh`. It prints `Left alone: Claude agents` and exits 0.
+2. Run it again and answer `y` to the re-run prompt. It exits 0 and the alias is still there.

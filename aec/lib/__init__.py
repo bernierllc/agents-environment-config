@@ -32,6 +32,7 @@ from .console import Console
 from .filesystem import (
     create_symlink,
     remove_symlink,
+    remove_link_if,
     is_symlink,
     is_our_symlink,
     get_symlink_target,
@@ -189,6 +190,7 @@ __all__ = [
     # Filesystem
     "create_symlink",
     "remove_symlink",
+    "remove_link_if",
     "is_symlink",
     "is_our_symlink",
     "get_symlink_target",

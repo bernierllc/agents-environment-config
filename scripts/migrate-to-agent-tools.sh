@@ -17,6 +17,8 @@ NC='\033[0m' # No Color
 # Get the repository root
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source-path=SCRIPTDIR source=_aec-links.sh
+source "$SCRIPT_DIR/_aec-links.sh"
 
 # Target directories
 AGENT_TOOLS_DIR="$HOME/.agent-tools"
@@ -24,8 +26,13 @@ CLAUDE_DIR="$HOME/.claude"
 CURSOR_DIR="$HOME/.cursor"
 
 # Timestamp for backups
-TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+TIMESTAMP="$(date +%Y%m%d_%H%M%S)_$$"  # the pid keeps two runs in one second from sharing a backup
 BACKUP_DIR="$HOME/.agent-tools-backup-$TIMESTAMP"
+RECORDED=false  # true once this run writes a link to the backup manifest
+# shellcheck disable=SC2034  # read in Step 5 through ${!recorded_var}
+RECORDED_agents=""  # the Claude link text Step 3 read and recorded; Step 5 removes only this
+# shellcheck disable=SC2034
+RECORDED_skills=""
 
 # Flags
 DRY_RUN=false
@@ -72,8 +79,7 @@ if [ "$DRY_RUN" = true ]; then
 fi
 
 echo -e "Repository: ${GREEN}$REPO_ROOT${NC}"
-echo -e "Target: ${GREEN}$AGENT_TOOLS_DIR${NC}"
-echo -e "Backup: ${GREEN}$BACKUP_DIR${NC}\n"
+echo -e "Target: ${GREEN}$AGENT_TOOLS_DIR${NC}\n"
 
 # --- Helper Functions ---
 
@@ -90,11 +96,15 @@ is_our_symlink() {
     return 1
 }
 
+# backup_symlink <kind> <path> [raw]: writes the link text, byte for byte with no terminator, to
+# $BACKUP_DIR/links/<kind> (claude-agents, claude-skills, cursor-rules, cursor-commands). One file per link needs
+# no parsing, so any byte a path or target can hold (newline, CR, " -> ") survives. Optional raw: the text the
+# caller already read, recorded as is.
 backup_symlink() {
-    local path="$1"
-    local backup_target="$BACKUP_DIR/symlinks.txt"
+    local kind="$1" path="$2"
+    shift 2
 
-    if [ ! -L "$path" ]; then
+    if [ $# -lt 1 ] && [ ! -L "$path" ]; then
         return 0
     fi
 
@@ -103,18 +113,32 @@ backup_symlink() {
         return 0
     fi
 
-    mkdir -p "$BACKUP_DIR"
-    local target=$(readlink "$path")
-    echo "$path -> $target" >> "$backup_target"
+    mkdir -p "$BACKUP_DIR/links"
+    local target
+    if [ $# -ge 1 ]; then
+        target="$1"
+    else
+        # the sentinel keeps trailing newlines that belong to the target; && so a failed read is not an empty record
+        target="$(readlink -n "$path" && printf x)" || { echo -e "  ${RED}✗${NC} Could not read the link: $path" >&2; exit 1; }
+        target="${target%x}"
+    fi
+    printf '%s' "$target" > "$BACKUP_DIR/links/$kind"
+    RECORDED=true
     echo -e "  ${GREEN}✓${NC} Recorded symlink: $path"
 }
 
 remove_symlink() {
     local path="$1"
     local description="$2"
+    shift 2  # any further arguments: the only link targets AEC wrote here; other links are left alone
 
     if [ ! -L "$path" ]; then
-        return 1
+        return 0  # nothing to remove, e.g. a rerun now that the Claude links are no longer recreated
+    fi
+
+    if [ $# -gt 0 ] && ! is_aec_written_link "$path" "$@"; then
+        echo -e "  ${YELLOW}!${NC} Left alone: $description ($path -> $(readlink "$path") is not the link AEC recorded)"
+        return 0
     fi
 
     if [ "$DRY_RUN" = true ]; then
@@ -122,7 +146,21 @@ remove_symlink() {
         return 0
     fi
 
-    rm "$path"
+    if [ $# -eq 0 ]; then
+        rm "$path"  # a slot with no table of AEC's targets yet (plans/2026-12-06-catalog-link-ownership.md, O3)
+    else
+        rc=0
+        remove_aec_link "$path" "$@" || rc=$?
+        case $rc in
+            0) ;;
+            2) printf "  ${YELLOW}!${NC} Left alone: %s; %q changed while it was being removed; it is kept at %q\n" "$description" "$path" "$KEPT"
+               return 0 ;;
+            3) printf "  ${YELLOW}!${NC} Left alone: %s; %q could not be moved aside to remove it safely\n" "$description" "$path"
+               return 0 ;;
+            *) printf "  ${YELLOW}!${NC} Left alone: %s; %q changed before it could be removed\n" "$description" "$path"
+               return 0 ;;
+        esac
+    fi
     echo -e "  ${GREEN}✓${NC} Removed: $description ($path)"
 }
 
@@ -220,23 +258,29 @@ fi
 # --- Step 3: Backup existing symlinks ---
 echo -e "\n${BLUE}Step 3: Recording existing symlinks for backup...${NC}\n"
 
-if [ "$DRY_RUN" = false ]; then
-    mkdir -p "$BACKUP_DIR"
-fi
-
-# Record old symlinks
-for symlink in \
-    "$CLAUDE_DIR/agents/agents-environment-config" \
-    "$CLAUDE_DIR/skills/agents-environment-config" \
-    "$CURSOR_DIR/rules/agents-environment-config" \
-    "$CURSOR_DIR/commands/agents-environment-config"; do
-    if [ -L "$symlink" ]; then
-        backup_symlink "$symlink"
+# backup_symlink creates $BACKUP_DIR only when there is a link to record.
+# Record only links Step 5 removes: a Claude link AEC did not write is left in place, so rollback must not touch it.
+# Each Claude link is read once: the ownership check, the backup line and Step 5's removal all use this text,
+# so a link swapped in later (even another AEC target) is never removed.
+for kind in agents skills; do
+    slot="$CLAUDE_DIR/$kind/agents-environment-config"
+    [ -L "$slot" ] || continue
+    # the sentinel keeps trailing newlines that belong to the target; && so a failed read stops before Step 5
+    raw="$(readlink -n "$slot" && printf x)" || { echo -e "${RED}Error: could not read the link: $slot${NC}" >&2; exit 1; }
+    raw="${raw%x}"
+    if [ "$raw" = "$AGENT_TOOLS_DIR/$kind/agents-environment-config" ] || [ "$raw" = "$REPO_ROOT/.claude/$kind" ]; then
+        printf -v "RECORDED_$kind" '%s' "$raw"
+        backup_symlink "claude-$kind" "$slot" "$raw"
+    fi
+done
+for kind in rules commands; do
+    if [ -L "$CURSOR_DIR/$kind/agents-environment-config" ]; then
+        backup_symlink "cursor-$kind" "$CURSOR_DIR/$kind/agents-environment-config"
     fi
 done
 
-if [ "$DRY_RUN" = false ] && [ -f "$BACKUP_DIR/symlinks.txt" ]; then
-    echo -e "  ${GREEN}✓${NC} Symlink backup saved to: $BACKUP_DIR/symlinks.txt"
+if [ "$RECORDED" = true ]; then
+    echo -e "  ${GREEN}✓${NC} Symlink backup saved to: $BACKUP_DIR/links"
 fi
 
 # --- Step 4: Create ~/.agent-tools/ structure ---
@@ -266,8 +310,16 @@ fi
 echo -e "\n${BLUE}Step 5: Removing old symlinks...${NC}\n"
 
 # Remove old Claude symlinks
-remove_symlink "$CLAUDE_DIR/agents/agents-environment-config" "Claude agents"
-remove_symlink "$CLAUDE_DIR/skills/agents-environment-config" "Claude skills"
+# Claude links are not recreated, so only the exact link text Step 3 read and recorded is removed
+for kind in agents skills; do
+    recorded_var="RECORDED_$kind"
+    slot="$CLAUDE_DIR/$kind/agents-environment-config"
+    if [ -n "${!recorded_var}" ]; then
+        remove_symlink "$slot" "Claude $kind" "${!recorded_var}"
+    elif [ -L "$slot" ]; then
+        echo -e "  ${YELLOW}!${NC} Left alone: Claude $kind ($slot -> $(readlink "$slot") is not a link AEC wrote)"
+    fi
+done
 
 # Remove old Cursor symlinks
 remove_symlink "$CURSOR_DIR/rules/agents-environment-config" "Cursor rules"
@@ -287,12 +339,11 @@ create_symlink "$REPO_ROOT/.cursor/commands" "$AGENT_TOOLS_DIR/commands/agents-e
 echo ""
 echo "Creating agent-specific symlinks..."
 
-# Claude symlinks (point to ~/.agent-tools/)
+# No whole-catalog Claude links (same policy as aec agent-tools setup): agents and
+# skills install one at a time with aec install agent|skill <name>.
 if [ -d "$CLAUDE_DIR" ] || [ "$DRY_RUN" = true ]; then
     create_dir "$CLAUDE_DIR/agents"
     create_dir "$CLAUDE_DIR/skills"
-    create_symlink "$AGENT_TOOLS_DIR/agents/agents-environment-config" "$CLAUDE_DIR/agents/agents-environment-config" "~/.claude/agents/agents-environment-config"
-    create_symlink "$AGENT_TOOLS_DIR/skills/agents-environment-config" "$CLAUDE_DIR/skills/agents-environment-config" "~/.claude/skills/agents-environment-config"
 fi
 
 # Cursor symlinks (rules direct to repo for frontmatter, commands via ~/.agent-tools/)
@@ -353,20 +404,29 @@ else
     fi
 
     echo ""
-    echo -e "Symlink backup: ${GREEN}$BACKUP_DIR/symlinks.txt${NC}"
+    if [ "$RECORDED" = true ]; then
+        echo -e "Symlink backup: ${GREEN}$BACKUP_DIR/links${NC}"
+    else
+        echo "Symlink backup: none (no old links to record; nothing to roll back)"
+    fi
     echo ""
     echo -e "${BLUE}What changed:${NC}"
     echo "  • Created ~/.agent-tools/ with repo symlinks"
-    echo "  • Updated agent-specific symlinks to point through ~/.agent-tools/"
-    echo "  • Cursor rules still point directly to repo (keeps frontmatter)"
+    echo "  • Claude: removed only the exact whole-catalog links AEC wrote; linked nothing new under ~/.claude"
+    echo "    Install one at a time: 'aec install agent <name> -g' or 'aec install skill <name> -g'"
+    if [ -d "$CURSOR_DIR" ]; then
+        echo "  • Cursor commands point through ~/.agent-tools/; Cursor rules point directly to repo (keeps frontmatter)"
+    fi
     echo ""
     echo -e "${BLUE}Your content:${NC}"
     echo "  • Stayed in place (NOT moved)"
     echo "  • ~/.claude/agents/, ~/.claude/skills/ - your agents/skills"
     echo "  • ~/.cursor/rules/, ~/.cursor/commands/ - your rules/commands"
     echo ""
-    echo -e "${BLUE}To rollback:${NC}"
-    echo "  ./scripts/rollback-agent-tools.sh $BACKUP_DIR"
+    if [ "$RECORDED" = true ]; then
+        echo -e "${BLUE}To rollback:${NC}"
+        echo "  ./scripts/rollback-agent-tools.sh $BACKUP_DIR"
+    fi
 fi
 
 echo ""

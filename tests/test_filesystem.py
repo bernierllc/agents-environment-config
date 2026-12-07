@@ -2,6 +2,7 @@
 
 import os
 import platform
+import stat
 from pathlib import Path
 
 import pytest
@@ -175,6 +176,91 @@ class TestWindowsJunctions:
         assert target.is_dir()
         # But os.path.islink returns False for junctions
         # (junctions are not symlinks in the traditional sense)
+
+
+@pytest.mark.skipif(platform.system() != "Windows", reason="Windows only: needs a native junction")
+def test_catalog_cleanup_removes_native_junction_and_keeps_target(tmp_path):
+    """A real junction at AEC's catalog path is detected, matched by its Windows target spelling and removed; its target survives."""
+    import _winapi
+
+    from aec.commands.install import _cleanup_agents_catalog_link, is_aec_agents_catalog_link
+    from aec.lib import filesystem
+
+    agent_tools = tmp_path / "agent-tools"
+    target = agent_tools / "agents" / "agents-environment-config"
+    target.mkdir(parents=True)
+    (target / "keep.md").write_text("kept")
+    claude_agents = tmp_path / "claude" / "agents"
+    claude_agents.mkdir(parents=True)
+    link = claude_agents / "agents-environment-config"
+    _winapi.CreateJunction(str(target), str(link))
+
+    assert filesystem._is_junction(link)
+    assert os.readlink(link).removeprefix("\\\\?\\") == str(target)
+    assert is_aec_agents_catalog_link(link, agent_tools)
+    _cleanup_agents_catalog_link(claude_agents, agent_tools)
+    assert not os.path.lexists(link)
+    assert (target / "keep.md").read_text() == "kept"
+
+
+def test_junction_removed_without_cmd(monkeypatch, tmp_path):
+    """A junction under a path with & is removed by os.rmdir, never through cmd's parser."""
+    from aec.lib import filesystem
+
+    junction = tmp_path / "Dev&QA" / "agents-environment-config"
+    junction.mkdir(parents=True)  # stands in for the junction: rmdir removes both the same way
+    monkeypatch.setattr(filesystem, "IS_WINDOWS", True)
+    monkeypatch.setattr(filesystem, "_is_junction", lambda p: True)
+    monkeypatch.setattr(filesystem, "_forget_symlink", lambda p: None)
+
+    def no_subprocess(*a, **k):
+        raise AssertionError(f"subprocess called: {a}")
+
+    monkeypatch.setattr(filesystem.subprocess, "run", no_subprocess)
+    assert filesystem.remove_symlink(junction) is True
+    assert not junction.exists()
+
+
+IO_REPARSE_TAG_SYMLINK = 0xA000000C
+
+
+class _WinStat:
+    """A real lstat result with the Windows reparse fields added."""
+
+    def __init__(self, st, tag):
+        self._st, self.st_reparse_tag = st, tag
+        self.st_file_attributes = getattr(st, "st_file_attributes", 0) | stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+    def __getattr__(self, name):
+        return getattr(self._st, name)
+
+
+def test_windows_file_symlink_removed_by_unlink(monkeypatch, tmp_path):
+    """Windows sets the reparse-point attribute on file symlinks too; they are not junctions."""
+    from aec.lib import filesystem
+
+    source = tmp_path / "source.txt"
+    source.write_text("x")
+    link = tmp_path / "link.txt"
+    link.symlink_to(source)
+    real_lstat = os.lstat
+    monkeypatch.setattr(filesystem, "IS_WINDOWS", True)
+    monkeypatch.setattr(filesystem, "_forget_symlink", lambda p: None)
+    monkeypatch.setattr(os, "lstat", lambda p, *a, **k: _WinStat(real_lstat(p, *a, **k), IO_REPARSE_TAG_SYMLINK))
+    assert filesystem._is_junction(link) is False
+    assert filesystem.remove_symlink(link) is True
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    assert not link.is_symlink() and source.exists()
+
+
+def test_mount_point_tag_is_junction():
+    from aec.lib import filesystem
+    from aec.lib.filesystem import _is_mount_point
+
+    st = os.lstat(".")
+    assert _is_mount_point(_WinStat(st, filesystem.IO_REPARSE_TAG_MOUNT_POINT)) is True
+    assert _is_mount_point(_WinStat(st, IO_REPARSE_TAG_SYMLINK)) is False
+    assert _is_mount_point(st) is False
 
 
 class TestResolveInstalledPath:

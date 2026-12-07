@@ -17,6 +17,19 @@ unit of impact lives — not a contract.
 
 ## Review follow-ups awaiting prioritization
 
+- [Catalog-link ownership](2026-12-06-catalog-link-ownership.md): setup, migration, rollback, doctor and the
+  ownership record decide which `agents-environment-config` links are AEC's by substring or by a marker file, so
+  they can adopt, overwrite or delete a user's link or files under `~/.agent-tools/`. Fix: one per-slot table of
+  the exact targets AEC wrote, compared unresolved, a rollback manifest, record migration. Split out of #241's
+  review (DESIGN RESET b). Approved.
+- [Rollback: read a backup without loss, restore without clobbering](2026-12-07-rollback-backup-reader.md):
+  every open rollback finding from #241's review (rounds 38 to 41), carried verbatim as the reader PR's acceptance
+  list; rollback restores exactly what a released migrate recorded, or refuses before it changes anything. The
+  reader PR designs the fix. Split out of #241 (DESIGN RESET b, Traffic Cop · aec ruling). Owner: EEA. P1: two
+  items are regressions #241 ships.
+- [Windows junctions without `cmd /c`](2026-12-06-windows-junction-cmd-quoting.md): junction creation and the
+  `dir /al` fallback pass paths through `cmd`, which splits a path containing `&` or `^`. Fix: `_winapi.CreateJunction`
+  and `os.readlink`, no shell. Split out of #241's round 8 review, which fixed `remove_symlink`. Proposed.
 - [Extra protected checks opt-in](2026-12-05-extra-protected-checks-opt-in.md): the canonical `main-via-staging.yml`
   cannot carry a repo's `EXTRA_PROTECTED_CHECKS`, so consumers hand-edit their copies and a re-vendor would silently
   drop it. The opt-in moves to a repo-owned file the detector step reads, with tests, then consumers return to a

@@ -328,7 +328,7 @@ class TestReviewRegressions:
         monkeypatch.setattr(
             filesystem.os,
             "lstat",
-            lambda p, **kw: types.SimpleNamespace(st_file_attributes=0x400)
+            lambda p, **kw: types.SimpleNamespace(st_file_attributes=0x400, st_reparse_tag=0xA0000003)  # IO_REPARSE_TAG_MOUNT_POINT
             if str(p) == str(junction)
             else real_lstat(p, **kw),
         )

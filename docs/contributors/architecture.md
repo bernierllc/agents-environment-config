@@ -23,6 +23,8 @@ agents.json                          # Single source of truth for agent definiti
     └── commands/agents-environment-config -> repo/.cursor/commands/
 ```
 
+`~/.claude/agents/` holds only agents installed one at a time (`aec install agent <name> [-g]`). aec never links the whole catalog there: Claude Code lists every agent in that directory in every prompt. `aec install` removes the old `~/.claude/agents/agents-environment-config` link only when its target is exactly one AEC wrote (`~/.agent-tools/agents/agents-environment-config` or this checkout's `.claude/agents`); any other link there is left alone. `scripts/migrate-to-agent-tools.sh` applies the same exact-target rule to the Claude agents and skills links. A link that reaches this checkout's `.claude/agents` through another spelling is reported by `aec install` and `aec doctor` with its path, never deleted; a link to a catalog the `~/.agent-tools` slot points at is the user's and is not reported. Only catalog files whose frontmatter has both `name` and `version` are installable; examples without a `version`, such as `integrations/mcp-memory/backend-architect-with-memory.md`, are reference material: copy one into `~/.claude/agents/` by hand to use it.
+
 ## Library Modules (`aec/lib/`)
 
 | Module | Purpose |

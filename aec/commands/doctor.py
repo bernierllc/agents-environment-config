@@ -305,13 +305,22 @@ def run_doctor() -> Tuple[bool, List[str]]:
         Console.success("~/.claude/ exists")
         checks_passed += 1
 
-        # Check agents symlink (still symlink-based)
+        # AEC no longer links the whole agent catalog here (every agent in it lands in every prompt)
         agents_link = CLAUDE_DIR / "agents" / "agents-environment-config"
-        if is_symlink(agents_link):
-            target = get_symlink_target(agents_link)
-            Console.success(f"  └─ agents/agents-environment-config -> {target}")
+        from .install import is_aec_agents_catalog_link, resolves_to_aec_agents_catalog
+
+        if is_aec_agents_catalog_link(agents_link):
+            Console.warning("  └─ agents/agents-environment-config links the whole agent catalog")
+            Console.info(f"     Run: {Console.cmd('aec install')} to remove it; add agents with {Console.cmd('aec install agent <name> -g')}")
+            issues.append("legacy whole-catalog link at ~/.claude/agents/agents-environment-config")
+        elif resolves_to_aec_agents_catalog(agents_link):
+            Console.warning(f"  └─ agents/agents-environment-config -> {get_symlink_target(agents_link)} reaches the whole agent catalog through another path")
+            Console.info("     aec does not remove it automatically; if you did not make it, delete that link (only the link, not the catalog)")
+            issues.append("whole-catalog link at ~/.claude/agents/agents-environment-config (other spelling; remove by hand)")
+        elif is_symlink(agents_link):
+            Console.info(f"  └─ agents/agents-environment-config -> {get_symlink_target(agents_link)} (not AEC's; left alone)")
         else:
-            Console.info(f"  └─ agents/agents-environment-config not linked")
+            Console.success("  └─ agent catalog not linked (agents install one at a time)")
 
         # Check for extensionless agent files (Claude Code ignores them)
         agents_dir = CLAUDE_DIR / "agents"
