@@ -118,12 +118,25 @@ while IFS= read -r line <&3; do
                 continue
             fi
             # The slot may have changed while the prompt waited; consent covered only what was shown.
-            # shortcut: a change between this check and rm is not caught; a rename-aside swap would close it if that window ever matters.
             if [ ! -L "$symlink_path" ] || { raw_target "$symlink_path"; [ "$RAW" != "$current" ]; }; then
                 printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; not restored\n" "$symlink_path"
                 continue
             fi
-            rm "$symlink_path"
+            # Move the entry aside before deleting it, so the entry checked is the entry deleted; one
+            # swapped in after the check above is kept and named, never removed.
+            aside_dir="$(mktemp -d "$(dirname "$symlink_path")/.aec-rollback.XXXXXX")"
+            if ! mv -- "$symlink_path" "$aside_dir/old" 2>/dev/null; then
+                rmdir -- "$aside_dir"
+                printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; not restored\n" "$symlink_path"
+                continue
+            fi
+            if [ -L "$aside_dir/old" ] && { raw_target "$aside_dir/old"; [ "$RAW" = "$current" ]; }; then
+                rm -- "$aside_dir/old"
+                rmdir -- "$aside_dir"
+            else
+                printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; it is kept at %q; not restored\n" "$symlink_path" "$aside_dir/old"
+                continue
+            fi
         elif [ -e "$symlink_path" ]; then
             echo -e "  ${YELLOW}!${NC} Left alone: $symlink_path exists and is not a symlink; not restored"
             continue
@@ -135,7 +148,12 @@ while IFS= read -r line <&3; do
             /*) resolved="$symlink_target" ;;
             *) resolved="$(dirname "$symlink_path")/$symlink_target" ;;
         esac
-        ln -s "$symlink_target" "$symlink_path"
+        # --: a target spelled like an option (-f) is a target. ln -s without -f never replaces what is there.
+        # shortcut: a directory created at the slot in the instant since the move gets the link inside it; reported below, not undone.
+        if ! ln -s -- "$symlink_target" "$symlink_path" 2>/dev/null || [ ! -L "$symlink_path" ]; then
+            printf "  ${YELLOW}!${NC} Not restored: %q was taken again\n" "$symlink_path"
+            continue
+        fi
         if [ -e "$resolved" ]; then
             echo -e "  ${GREEN}✓${NC} Restored: $symlink_path → $symlink_target"
         else

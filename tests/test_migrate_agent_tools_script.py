@@ -341,6 +341,39 @@ def test_rollback_prompt_shows_targets_exactly(tmp_path: Path):
     assert os.readlink(slot) == current
 
 
+def test_rollback_keeps_an_entry_swapped_in_after_the_last_check(tmp_path: Path):
+    """Codex r18: a file put in the slot between the recheck and the removal is kept and named."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    backup = _backup_for(home, slot, tmp_path / "original")
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "mv").write_text(f'#!/bin/bash\nif [ "$2" = "{slot}" ]; then rm "$2"; echo mine > "$2"; fi\nexec /bin/mv "$@"\n')
+    (shim / "mv").chmod(0o755)
+    env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    kept = list(slot.parent.glob(".aec-rollback.*/old"))
+    assert len(kept) == 1 and kept[0].read_text() == "mine\n", rolled.stdout
+    assert "kept at" in rolled.stdout
+
+
+def test_rollback_restores_a_target_spelled_like_an_option(tmp_path: Path):
+    """Codex r18: a backed-up target of -f is restored literally and never touches the working directory."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    backup = _backup_for(home, slot, Path("-f"))
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    (cwd / slot.name).write_text("keep")
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\n", env=env, capture_output=True, text=True, cwd=cwd)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert (cwd / slot.name).read_text() == "keep"
+    assert os.readlink(slot) == "-f"
+
+
 @pytest.mark.parametrize("kind", ["agents", "skills"])
 def test_rollback_of_an_older_backup_replaces_the_claude_link_when_confirmed(tmp_path: Path, kind: str):
     """Codex r15: older migrations relinked the Claude slots through ~/.agent-tools; the person confirms the replacement."""

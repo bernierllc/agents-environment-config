@@ -303,6 +303,34 @@ class TestAgentsCatalogLinkCleanup:
         agent_tools.migrate(dry_run=False)
         assert not os.path.lexists(slot)
 
+    def test_migrate_keeps_a_link_swapped_in_after_the_check(self, temp_dir: Path, monkeypatch):
+        """Codex r18: a private catalog link put in the slot after the backup is kept and named, not removed."""
+        from aec.commands import agent_tools
+        from aec.lib import get_repo_root
+
+        claude = temp_dir / ".claude"
+        (claude / "agents").mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(temp_dir))
+        monkeypatch.setattr(agent_tools, "CLAUDE_DIR", claude)
+        monkeypatch.setattr(agent_tools, "CURSOR_DIR", temp_dir / ".cursor")
+        monkeypatch.setattr(agent_tools, "AGENT_TOOLS_DIR", temp_dir / ".agent-tools")
+        slot = claude / "agents" / "agents-environment-config"
+        slot.symlink_to(get_repo_root() / ".claude" / "agents")
+        private = temp_dir / "private-catalog"
+        private.mkdir()
+        real_rename = os.rename
+
+        def swap_then_rename(src, dst, *a, **k):
+            if Path(src) == slot and os.readlink(slot) != str(private):
+                slot.unlink()
+                slot.symlink_to(private)
+            return real_rename(src, dst, *a, **k)
+
+        monkeypatch.setattr(os, "rename", swap_then_rename)
+        agent_tools.migrate(dry_run=False)
+        kept = list(temp_dir.glob(".agent-tools-backup-*/removed-*"))
+        assert len(kept) == 1 and os.readlink(kept[0]) == str(private)
+
 
 class TestParseSelection:
     """Test range/selection parsing for skill install prompt."""

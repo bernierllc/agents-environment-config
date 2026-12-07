@@ -46,7 +46,7 @@ The requirement every path below fails is the same one: **AEC may remove, replac
 - **O1.** Table plus exact-target check for every slot (Python), replacing substring checks in `_cleanup_legacy_symlinks`, doctor and migration.
 - **O2.** Record migration: retire substring adoption, re-check existing entries.
 - **O3.** Shell scripts read the same table; contract test.
-- **O4.** Migration manifest, plus a rollback that removes only manifest paths and restores relative to the link's parent.
+- **O4.** Migration manifest (paths and raw targets, newline-safe), read by both rollbacks. Rollback restores relative to the link's parent and never decides who owns an occupied slot: it replaces one only on the person's yes, by the rule both scripts now follow (move the entry aside, check it, delete only what was checked, create links without clobbering). The Python rollback adopts the shell's consent prompt.
 
 ## Out of scope
 

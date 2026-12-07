@@ -201,6 +201,28 @@ def setup(dry_run: bool = False) -> None:
         Console.print("      └── [for future use - Cursor global commands currently broken]")
 
 
+def _remove_recorded_link(slot: Path, recorded: str, aside: Path) -> bool:
+    """Remove `slot` only while it is still the link recorded in the backup.
+
+    The entry is renamed aside before it is checked, so the entry checked is the entry deleted.
+    A different entry stays at the slot if it was there before the move, or is kept at `aside` if it
+    was swapped in during it; either way it is named, never removed.
+    """
+    if not is_symlink(slot) or os.readlink(slot) != recorded:
+        Console.notice(f"Left alone: {slot} changed after the backup; not removed")
+        return False
+    try:
+        os.rename(slot, aside)
+    except FileNotFoundError:
+        Console.notice(f"Left alone: {slot} was removed after the backup")
+        return False
+    if is_symlink(aside) and os.readlink(aside) == recorded:
+        remove_symlink(aside)
+        return True
+    Console.notice(f"Left alone: {slot} changed after the backup; it is kept at {aside}")
+    return False
+
+
 def migrate(dry_run: bool = False) -> None:
     """Migrate from old symlink structure to new."""
     Console.header("Agent Tools Migration")
@@ -254,8 +276,10 @@ def migrate(dry_run: bool = False) -> None:
         Console.notice(f"Left alone: {claude_agents_link} -> {get_symlink_target(claude_agents_link)} is not AEC's catalog link")
 
     backup_content = []
+    recorded = {}  # slot -> raw link text, so removal deletes only the link that was recorded
     for symlink in symlinks_to_backup:
         if is_symlink(symlink):
+            recorded[symlink] = os.readlink(symlink)
             target = get_symlink_target(symlink)
             backup_content.append(f"{symlink} -> {target}")
             if dry_run:
@@ -269,12 +293,11 @@ def migrate(dry_run: bool = False) -> None:
 
     # Remove old symlinks
     Console.subheader("Removing old symlinks...")
-    for symlink in symlinks_to_backup:
-        if is_symlink(symlink):
+    for i, symlink in enumerate(symlinks_to_backup):
+        if symlink in recorded:
             if dry_run:
                 Console.info(f"Would remove: {symlink}")
-            else:
-                remove_symlink(symlink)
+            elif _remove_recorded_link(symlink, recorded[symlink], backup_dir / f"removed-{i}"):
                 Console.success(f"Removed: {symlink}")
 
     # Run setup to create new structure
