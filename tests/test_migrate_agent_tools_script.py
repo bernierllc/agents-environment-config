@@ -34,6 +34,18 @@ def _bash_q(path: Path, env: dict) -> str:
                           check=True).stdout
 
 
+def _kept_entry(rolled, slot: Path, env: dict, line) -> Path:
+    """The one entry rollback kept aside beside the slot. `line(kept)` builds the stdout line rollback must print for
+    it, given the aside path as `printf %q` prints it under the script's env. It must end a line of stdout (a y/N
+    prompt read without a tty leaves no newline, so the line can start with it), and every path in it sits between
+    fixed text, so a path that only starts with the expected one (now.bak for now) fails."""
+    kept = _aside_entries(slot)
+    assert len(kept) == 1, (kept, rolled.stdout)
+    expected = line(_bash_q(kept[0], env))
+    assert any(out.endswith(expected) for out in rolled.stdout.splitlines()), (expected, rolled.stdout)
+    return kept[0]
+
+
 def _home(tmp_path: Path) -> Path:
     home = tmp_path / "home"
     (home / ".claude" / "agents").mkdir(parents=True)
@@ -371,9 +383,9 @@ def test_rollback_keeps_an_entry_swapped_in_after_the_last_check(tmp_path: Path)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
-    kept = _aside_entries(slot)
-    assert len(kept) == 1 and kept[0].read_text() == "mine\n", rolled.stdout
-    assert "kept at" in rolled.stdout
+    kept = _kept_entry(rolled, slot, env, lambda k: (
+        f"  \x1b[1;33m!\x1b[0m Left alone: {_bash_q(slot, env)} changed while waiting; it is kept at {k}; not restored"))
+    assert kept.read_text() == "mine\n"
 
 
 @pytest.mark.parametrize("taken_by", ["directory", "link to a directory"])
@@ -430,11 +442,9 @@ def test_rollback_names_the_error_when_a_link_cannot_be_made(tmp_path: Path):
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "File exists" in rolled.stdout, rolled.stdout
     assert "could not be put back" in rolled.stdout, rolled.stdout
-    kept = _aside_entries(slot)
-    assert len(kept) == 1 and os.readlink(kept[0]) == str(tmp_path / "now")
-    # the whole line, so a target that only starts with the expected path (now.bak) fails
-    assert f"      the link that was there is kept at {_bash_q(kept[0], env)} → {_bash_q(tmp_path / 'now', env)}" \
-        in rolled.stdout.splitlines(), rolled.stdout
+    kept = _kept_entry(rolled, slot, env,
+                       lambda k: f"      the link that was there is kept at {k} → {_bash_q(tmp_path / 'now', env)}")
+    assert os.readlink(kept) == str(tmp_path / "now")
     assert slot.read_text() == "mine\n"
 
 
@@ -578,11 +588,9 @@ def test_rollback_keeps_the_replaced_link_when_python_cannot_start(tmp_path: Pat
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout, rolled.stdout
-    kept = _aside_entries(slot)
-    assert len(kept) == 1 and os.readlink(kept[0]) == str(tmp_path / "now")
-    # the whole line, so a target that only starts with the expected path (now.bak) fails
-    assert f"      the link that was there is kept at {_bash_q(kept[0], env)} → {_bash_q(tmp_path / 'now', env)}" \
-        in rolled.stdout.splitlines(), rolled.stdout
+    kept = _kept_entry(rolled, slot, env,
+                       lambda k: f"      the link that was there is kept at {k} → {_bash_q(tmp_path / 'now', env)}")
+    assert os.readlink(kept) == str(tmp_path / "now")
     assert not os.path.lexists(slot)
 
 
