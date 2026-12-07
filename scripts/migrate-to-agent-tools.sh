@@ -26,7 +26,7 @@ CLAUDE_DIR="$HOME/.claude"
 CURSOR_DIR="$HOME/.cursor"
 
 # Timestamp for backups
-TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+TIMESTAMP="$(date +%Y%m%d_%H%M%S)_$$"  # the pid keeps two runs in one second from sharing a backup
 BACKUP_DIR="$HOME/.agent-tools-backup-$TIMESTAMP"
 RECORDED=false  # true once this run writes a link to the backup manifest
 
@@ -311,17 +311,6 @@ if [ -d "$CURSOR_DIR" ] || [ "$DRY_RUN" = true ]; then
     create_dir "$CURSOR_DIR/commands"
     create_symlink "$REPO_ROOT/.cursor/rules" "$CURSOR_DIR/rules/agents-environment-config" "~/.cursor/rules/agents-environment-config (with frontmatter)"
     create_symlink "$AGENT_TOOLS_DIR/commands/agents-environment-config" "$CURSOR_DIR/commands/agents-environment-config" "~/.cursor/commands/agents-environment-config"
-fi
-
-# Record the exact links this run left in the Cursor slots, so rollback replaces only those
-# (plans/2026-12-06-catalog-link-ownership.md O4). The Claude slots are emptied, never relinked.
-if [ "$RECORDED" = true ] && [ "$DRY_RUN" = false ]; then
-    : > "$BACKUP_DIR/created.txt"
-    for slot in "$CURSOR_DIR/rules/agents-environment-config" "$CURSOR_DIR/commands/agents-environment-config"; do
-        if [ -L "$slot" ]; then
-            echo "$slot -> $(readlink "$slot")" >> "$BACKUP_DIR/created.txt"
-        fi
-    done
 fi
 
 # --- Step 7: Verify ---

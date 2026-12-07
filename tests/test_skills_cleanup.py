@@ -272,10 +272,20 @@ class TestAgentsCatalogLinkCleanup:
         name = next((get_repo_root() / ".claude" / "agents").glob("*.md")).name
         mine = claude / "agents" / "my-agent.md"
         mine.symlink_to(f"agents-environment-config/{name}")
+        rules = temp_dir / ".cursor" / "rules" / "agents-environment-config"
+        rules.parent.mkdir(parents=True)
+        rules.symlink_to(temp_dir)  # gives the backup a recorded link
 
         agent_tools.migrate(dry_run=False)
         assert os.readlink(slot) == str(alias)
         assert mine.exists(), "per-agent link must still resolve"
+
+        # Codex r16: rollback of that migration must not remove the alias it never recorded
+        backup = next(temp_dir.glob(".agent-tools-backup-*"))
+        monkeypatch.setattr(agent_tools, "prompt", lambda *a, **k: "y")
+        agent_tools.rollback(str(backup))
+        assert os.readlink(slot) == str(alias)
+        assert mine.exists(), "per-agent link must still resolve after rollback"
 
     def test_migrate_removes_aecs_exact_agents_link(self, temp_dir: Path, monkeypatch):
         from aec.commands import agent_tools

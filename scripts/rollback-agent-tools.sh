@@ -13,8 +13,6 @@ NC='\033[0m' # No Color
 
 # Target directories
 AGENT_TOOLS_DIR="$HOME/.agent-tools"
-CLAUDE_DIR="$HOME/.claude"
-CURSOR_DIR="$HOME/.cursor"
 
 # Check for backup directory argument
 BACKUP_DIR="$1"
@@ -71,14 +69,14 @@ echo ""
 
 # Confirm
 echo -e "${YELLOW}WARNING: This will:${NC}"
-echo "  Restore each backed-up symlink into its slot when the slot is empty, or when it holds"
-echo "  the exact link migration put there. Any other entry is left alone and reported."
-echo "  Nothing else is removed: ~/.agent-tools/ and every other link stay in place."
+echo "  Restore each backed-up symlink into its slot when the slot is empty. A slot that holds"
+echo "  another link is replaced only if you answer y when shown both targets; anything else is"
+echo "  left alone and reported. Nothing else is removed: ~/.agent-tools/ and every other link stay."
 echo ""
 echo -e "${BLUE}Note:${NC} Your custom content was never moved, so it's still in place."
 echo ""
-read -p "Continue with rollback? (y/N): " -n 1 -r
-echo
+printf "Continue with rollback? (y/N): "  # read -p prints nothing when stdin is not a terminal
+read -r REPLY || REPLY=""
 if [[ ! $REPLY =~ ^[Yy]$ ]]; then
     echo -e "\n${YELLOW}Rollback cancelled${NC}"
     exit 0
@@ -94,51 +92,31 @@ raw_target() {
     RAW="${RAW%x}"
 }
 
-# migration_link_for <slot>: sets MIGRATED to the exact link the migration that made this backup left
-# in that slot, or empty when it left the slot empty. This version writes created.txt beside symlinks.txt.
-# An older backup has none; older migrations always wrote these links, and the Cursor rules link named
-# the checkout, which only the marker records (it may name a later setup's checkout, whose link is AEC's too).
-MIGRATED_REPO_ROOT=""
-if [ -f "$AGENT_TOOLS_DIR/.aec-managed" ]; then
-    MIGRATED_REPO_ROOT="$(sed -n 's/^# Source: //p' "$AGENT_TOOLS_DIR/.aec-managed" | head -1)"
-fi
-migration_link_for() {
-    MIGRATED=""
-    if [ -f "$BACKUP_DIR/created.txt" ]; then
-        while IFS= read -r entry; do
-            case "$entry" in "$1 -> "*) MIGRATED="${entry#"$1 -> "}"; return 0 ;; esac
-        done < "$BACKUP_DIR/created.txt"
-        return 0
-    fi
-    case "$1" in
-        "$CLAUDE_DIR/agents/agents-environment-config") MIGRATED="$AGENT_TOOLS_DIR/agents/agents-environment-config" ;;
-        "$CLAUDE_DIR/skills/agents-environment-config") MIGRATED="$AGENT_TOOLS_DIR/skills/agents-environment-config" ;;
-        "$CURSOR_DIR/commands/agents-environment-config") MIGRATED="$AGENT_TOOLS_DIR/commands/agents-environment-config" ;;
-        "$CURSOR_DIR/rules/agents-environment-config") [ -n "$MIGRATED_REPO_ROOT" ] && MIGRATED="$MIGRATED_REPO_ROOT/.cursor/rules" ;;
-    esac
-    return 0
-}
-
-while IFS= read -r line; do
-    # Parse "path -> target" format
-    symlink_path=$(echo "$line" | cut -d' ' -f1)
-    symlink_target=$(echo "$line" | cut -d'>' -f2 | sed 's/^ //')
+# Rollback cannot tell who made a link that is in a slot now, so it never decides: the person does.
+# symlinks.txt is read on fd 3 so the answers come from stdin.
+# shortcut: one "path -> target" per line cannot hold a newline in a path or target; O4's manifest fixes that.
+while IFS= read -r line <&3; do
+    symlink_path="${line%% -> *}"
+    symlink_target="${line#* -> }"
+    [ "$symlink_path" != "$line" ] || continue
 
     if [ -n "$symlink_path" ] && [ -n "$symlink_target" ]; then
         if [ -L "$symlink_path" ]; then
             raw_target "$symlink_path"
             current="$RAW"
-            migration_link_for "$symlink_path"
-            migrated="$MIGRATED"
             if [ "$current" = "$symlink_target" ]; then
                 echo -e "  ${GREEN}✓${NC} Already in place: $symlink_path → $symlink_target"
                 continue
-            elif [ -n "$migrated" ] && [ "$current" = "$migrated" ]; then
-                rm "$symlink_path"
-            else
-                echo -e "  ${YELLOW}!${NC} Left alone: $symlink_path → $current (not the link migration made); not restored"
+            fi
+            echo -e "  ${YELLOW}?${NC} $symlink_path now → $current"
+            echo "      backup → $symlink_target"
+            printf "      Replace it with the backed-up link? (y/N): "
+            read -r answer || answer=""
+            if [[ ! $answer =~ ^[Yy]$ ]]; then
+                echo -e "  ${YELLOW}!${NC} Left alone: $symlink_path → $current; not restored"
                 continue
             fi
+            rm "$symlink_path"
         elif [ -e "$symlink_path" ]; then
             echo -e "  ${YELLOW}!${NC} Left alone: $symlink_path exists and is not a symlink; not restored"
             continue
@@ -157,7 +135,7 @@ while IFS= read -r line; do
             echo -e "  ${YELLOW}⚠${NC} Restored, but the target does not exist: $symlink_path → $symlink_target"
         fi
     fi
-done < "$BACKUP_DIR/symlinks.txt"
+done 3< "$BACKUP_DIR/symlinks.txt"
 
 if [ -d "$AGENT_TOOLS_DIR" ]; then
     echo -e "\n  ${BLUE}Note:${NC} ~/.agent-tools/ is kept; links may still resolve through it."

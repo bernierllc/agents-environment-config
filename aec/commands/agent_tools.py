@@ -1,5 +1,6 @@
 """Agent tools commands: aec agent-tools {setup|migrate|rollback}"""
 
+import os
 from datetime import datetime
 from pathlib import Path
 
@@ -226,7 +227,8 @@ def migrate(dry_run: bool = False) -> None:
             return
 
     # Create backup
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    # the pid keeps two runs in one second from sharing a backup
+    timestamp = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{os.getpid()}"
     backup_dir = Path.home() / f".agent-tools-backup-{timestamp}"
 
     Console.subheader("Recording existing symlinks for backup...")
@@ -343,7 +345,12 @@ def rollback(backup_dir: str) -> None:
         AGENT_TOOLS_DIR / "commands" / "agents-environment-config",
     ]
 
+    # migrate removes a Claude slot only when it records it, and never recreates it, so a Claude slot
+    # the backup does not list (an alias migrate left alone, or a later link) is not rollback's to remove.
+    recorded = {line.split(" -> ", 1)[0].strip() for line in content.splitlines() if " -> " in line}
     for symlink in symlinks_to_remove:
+        if symlink.parent.parent == CLAUDE_DIR and str(symlink) not in recorded:
+            continue
         if is_symlink(symlink):
             remove_symlink(symlink)
             Console.success(f"Removed: {symlink}")

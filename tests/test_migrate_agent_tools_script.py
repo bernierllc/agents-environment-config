@@ -134,11 +134,11 @@ def test_rollback_restores_only_what_migration_changed(tmp_path: Path):
     assert os.readlink(exact) == str(REPO / ".claude" / "skills")
 
 
-def _migrate_then_rollback(home: Path) -> subprocess.CompletedProcess:
+def _migrate_then_rollback(home: Path, answers: str = "y\n") -> subprocess.CompletedProcess:
     backups = list(home.glob(".agent-tools-backup-*"))
     assert len(backups) == 1
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-    return subprocess.run(["bash", str(ROLLBACK), str(backups[0])], input="y\n", env=env, capture_output=True, text=True)
+    return subprocess.run(["bash", str(ROLLBACK), str(backups[0])], input=answers, env=env, capture_output=True, text=True)
 
 
 def test_rollback_keeps_a_claude_link_made_after_migration(tmp_path: Path):
@@ -214,7 +214,7 @@ def test_rollback_keeps_per_item_links_into_agent_tools_working(tmp_path: Path):
 
 
 def test_rollback_restores_cursor_links_migration_replaced_and_keeps_later_ones(tmp_path: Path):
-    """Rollback replaces only the exact Cursor links migration wrote; a link the user made after migration stays."""
+    """Rollback replaces an occupied Cursor slot only when the person says y; a declined one stays."""
     home = _home(tmp_path)
     old_rules, old_commands = tmp_path / "old-rules", tmp_path / "old-commands"
     old_rules.mkdir()
@@ -230,7 +230,7 @@ def test_rollback_restores_cursor_links_migration_replaced_and_keeps_later_ones(
     commands.unlink()
     commands.symlink_to(tmp_path)  # the user's own link, made after migration
 
-    rolled = _migrate_then_rollback(home)
+    rolled = _migrate_then_rollback(home, "y\ny\nn\n")  # continue; replace rules; keep commands
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     assert os.readlink(rules) == str(old_rules)
     assert os.readlink(commands) == str(tmp_path)
@@ -248,9 +248,10 @@ def test_rollback_runs_through_a_symlink_in_another_directory(tmp_path: Path):
     assert "Usage:" in result.stdout, result.stdout + result.stderr
 
 
-def _cursor_home(tmp_path: Path) -> tuple:
-    home = _home(tmp_path)
-    old_rules = tmp_path / "old-rules"
+def _cursor_home(tmp_path: Path, home_name: str = "home") -> tuple:
+    home = tmp_path / home_name
+    (home / ".claude" / "agents").mkdir(parents=True)
+    old_rules = tmp_path / "old -> rules"
     old_rules.mkdir()
     rules = home / ".cursor" / "rules" / "agents-environment-config"
     rules.parent.mkdir(parents=True)
@@ -259,8 +260,8 @@ def _cursor_home(tmp_path: Path) -> tuple:
     return home, rules, old_rules
 
 
-def test_rollback_keeps_a_rules_link_whose_target_ends_in_a_newline(tmp_path: Path):
-    """Codex r15: a target equal to migration's link plus a newline is not migration's link."""
+def test_rollback_leaves_an_occupied_slot_unless_confirmed(tmp_path: Path):
+    """Codex r16 reset: rollback never guesses who made a link; with no answer the slot keeps its link, raw text intact."""
     home, rules, _ = _cursor_home(tmp_path)
     assert _run(home).returncode == 0
     target = str(REPO / ".cursor" / "rules") + "\n"
@@ -270,38 +271,34 @@ def test_rollback_keeps_a_rules_link_whose_target_ends_in_a_newline(tmp_path: Pa
     rolled = _migrate_then_rollback(home)
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     assert os.readlink(rules) == target
+    assert "Replace it with the backed-up link?" in rolled.stdout
+    assert "Left alone" in rolled.stdout
 
 
-def test_rollback_keeps_a_rules_link_a_later_setup_wrote_from_another_checkout(tmp_path: Path):
-    """Codex r15: the backup's own record, not today's marker, says what migration wrote."""
-    home, rules, _ = _cursor_home(tmp_path)
+def test_rollback_restores_when_confirmed_with_spaces_and_arrows_in_paths(tmp_path: Path):
+    """Codex r16: a space in HOME and ' -> ' inside the backed-up target both round-trip."""
+    home, rules, old_rules = _cursor_home(tmp_path, "my home")
     assert _run(home).returncode == 0
-    other = tmp_path / "checkout-b"
-    (other / ".cursor" / "rules").mkdir(parents=True)
-    marker = home / ".agent-tools" / ".aec-managed"
-    marker.write_text(marker.read_text().replace(str(REPO), str(other)))
-    rules.unlink()
-    rules.symlink_to(other / ".cursor" / "rules")
 
-    rolled = _migrate_then_rollback(home)
-    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
-    assert os.readlink(rules) == str(other / ".cursor" / "rules")
-
-
-def test_rollback_restores_the_rules_link_migration_wrote(tmp_path: Path):
-    home, rules, old_rules = _cursor_home(tmp_path)
-    assert _run(home).returncode == 0
-    backup = next(home.glob(".agent-tools-backup-*"))
-    assert f"{rules} -> {REPO / '.cursor' / 'rules'}" in (backup / "created.txt").read_text()
-
-    rolled = _migrate_then_rollback(home)
+    rolled = _migrate_then_rollback(home, "y\ny\n")
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     assert os.readlink(rules) == str(old_rules)
 
 
+def test_two_migrations_keep_separate_backups(tmp_path: Path):
+    """Codex r16: two runs in one second must not share a backup."""
+    home, rules, old_rules = _cursor_home(tmp_path)
+    assert _run(home).returncode == 0
+    assert _run(home).returncode == 0
+    backups = sorted(home.glob(".agent-tools-backup-*"))
+    assert len(backups) == 2
+    texts = [(b / "symlinks.txt").read_text() for b in backups]
+    assert sum(str(old_rules) in t for t in texts) == 1
+
+
 @pytest.mark.parametrize("kind", ["agents", "skills"])
-def test_rollback_of_an_older_backup_restores_the_claude_link_that_migration_wrote(tmp_path: Path, kind: str):
-    """Codex r15: older migrations relinked the Claude slots through ~/.agent-tools and wrote no created.txt."""
+def test_rollback_of_an_older_backup_replaces_the_claude_link_when_confirmed(tmp_path: Path, kind: str):
+    """Codex r15: older migrations relinked the Claude slots through ~/.agent-tools; the person confirms the replacement."""
     home = _home(tmp_path)
     original = tmp_path / "original"
     original.mkdir()
@@ -312,6 +309,6 @@ def test_rollback_of_an_older_backup_restores_the_claude_link_that_migration_wro
     (backup / "symlinks.txt").write_text(f"{slot} -> {original}\n")
 
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\n", env=env, capture_output=True, text=True)
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     assert os.readlink(slot) == str(original)
