@@ -108,12 +108,19 @@ while IFS= read -r line <&3; do
                 echo -e "  ${GREEN}✓${NC} Already in place: $symlink_path → $symlink_target"
                 continue
             fi
-            echo -e "  ${YELLOW}?${NC} $symlink_path now → $current"
-            echo "      backup → $symlink_target"
+            # %q: escapes and control characters show as typed, so the two targets never look alike
+            printf "  ${YELLOW}?${NC} %q now → %q\n" "$symlink_path" "$current"
+            printf "      backup → %q\n" "$symlink_target"
             printf "      Replace it with the backed-up link? (y/N): "
             read -r answer || answer=""
             if [[ ! $answer =~ ^[Yy]$ ]]; then
-                echo -e "  ${YELLOW}!${NC} Left alone: $symlink_path → $current; not restored"
+                printf "  ${YELLOW}!${NC} Left alone: %q → %q; not restored\n" "$symlink_path" "$current"
+                continue
+            fi
+            # The slot may have changed while the prompt waited; consent covered only what was shown.
+            # shortcut: a change between this check and rm is not caught; a rename-aside swap would close it if that window ever matters.
+            if [ ! -L "$symlink_path" ] || { raw_target "$symlink_path"; [ "$RAW" != "$current" ]; }; then
+                printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; not restored\n" "$symlink_path"
                 continue
             fi
             rm "$symlink_path"

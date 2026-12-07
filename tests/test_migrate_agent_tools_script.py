@@ -296,6 +296,51 @@ def test_two_migrations_keep_separate_backups(tmp_path: Path):
     assert sum(str(old_rules) in t for t in texts) == 1
 
 
+def _backup_for(home: Path, slot: Path, target: Path) -> Path:
+    backup = home / ".agent-tools-backup-20250101_000000"
+    backup.mkdir()
+    (backup / "symlinks.txt").write_text(f"{slot} -> {target}\n")
+    return backup
+
+
+def test_rollback_leaves_a_slot_that_changed_while_the_prompt_waited(tmp_path: Path):
+    """Codex r17: a file put in the slot during the prompt survives a y meant for the link that was shown."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    backup = _backup_for(home, slot, tmp_path / "original")
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    proc = subprocess.Popen(["bash", str(ROLLBACK), str(backup)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, env=env, text=True)
+    proc.stdin.write("y\n")
+    proc.stdin.flush()
+    seen = ""
+    while "Replace it with the backed-up link?" not in seen:
+        ch = proc.stdout.read(1)
+        assert ch, seen
+        seen += ch
+    slot.unlink()
+    slot.write_text("mine")
+    out, _ = proc.communicate("y\n")
+    assert proc.returncode == 0, seen + out
+    assert not slot.is_symlink() and slot.read_text() == "mine"
+    assert "changed while waiting" in out
+
+
+def test_rollback_prompt_shows_targets_exactly(tmp_path: Path):
+    """Codex r17: a target spelled with a backslash escape must not print the same as the backed-up one."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    current = str(tmp_path / "old\\x2dname")
+    slot.symlink_to(current)
+    backup = _backup_for(home, slot, tmp_path / "old-name")
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\nn\n", env=env, capture_output=True, text=True)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert "old\\\\x2dname" in rolled.stdout, rolled.stdout
+    assert os.readlink(slot) == current
+
+
 @pytest.mark.parametrize("kind", ["agents", "skills"])
 def test_rollback_of_an_older_backup_replaces_the_claude_link_when_confirmed(tmp_path: Path, kind: str):
     """Codex r15: older migrations relinked the Claude slots through ~/.agent-tools; the person confirms the replacement."""
