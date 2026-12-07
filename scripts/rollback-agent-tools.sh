@@ -164,6 +164,8 @@ while IFS= read -r line <&3; do
     [ "$symlink_path" != "$line" ] || continue
 
     if [ -n "$symlink_path" ] && [ -n "$symlink_target" ]; then
+        # Read before anything is moved, so no command between the move-aside and the restore can exit the script.
+        parent="$(dirname -- "$symlink_path")"
         if [ -L "$symlink_path" ]; then
             raw_target "$symlink_path"
             current="$RAW"
@@ -197,12 +199,17 @@ while IFS= read -r line <&3; do
             echo -e "  ${YELLOW}!${NC} Left alone: $symlink_path exists and is not a symlink; not restored"
             continue
         fi
-        mkdir -p "$(dirname "$symlink_path")"
+        # A slot that held a link has its directory; only an empty slot may need one, and a failure is that slot's.
+        if [ -z "$aside" ] && ! mkdir -p -- "$parent"; then
+            printf "  ${YELLOW}!${NC} Not restored: %q: its directory could not be made\n" "$symlink_path"
+            failed=1
+            continue
+        fi
 
         # A relative target is relative to the link's directory, not to the cwd
         case "$symlink_target" in
             /*) resolved="$symlink_target" ;;
-            *) resolved="$(dirname "$symlink_path")/$symlink_target" ;;
+            *) resolved="$parent/$symlink_target" ;;
         esac
         # symlink(2) makes the link at exactly this path or fails if anything is there, even a directory;
         # ln would put it inside a directory. The target is an argument, so one spelled like an option (-f) is literal.

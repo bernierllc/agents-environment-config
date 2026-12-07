@@ -449,6 +449,42 @@ def test_rollback_names_an_empty_aside_dir_left_after_restoring(tmp_path: Path):
     assert not list(slot.parent.glob(".aec-aside.*/entry"))
 
 
+def _failing_mkdir_p(tmp_path: Path) -> Path:
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "mkdir").write_text('#!/bin/bash\n[ "$1" = "-p" ] && exit 1\nexec /bin/mkdir "$@"\n')
+    (shim / "mkdir").chmod(0o755)
+    return shim
+
+
+def test_rollback_runs_no_mkdir_after_moving_a_link_aside(tmp_path: Path):
+    """Codex r24: a slot that held a link has its directory, so a failing `mkdir -p` cannot strand the moved link."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    backup = _backup_for(home, slot, tmp_path / "original")
+    shim = _failing_mkdir_p(tmp_path)
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
+                            env={"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}, capture_output=True, text=True)
+    assert os.readlink(slot) == str(tmp_path / "original"), rolled.stdout + rolled.stderr
+    assert not list(slot.parent.glob(".aec-aside.*"))
+
+
+def test_rollback_names_an_empty_slot_whose_directory_cannot_be_made(tmp_path: Path):
+    """Codex r24: an empty slot's parent failing to be made is reported for that slot, not an abort."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    backup = _backup_for(home, slot, tmp_path / "original")
+    slot.unlink()
+    slot.parent.rmdir()
+    shim = _failing_mkdir_p(tmp_path)
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
+                            env={"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}, capture_output=True, text=True)
+    assert rolled.returncode == 1, rolled.stdout + rolled.stderr
+    assert "its directory could not be made" in rolled.stdout, rolled.stdout
+
+
 @pytest.mark.parametrize("code", [126, 1])
 def test_rollback_keeps_the_replaced_link_when_python_cannot_start(tmp_path: Path, code: int):
     """Codex r22/r23: python3 failing to start (E2BIG, 126) or exiting 1 unexpectedly (an uncaught exception) after
