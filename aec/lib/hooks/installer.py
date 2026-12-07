@@ -394,11 +394,6 @@ def _owned(entry, marker: str) -> bool:
 
 def _mark_commands(node, marker: str):
     if isinstance(node, dict):
-        if "args" in node:
-            # Exec form: `command` is an executable path, so a comment would break it.
-            # Such an entry (like one with no command at all, e.g. a prompt hook) is
-            # owned by its recorded fingerprint, which install saves before writing.
-            return node
         return {k: (_append_marker(v, marker) if k == "command" and isinstance(v, str)
                     else _mark_commands(v, marker)) for k, v in node.items()}
     if isinstance(node, list):
@@ -462,15 +457,6 @@ def _co_owned(repo_root: Path, item_type: str, item_key: str) -> set:
     }
 
 
-def _unmarked(node, marker: str) -> bool:
-    """True if a hook inside `node` cannot be found by its marker."""
-    if isinstance(node, list):
-        return any(_unmarked(c, marker) for c in node)
-    if isinstance(node, dict) and isinstance(node.get("hooks"), list):
-        return _unmarked(node["hooks"], marker)
-    return isinstance(node, dict) and not _owned(node, marker)
-
-
 def _scrub(entry, marker: str):
     """`entry` without the commands that carry `marker`; None when nothing is left.
 
@@ -505,22 +491,18 @@ def _retire_from(config: dict, marker: str, recorded: set, co_owned: set, keep: 
         hooks[event] = out
 
 
-def _stale_files(root: Path, agent: str, hooks: List[dict], rpath: str) -> List[Path]:
-    """Files an earlier install wrote this agent's hooks to that the settings path no
-    longer resolves to (a retargeted link). Only those that still exist."""
-    names = {h["settings_file"] for h in hooks
-             if h["agent"] == agent and h.get("settings_file")} - {rpath}
-    return [p for p in (root / n for n in sorted(names)) if p.is_file()]
-
-
-def _retire_stale(root: Path, agent: str, hooks: List[dict], rpath: str, marker: str,
-                  recorded: set, co_owned: set) -> None:
-    for p in _stale_files(root, agent, hooks, rpath):
-        config = _read_config(p)
-        before = json.dumps(config)
-        _retire_from(config, marker, recorded, co_owned, set())
-        if json.dumps(config) != before:
-            atomic_write_json(p, config)
+def refuse_retargeted_links(root: Path, hooks: List[dict]) -> None:
+    """Refuse when a settings link points somewhere else than where the hooks were
+    written. Nothing is cleaned through the new target and nothing is written."""
+    for agent in _SETTINGS_REL:
+        wrote = {h["settings_file"] for h in hooks
+                 if h["agent"] == agent and h.get("settings_file")}
+        now = _resolved(root, agent)
+        if wrote and wrote != {now}:
+            raise ValueError(
+                f"{agent} settings link moved: the hooks were written to "
+                f"{', '.join(sorted(wrote))} and the link now points to {now}. "
+                f"Point it back to the recorded file, then re-run.")
 
 
 def _record(entry: dict, agent: str, item_version: str, updated: dict, rpath: str) -> dict:
@@ -633,7 +615,7 @@ def install_item_hooks(
         messages = "; ".join(
             f"{e.hook_id + ': ' if e.hook_id else ''}{e.message}" for e in errs
         )
-        raise ValueError(f"hooks.json validation failed: {messages}")
+        raise ValueError(f"{item_type} {item_key}: hooks.json validation failed: {messages}")
 
     user_scope = hf.scope == "user"
     if user_scope:
@@ -643,6 +625,7 @@ def install_item_hooks(
                   or (a in ("gemini", "cursor") and (repo_root / _AGENT_CONFIG_DIR[a]).is_dir())]
 
     st = hook_state.load_state(repo_root, item_type=item_type, item_key=item_key)
+    refuse_retargeted_links(repo_root, st.hooks_installed)
     allow_custom_check = allow_custom_check or st.allow_custom_check
     if (configure or hf.directories) and not user_scope:
         from .setup import configure_install
@@ -752,17 +735,9 @@ def install_item_hooks(
         config, recs, created = _plan_file(
             path, rpath, agent, entries, marker, recorded[agent],
             {(ev, fp) for a, ev, fp in co_owned if a == agent}, created, item_version)
-        _retire_stale(repo_root, agent, st.hooks_installed, rpath, marker,
-                      recorded[agent], {(ev, fp) for a, ev, fp in co_owned if a == agent})
-        old = [r for r in records if r["agent"] != agent]
         if config != _read_config(path):
-            if any(_unmarked(e["payload"], marker) for e in entries):
-                # An entry that cannot carry the marker (exec form, prompt hook) is
-                # found by its recorded fingerprint, so record it before it exists.
-                records[:] = old + recs
-                checkpoint()
             atomic_write_json(path, config, follow_symlinks=user_scope)
-        records[:] = old + recs
+        records[:] = [r for r in records if r["agent"] != agent] + recs
         checkpoint()
 
     for h in [h for h in records if h["agent"] == "git"]:
@@ -801,14 +776,13 @@ def remove_item_hooks(
     """
     st = hook_state.load_state(repo_root, item_type=item_type, item_key=item_key)
     follow = st.source_scope == "user"
+    refuse_retargeted_links(repo_root, st.hooks_installed)
     marker = item_marker(item_type, item_key)
     co_owned = _co_owned(repo_root, item_type, item_key)
     for agent in _SETTINGS_REL:
         recorded = {(_event_of(h), h["content_fingerprint"])
                     for h in st.hooks_installed if h["agent"] == agent}
         path = repo_root / _SETTINGS_REL[agent]
-        _retire_stale(repo_root, agent, st.hooks_installed, _resolved(repo_root, agent),
-                      marker, recorded, {(ev, fp) for a, ev, fp in co_owned if a == agent})
         if recorded:
             path = _settings_target(repo_root, agent, follow)  # refuses a repo link
         elif not follow and escapes(repo_root, [path]):

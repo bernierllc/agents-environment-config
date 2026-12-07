@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from .fingerprint import fingerprint_hook
-from .installer import _resolve_script_commands, config_dir_blocked, mark_entries
+from .installer import (
+    _resolve_script_commands, config_dir_blocked, mark_entries, refuse_retargeted_links,
+)
 from .predicates import evaluate_when
 from .schema import load_hooks_file
 from .state import list_installed_items, load_state
@@ -240,6 +242,7 @@ def verify_repo(repo_root: Path) -> List[HookStatus]:
     statuses: List[HookStatus] = []
     for item_type, item_key in list_installed_items(repo_root):
         st = load_state(repo_root, item_type, item_key)
+        refuse_retargeted_links(repo_root, st.hooks_installed)
         if not st.item_version:
             # The last install never finished its final checkpoint; repair re-runs it.
             statuses.append(HookStatus(

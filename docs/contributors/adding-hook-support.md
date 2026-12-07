@@ -164,4 +164,11 @@ can always be removed. Two items that declare an identical hook each get their o
 runs once per item. A user-scope settings file that is a symlink (dotfiles) is followed and keeps its
 link; repo-scope installs refuse any symlinked settings file or agent directory. A user-scope install
 also refuses, writing nothing, when two agents' settings resolve to one file or when a settings
-link points into a directory that no longer exists.
+link points into a directory that no longer exists. If a settings link was retargeted after the
+install, install, uninstall and verify all refuse, naming the file the hooks were written to and where
+the link points now; point it back, then re-run.
+
+Prompt hooks (no `command`) and exec-form hooks (`args`) are not supported for Claude, Gemini or
+Cursor, at user or repo scope: they cannot carry the ownership marker, so validation fails with an
+error naming the skill, the hook and the reason. Use a shell `command`. Support is tracked as step 6 of
+`plans/2026-12-06-user-scope-hooks.md`.

@@ -775,20 +775,34 @@ def test_repair_retires_a_deleted_agent_even_when_another_item_wrote_the_same_ho
     assert not (home / ".gemini").exists()
 
 
-def test_uninstall_leaves_a_user_created_event_list_in_a_retargeted_file(home, tmp_path):
+def _retargeted(home, tmp_path):
     original = tmp_path / "d1" / "settings.json"
     original.parent.mkdir()
     original.write_text("{}")
     link = home / ".claude" / "settings.json"
     link.symlink_to(original)
-    _wire(_make_skill(tmp_path / "src"), home, agents=["claude"])
+    src = _make_skill(tmp_path / "src")
+    _wire(src, home, agents=["claude"])
     other = tmp_path / "d2" / "settings.json"
     other.parent.mkdir()
     other.write_text(json.dumps({"hooks": {"SessionStart": []}}))
     link.unlink()
     link.symlink_to(other)
-    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
-    assert json.loads(other.read_text()) == {"hooks": {"SessionStart": []}}
+    return src, original, other
+
+
+def test_install_uninstall_and_verify_refuse_a_retargeted_settings_link(home, tmp_path):
+    src, original, other = _retargeted(home, tmp_path)
+    before = (original.read_text(), other.read_text())
+    for call in (lambda: _wire(src, home, agents=["claude"]),
+                 lambda: remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home),
+                 lambda: verify_repo(home)):
+        with pytest.raises(ValueError, match="link moved") as e:
+            call()
+        assert str(original.resolve()) in str(e.value) or "d1" in str(e.value)
+        assert "d2" in str(e.value)
+    assert (original.read_text(), other.read_text()) == before  # nothing written through either file
+    assert load_state(home, "skill", NAME).hooks_installed  # state kept so it can be finished
 
 
 def _wire(src: Path, home: Path, key: str = NAME, agents=("claude", "gemini", "cursor")) -> None:
@@ -898,41 +912,35 @@ def test_uninstall_keeps_a_command_a_user_added_beside_ours_in_a_group(home, tmp
     assert [h["command"] for h in group["hooks"]] == ["echo mine"]
 
 
-def test_exec_form_hook_keeps_its_command_unmarked_and_is_removed_by_record(home, tmp_path):
-    src = _override_skill(tmp_path / "s", [{"event": "PreToolUse", "matcher": "Edit", "hooks": [
-        {"type": "command", "command": "/usr/bin/true", "args": []}]}])
-    _wire(src, home, agents=["claude"])
-    (group,) = _pre_tool_groups(home)
-    assert group["hooks"][0]["command"] == "/usr/bin/true"
-    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
-    assert _pre_tool_groups(home) == []
+_REFUSED = {
+    "exec-form": ({"type": "command", "command": "/usr/bin/true", "args": []}, "exec form"),
+    "prompt": ({"type": "prompt", "prompt": "check it"}, "no `command`"),
+}
 
 
-def test_a_prompt_hook_is_removed_when_the_state_save_after_its_write_failed(home, tmp_path):
-    src = _override_skill(tmp_path / "s", [{"event": "PreToolUse", "matcher": "Edit", "hooks": [
-        {"type": "prompt", "prompt": "check it"}]}])
-    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(3)):
-        with pytest.raises(OSError):
-            _wire(src, home, agents=["claude"])  # saves: agents, record before the write, after it
-    assert _pre_tool_groups(home)
-    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
-    assert _pre_tool_groups(home) == []
+@pytest.mark.parametrize("form", sorted(_REFUSED))
+@pytest.mark.parametrize("scope", ["user", "repo"])
+def test_a_hook_that_cannot_carry_the_marker_is_refused_loudly(home, tmp_path, form, scope):
+    leaf, reason = _REFUSED[form]
+    src = _override_skill(tmp_path / "s", [{"id": "h1", "event": "PreToolUse", "matcher": "Edit",
+                                            "hooks": [leaf]}], scope=scope)
+    root = home if scope == "user" else tmp_path / "repo"
+    root.mkdir(exist_ok=True)
+    with pytest.raises(ValueError) as e:
+        install_item_hooks(item_type="skill", item_key=NAME, item_version="1.0.0",
+                           item_dir=src, repo_root=root, agents=["claude"])
+    assert NAME in str(e.value) and "h1" in str(e.value) and reason in str(e.value)
+    assert not (root / ".claude" / "settings.json").exists() or not _pre_tool_groups(root)
 
 
-def test_uninstall_cleans_the_file_written_before_a_link_was_retargeted(home, tmp_path):
-    original = tmp_path / "d1" / "settings.json"
-    original.parent.mkdir()
-    original.write_text("{}")
-    link = home / ".claude" / "settings.json"
-    link.symlink_to(original)
-    _wire(_make_skill(tmp_path / "src"), home, agents=["claude"])
-    other = tmp_path / "d2" / "settings.json"
-    other.parent.mkdir()
-    other.write_text("{}")
-    link.unlink()
-    link.symlink_to(other)
-    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
-    assert "# aec:" not in original.read_text()
+def test_every_shipped_hooks_json_still_validates():
+    files = sorted((Path(__file__).resolve().parent.parent / ".claude" / "skills").glob("*/hooks.json"))
+    if not files:
+        pytest.skip("no hooks.json shipped in this checkout")
+    for f in files:
+        hf = load_hooks_file(f)
+        errors, _ = validate_hooks_file(hf, expected_version=hf.version)
+        assert not errors, f"{f}: {[e.message for e in errors]}"
 
 
 def test_a_git_block_is_removed_when_the_state_save_after_its_write_failed(tmp_path):

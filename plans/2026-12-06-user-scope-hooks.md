@@ -53,10 +53,15 @@ not a changed requirement.
    Uninstall, install (retiring a previous render) and repair remove an entry only when it carries the item's marker,
    so ownership is read from the file and a crash anywhere leaves nothing a re-run cannot find. There is no
    `pending_write`, no `reconcile_pending` and no `pending_install`. Removal works per command: a user's command
-   added beside ours in a matcher group stays. Two kinds of entry cannot carry a marker: exec form (`args` present,
-   so `command` is an executable path) and hooks with no command (prompt hooks). Install records those, and git
-   blocks, in state before it writes them, and removal finds them by that record. Every record names the settings
-   file it was written to, so a link that was retargeted since is still cleaned in its old file.
+   added beside ours in a matcher group stays. Two kinds of hook cannot carry a marker: exec form (`args` present,
+   so `command` is an executable path) and hooks with no command (prompt hooks). Round 7 (requirement change,
+   option c, accepted by the Traffic Cop): validation refuses them at user and repo scope, naming the skill, the
+   hook and the reason; nothing is skipped silently. Supporting them is step 6. Git blocks are recorded in state
+   before they are written, because removal visits only recorded blocks.
+   A settings link retargeted since install makes install, uninstall and verify refuse (`refuse_retargeted_links`,
+   using the `settings_file` each record names); nothing is written or cleaned through a link, and the user
+   points it back. Known limit: a legacy (pre-marker) group that holds a user's own sibling command is not
+   removed, because legacy entries are matched as whole groups.
 2. **State is a map, not a proof.** State names the agents and files to look in (saved before the first write), keeps
    the per-hook records that drift compares, and lists the event lists the install created. It is saved after each file
    is written; the item version and file hash change last, so an interrupted install reads as out of date (verify
@@ -102,6 +107,9 @@ this design removes. Running twice is the safer failure. Step 5 below files dedu
 5. (Follow-up, owner: agents-environment-config maintainers) Dedup an identical hook declared by several items: share
    one marked entry with an owner list (`# aec:a.x,b.y`), removed when the last owner goes. Ships with a release that
    drops the legacy unmarked path. Separate PR; not needed for this one.
+6. (Follow-up, owner: agents-environment-config maintainers) Prompt and exec-form hooks: a way to own an entry
+   that has no shell `command` to mark (for example a sidecar ownership record keyed by entry content, or a marker
+   field each agent tolerates). Until then they are refused at validation for claude, gemini and cursor.
 
 ## Out of scope
 

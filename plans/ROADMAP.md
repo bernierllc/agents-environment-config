@@ -25,7 +25,8 @@ unit of impact lives — not a contract.
 - [User-scope hooks](2026-12-06-user-scope-hooks.md): a skill's `hooks.json` may declare `scope: user`, and
   `aec install skill <name> -g` (or an org skills item) wires it into the user's agent settings with the
   existing merge, fingerprint and `aec hooks verify --repair` handling; `aec uninstall skill <name> -g` removes
-  it. Approved.
+  it. Approved. Later steps in the plan: 5 (dedup an identical hook across items) and 6 (prompt and exec-form
+  hooks, refused at validation until then), owner: agents-environment-config maintainers.
 
 - [Plan-label lint](2026-12-03-plan-label-lint.md): a `plan-labels` skill whose stdlib Python check runs as an
   aec-installed pre-commit block and a vendored CI workflow, failing plans with no allowed `status:`, no `owner:`,

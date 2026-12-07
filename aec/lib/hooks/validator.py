@@ -68,6 +68,19 @@ def _check_override_mirror(ov: AgentOverride) -> bool:
     return False
 
 
+def _unmarkable(payload: dict) -> str:
+    """Why an override's hook cannot carry the marker, or "" if it can."""
+    leaves = payload["hooks"] if isinstance(payload.get("hooks"), list) else [payload]
+    for leaf in leaves:
+        if not isinstance(leaf, dict):
+            continue
+        if "args" in leaf:
+            return "it uses exec form (`args`)"
+        if not (isinstance(leaf.get("command"), str) and leaf["command"].strip()):
+            return "it has no `command` (a prompt or other non-command hook)"
+    return ""
+
+
 def validate_hooks_file(
     hf: HooksFile, expected_version: str
 ) -> Tuple[List[ValidationError], List[ValidationWarning]]:
@@ -188,6 +201,23 @@ def validate_hooks_file(
                 message=f"scope 'user' hooks cannot use {what}: it is repo-relative",
                 hook_id=hook_id,
             ))
+
+    # Rule 7d: every entry aec writes into claude, gemini and cursor settings ends
+    # its command with an ownership marker (installer.item_marker). A hook with no
+    # shell `command` string (a prompt hook) or in exec form (`args`, where `command`
+    # is an executable path) cannot carry one, so it is refused, never skipped.
+    for section in ("claude", "cursor", "gemini"):
+        for ov in getattr(hf, section):
+            reason = _unmarkable(ov.payload or {})
+            if reason:
+                errors.append(ValidationError(
+                    message=(
+                        f"{section} override {ov.id or '<unnamed>'!r} is not supported: "
+                        f"{reason}. Prompt and exec-form hooks cannot carry aec's "
+                        "ownership marker; use a shell `command`."
+                    ),
+                    hook_id=ov.id or "",
+                ))
 
     # Rule 8: script existence is NOT checked here (deferred to install time)
 
