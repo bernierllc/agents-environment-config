@@ -219,23 +219,25 @@ while IFS= read -r line <&3; do
         # symlink(2) makes the link at exactly this path or fails if anything is there, even a directory;
         # ln would put it inside a directory. The target is an argument, so one spelled like an option (-f) is literal.
         # A failure prints the OS error (e.g. File exists when the slot was taken again), not a guess, and
-        # puts back the link this run removed, the same way, so nothing that took the slot is replaced.
+        # puts back the link this run removed by hard-linking the saved entry itself (link(2) also refuses a taken
+        # slot), so that link comes back as it was, flags such as `chflags -h hidden` included; the aside is
+        # released only after that succeeds, and a filesystem that refuses the hard link keeps it and names it.
         rc=0
         err="$(python3 -c 'import os, sys
-target, slot, previous = sys.argv[1:4]
+target, slot, aside = sys.argv[1:4]
 try:
     os.symlink(target, slot)
 except OSError as e:
     print(e.strerror or e, end="")
-    if not previous:
+    if not aside:
         sys.exit(1)
     try:
-        os.symlink(previous, slot)
+        os.link(aside, slot, follow_symlinks=False)
     except OSError as e2:
         print(f"; the link that was there could not be put back ({e2.strerror or e2})", end="")
         sys.exit(2)
     print("; the link that was there is back", end="")
-    sys.exit(10)' "$symlink_target" "$symlink_path" "$previous" 2>&1)" || rc=$?
+    sys.exit(10)' "$symlink_target" "$symlink_path" "$aside" 2>&1)" || rc=$?
         # Only an explicit result releases the aside: 0, the backed-up link is in the slot; 10, it is not and the
         # link that was there is back. Anything else (1 from an uncaught exception or with nothing to put back,
         # 2, or python3 not starting) leaves that link only aside, so it stays there and is named.

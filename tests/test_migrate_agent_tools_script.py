@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -431,6 +432,22 @@ def test_rollback_puts_the_link_back_when_the_backup_cannot_be_made(tmp_path: Pa
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "the link that was there is back" in rolled.stdout, rolled.stdout
     assert os.readlink(slot) == str(tmp_path / "now") and not list(slot.parent.glob(".aec-aside.*"))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="chflags -h hidden (a flag on the symlink itself) is macOS")
+def test_rollback_puts_the_link_back_with_its_flags(tmp_path: Path):
+    """Codex r27: the put-back is the saved entry itself, not a new link to the same target, so its flags survive."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    subprocess.run(["chflags", "-h", "hidden", str(slot)], check=True)
+    backup = _backup_for(home, slot, "/" + "a" * 8192)
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env={"HOME": str(home), "PATH": os.environ["PATH"]},
+                            capture_output=True, text=True)
+    assert rolled.returncode == 1, rolled.stdout + rolled.stderr
+    assert "the link that was there is back" in rolled.stdout, rolled.stdout
+    assert os.readlink(slot) == str(tmp_path / "now") and not list(slot.parent.glob(".aec-aside.*"))
+    assert os.lstat(slot).st_flags & stat.UF_HIDDEN, "the put-back link lost its hidden flag"
 
 
 def test_rollback_names_an_empty_aside_dir_left_after_restoring(tmp_path: Path):
