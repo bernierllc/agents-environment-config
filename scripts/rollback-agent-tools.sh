@@ -91,7 +91,11 @@ if [ -z "$BACKUP_DIR" ]; then
             FOUND_BACKUPS=true
             # Show timestamp and what's in the backup
             if [ -d "$dir/links" ]; then
-                echo "  $dir ($(find "$dir/links" -type f | wc -l | tr -d ' ') symlinks recorded)"
+                n=0
+                for k in claude-agents claude-skills cursor-rules cursor-commands; do
+                    if [ -f "$dir/links/$k" ]; then n=$((n + 1)); fi
+                done
+                echo "  $dir ($n symlinks recorded)"
             elif [ -f "$dir/symlinks.txt" ]; then
                 echo "  $dir (older backup, symlinks.txt)"
             else
@@ -131,6 +135,14 @@ REL_SLOTS=(.claude/agents/agents-environment-config .claude/skills/agents-enviro
            .cursor/rules/agents-environment-config .cursor/commands/agents-environment-config)
 REC_PATHS=()
 REC_TARGETS=()
+# norm_path <path>: sets NORM to <path> with each run of slashes made one, as a released shell migrate wrote
+# $HOME literally (HOME=/x/ gives /x//.claude/...)
+norm_path() {
+    NORM="$1"
+    while [[ "$NORM" == *//* ]]; do NORM="${NORM//\/\//\/}"; done
+}
+NORM_SLOTS=()
+for rel in "${REL_SLOTS[@]}"; do norm_path "$HOME/$rel"; NORM_SLOTS+=("$NORM"); done
 unreadable=0
 # add_record <index into KINDS> <target> <shown as>: an empty target or a kind already read refuses the backup
 add_record() {
@@ -167,34 +179,54 @@ if [ -d "$BACKUP_DIR/links" ]; then
         fi
     done
     # Read in KINDS order, the order migrate records them. links/<kind> holds the raw target with no terminator;
-    # the sentinel keeps trailing newlines.
+    # the sentinel keeps trailing newlines, && makes a failed read refuse, and the byte count catches a NUL,
+    # which bash drops from a variable and no link can hold.
     for i in "${!KINDS[@]}"; do
         f="$BACKUP_DIR/links/${KINDS[$i]}"
         { [ -f "$f" ] && [ ! -L "$f" ]; } || continue
-        t="$(cat -- "$f"; printf x)"
-        add_record "$i" "${t%x}" "$f"
+        if ! t="$(cat -- "$f" 2>/dev/null && printf x)"; then
+            printf "  ${RED}✗${NC} Could not read %q\n" "$f"
+            unreadable=1
+            continue
+        fi
+        t="${t%x}"
+        if [ "$(printf '%s' "$t" | wc -c | tr -d ' ')" != "$(wc -c < "$f" | tr -d ' ')" ]; then
+            printf "  ${RED}✗${NC} A NUL byte in the target for %q: %q\n" "${KINDS[$i]}" "$f"
+            unreadable=1
+            continue
+        fi
+        add_record "$i" "$t" "$f"
     done
 else
     # An older migration wrote one "<slot path> -> <target>" line per link. Lines split on LF only, one trailing CR
-    # (a CRLF copy) is dropped, and each splits at the first "/<slot> -> " of the kind that appears first, so a home
-    # spelled another way (example//.claude) or holding " -> " still reads. Any other line (a target split by a
-    # newline, a path migrate never records) refuses the whole backup.
+    # (a CRLF copy) is dropped, and a line is a record only when the text before one of its " -> " is this HOME's
+    # slot path (slashes collapsed, as norm_path does). At most one split can match: two prefixes of a line differ
+    # by a " -> ". Any other line (a record from another home, a target split by a newline, a path migrate never
+    # records) refuses the whole backup.
     while IFS= read -r line || [ -n "$line" ]; do
         line="${line%$'\r'}"
         [ -n "$line" ] || continue
-        idx="" best=""
-        for i in "${!REL_SLOTS[@]}"; do
-            rest="${line#*"/${REL_SLOTS[$i]} -> "}"
-            [ "$rest" != "$line" ] || continue
-            if [ -z "$idx" ] || [ "${#rest}" -gt "${#best}" ]; then idx="$i"; best="$rest"; fi
+        idx="" best="" pre="" rest="$line"
+        while [ -z "$idx" ] && [[ "$rest" == *" -> "* ]]; do
+            pre="$pre${rest%%" -> "*}"
+            rest="${rest#*" -> "}"
+            norm_path "$pre"
+            for i in "${!NORM_SLOTS[@]}"; do
+                if [ "$NORM" = "${NORM_SLOTS[$i]}" ]; then idx="$i"; best="$rest"; fi
+            done
+            pre="$pre -> "
         done
         if [ -z "$idx" ]; then
-            printf "  ${RED}✗${NC} Not a record of a migrated link: %q\n" "$line"
+            printf "  ${RED}✗${NC} Not a record of a migrated link in this home (%q): %q\n" "$HOME" "$line"
             unreadable=1
             continue
         fi
         add_record "$idx" "$best" "$line"
     done < "$BACKUP_DIR/symlinks.txt"
+fi
+if [ "${#REC_PATHS[@]}" = 0 ] && [ "$unreadable" = 0 ]; then
+    echo -e "  ${RED}✗${NC} No record of a migrated link"
+    unreadable=1
 fi
 echo ""
 if [ "$unreadable" = 1 ]; then
@@ -223,8 +255,9 @@ echo -e "\n${BLUE}Restoring old symlinks...${NC}\n"
 
 # raw_target <path>: sets RAW to the link text byte for byte. -n: no delimiter on GNU or BSD; the
 # sentinel keeps trailing newlines, and RAW is a variable because $(...) around it would strip them again.
+# Status 1 when the link cannot be read, so its caller never compares or reports a target it did not read.
 raw_target() {
-    RAW="$(readlink -n "$1"; printf x)"
+    RAW="$(readlink -n "$1" && printf x)" || return 1
     RAW="${RAW%x}"
 }
 
@@ -240,7 +273,11 @@ for i in "${!REC_PATHS[@]}"; do
         # Read before anything is moved, so no command between the move-aside and the restore can exit the script.
         parent="$(dirname -- "$symlink_path")"
         if [ -L "$symlink_path" ]; then
-            raw_target "$symlink_path"
+            if ! raw_target "$symlink_path"; then
+                printf "  ${RED}✗${NC} Could not read %q; left alone, not restored\n" "$symlink_path"
+                failed=1
+                continue
+            fi
             current="$RAW"
             if [ "$current" = "$symlink_target" ]; then
                 echo -e "  ${GREEN}✓${NC} Already in place: $symlink_path → $symlink_target"

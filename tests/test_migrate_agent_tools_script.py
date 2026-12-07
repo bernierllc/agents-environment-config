@@ -480,6 +480,9 @@ def _backup_cases(home: Path, tmp: Path) -> dict:
         "legacy-crlf":({"symlinks.txt": a + b" -> " + t + b"/t\r\n"}, agents, t + b"/t"),
         "legacy-empty": ({"symlinks.txt": a + b" -> \n"}, agents, None),
         "legacy-twice": ({"symlinks.txt": a + b" -> " + t + b"/t\n" + a + b" -> " + t + b"/u\n"}, agents, None),
+        "links-nul": ({"links/claude-agents": t + b"/a\0b"}, agents, None),
+        "legacy-other-home": ({"symlinks.txt": t + b"/elsewhere/.claude/agents/agents-environment-config -> " + t + b"/t\n"},
+                              agents, None),
     }
 
 
@@ -864,3 +867,136 @@ def test_rollback_of_an_older_backup_replaces_the_claude_link_when_confirmed(tmp
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     assert os.readlink(slot) == str(original)
+
+
+def _rollback_either(rollback: str, home: Path, backup: Path, monkeypatch, path_prefix: str = "") -> bool:
+    """Run the script (answering y) or aec agent-tools rollback (prompt y) against home; True when it succeeded."""
+    if rollback == "script":
+        env = {"HOME": str(home), "PATH": path_prefix + os.environ["PATH"]}
+        rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input=b"y\ny\n", env=env, capture_output=True)
+        assert rolled.returncode in (0, 1), rolled
+        return rolled.returncode == 0
+    from aec.commands import agent_tools
+
+    monkeypatch.setattr(agent_tools, "CLAUDE_DIR", home / ".claude")
+    monkeypatch.setattr(agent_tools, "CURSOR_DIR", home / ".cursor")
+    monkeypatch.setattr(agent_tools, "AGENT_TOOLS_DIR", home / ".agent-tools")
+    monkeypatch.setattr(agent_tools, "prompt", lambda *a, **k: "y")
+    try:
+        agent_tools.rollback(str(backup))
+        return True
+    except SystemExit:
+        return False
+
+
+@pytest.mark.parametrize("rollback", ["script", "aec"])
+def test_rollback_matches_this_homes_whole_slot_path(tmp_path: Path, monkeypatch, rollback: str):
+    """Codex r37: with HOME holding another slot's "/<slot> -> " text, a Claude record is not read as Cursor rules."""
+    home = tmp_path / ".cursor" / "rules" / "agents-environment-config -> sandbox"
+    for d in (".claude/agents", ".claude/skills", ".cursor/rules"):
+        (home / d).mkdir(parents=True)
+    agents = home / ".claude" / "agents" / "agents-environment-config"
+    backup = home / ".agent-tools-backup-20250101_000000"
+    backup.mkdir()
+    (backup / "symlinks.txt").write_text(f"{agents} -> {tmp_path}/target\n", encoding="utf-8")
+    assert _rollback_either(rollback, home, backup, monkeypatch)
+    assert os.readlink(agents) == f"{tmp_path}/target"
+    assert not os.path.lexists(home / ".cursor" / "rules" / "agents-environment-config")
+
+
+def test_aec_rollback_reads_a_windows_record(tmp_path: Path, monkeypatch):
+    """Codex r37: the old Python writer on Windows wrote str(Path) with backslashes and CRLF; it is this home's slot."""
+    from pathlib import PureWindowsPath
+
+    from aec.commands import agent_tools
+    from aec.lib import config
+
+    slot = PureWindowsPath(r"C:\Users\u\.claude\agents\agents-environment-config")
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
+    monkeypatch.setattr(agent_tools, "_backup_slots", lambda: {"claude-agents": slot})
+    (tmp_path / "symlinks.txt").write_bytes(b"c:\\users\\u\\.claude\\agents\\agents-environment-config -> C:\\old\\agents\r\n")
+    assert agent_tools._read_backup(tmp_path) == ([(slot, "C:\\old\\agents")], [])
+    (tmp_path / "symlinks.txt").write_bytes(b"D:\\other\\.claude\\agents\\agents-environment-config -> C:\\old\r\n")
+    records, unreadable = agent_tools._read_backup(tmp_path)
+    assert not records and unreadable
+
+
+@pytest.mark.parametrize("rollback", ["script", "aec"])
+def test_rollback_refuses_a_backup_with_no_record(tmp_path: Path, monkeypatch, rollback: str):
+    """Codex r37: an empty links/ is refused before anything changes; ~/.agent-tools and the links stay."""
+    home = _home(tmp_path)
+    (home / ".agent-tools").mkdir()
+    (home / ".agent-tools" / ".aec-managed").write_text("x", encoding="utf-8")
+    (home / ".agent-tools" / "mine").write_text("keep", encoding="utf-8")
+    rules = home / ".cursor" / "rules" / "agents-environment-config"
+    rules.parent.mkdir(parents=True)
+    rules.symlink_to(tmp_path / "now")
+    backup = home / ".agent-tools-backup-20250101_000000"
+    (backup / "links").mkdir(parents=True)
+    assert not _rollback_either(rollback, home, backup, monkeypatch)
+    assert (home / ".agent-tools" / "mine").read_text(encoding="utf-8") == "keep"
+    assert os.readlink(rules) == str(tmp_path / "now")
+
+
+def test_aec_rollback_keeps_the_current_link_when_the_backup_cannot_be_made(tmp_path: Path, monkeypatch):
+    """Codex r37: a target the OS refuses (too long) leaves the current Cursor link and exits nonzero."""
+    home = _home(tmp_path)
+    rules = home / ".cursor" / "rules" / "agents-environment-config"
+    rules.parent.mkdir(parents=True)
+    rules.symlink_to(tmp_path / "now")
+    backup = home / ".agent-tools-backup-20250101_000000"
+    (backup / "links").mkdir(parents=True)
+    (backup / "links" / "cursor-rules").write_text("/" + "a" * 8192, encoding="utf-8")
+    assert not _rollback_either("aec", home, backup, monkeypatch)
+    assert os.readlink(rules) == str(tmp_path / "now")
+    assert [e.name for e in rules.parent.iterdir()] == [rules.name]
+
+
+def _failing(tmp_path: Path, tool: str) -> str:
+    """A PATH prefix whose <tool> fails, so a read through it must stop the script, not yield an empty record."""
+    shim = tmp_path / "shim"
+    shim.mkdir(exist_ok=True)
+    (shim / tool).write_text("#!/bin/bash\nprintf /partial\nexit 1\n", encoding="utf-8")  # a partial read, then failure
+    (shim / tool).chmod(0o755)
+    return f"{shim}:"
+
+
+@pytest.mark.parametrize("slot_kind", ["claude", "cursor"])
+def test_migrate_stops_when_a_link_cannot_be_read(tmp_path: Path, slot_kind: str):
+    """Codex r37: a failed readlink stops migrate before Step 5, so no link is removed with an empty record."""
+    home = _home(tmp_path)
+    if slot_kind == "claude":
+        slot = home / ".claude" / "skills" / "agents-environment-config"
+        target = str(REPO / ".claude" / "skills")
+    else:
+        slot = home / ".cursor" / "rules" / "agents-environment-config"
+        slot.parent.mkdir(parents=True)
+        target = str(tmp_path / "old")
+    slot.symlink_to(target)
+    env = {"HOME": str(home), "PATH": _failing(tmp_path, "readlink") + os.environ["PATH"]}
+    migrated = subprocess.run(["bash", str(SCRIPT)], input="y\n", env=env, capture_output=True, encoding="utf-8")
+    assert migrated.returncode != 0, migrated.stdout + migrated.stderr
+    assert os.readlink(slot) == target
+    assert not [f for f in home.glob(".agent-tools-backup-*/links/*") if f.read_bytes() == b""]
+
+
+def test_rollback_refuses_a_record_it_cannot_read(tmp_path: Path, monkeypatch):
+    """Codex r37: a failed cat refuses the backup instead of restoring a truncated target."""
+    home = _home(tmp_path)
+    agents = home / ".claude" / "agents" / "agents-environment-config"
+    backup = home / ".agent-tools-backup-20250101_000000"
+    (backup / "links").mkdir(parents=True)
+    (backup / "links" / "claude-agents").write_text(f"{tmp_path}/t", encoding="utf-8")
+    assert not _rollback_either("script", home, backup, monkeypatch, _failing(tmp_path, "cat"))
+    assert not os.path.lexists(agents)
+
+
+def test_rollback_counts_records_when_home_holds_a_newline(tmp_path: Path):
+    """Codex r37: the backup listing counts record files, not lines of find output."""
+    home = tmp_path / "a\nb"
+    backup = home / ".agent-tools-backup-20250101_000000"
+    (backup / "links").mkdir(parents=True)
+    (backup / "links" / "claude-agents").write_text("/t", encoding="utf-8")
+    listed = subprocess.run(["bash", str(ROLLBACK)], env={"HOME": str(home), "PATH": os.environ["PATH"]},
+                            capture_output=True, encoding="utf-8")
+    assert "(1 symlinks recorded)" in listed.stdout, listed.stdout

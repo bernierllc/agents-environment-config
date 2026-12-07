@@ -118,7 +118,8 @@ backup_symlink() {
     if [ $# -ge 1 ]; then
         target="$1"
     else
-        target="$(readlink -n "$path"; printf x)"  # the sentinel keeps trailing newlines that belong to the target
+        # the sentinel keeps trailing newlines that belong to the target; && so a failed read is not an empty record
+        target="$(readlink -n "$path" && printf x)" || { echo -e "  ${RED}✗${NC} Could not read the link: $path" >&2; exit 1; }
         target="${target%x}"
     fi
     printf '%s' "$target" > "$BACKUP_DIR/links/$kind"
@@ -264,7 +265,8 @@ echo -e "\n${BLUE}Step 3: Recording existing symlinks for backup...${NC}\n"
 for kind in agents skills; do
     slot="$CLAUDE_DIR/$kind/agents-environment-config"
     [ -L "$slot" ] || continue
-    raw="$(readlink -n "$slot"; printf x)"  # the sentinel keeps trailing newlines that belong to the target
+    # the sentinel keeps trailing newlines that belong to the target; && so a failed read stops before Step 5
+    raw="$(readlink -n "$slot" && printf x)" || { echo -e "${RED}Error: could not read the link: $slot${NC}" >&2; exit 1; }
     raw="${raw%x}"
     if [ "$raw" = "$AGENT_TOOLS_DIR/$kind/agents-environment-config" ] || [ "$raw" = "$REPO_ROOT/.claude/$kind" ]; then
         printf -v "RECORDED_$kind" '%s' "$raw"

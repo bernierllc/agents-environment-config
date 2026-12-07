@@ -1,6 +1,7 @@
 """Agent tools commands: aec agent-tools {setup|migrate|rollback}"""
 
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -215,8 +216,9 @@ def _backup_slots() -> dict:
 def _read_backup(backup_path: Path) -> tuple:
     """(records, unreadable): records are (slot, raw target) for this HOME's slots, unreadable names what refuses
     the backup. links/<kind> holds the exact target bytes; an older backup's symlinks.txt is read as the shell
-    rollback reads it: LF-separated lines, one trailing CR dropped, split at the first "/<slot> -> " of the kind
-    that appears first, so a home spelled another way or holding " -> " still reads."""
+    rollback reads it: LF-separated lines, one trailing CR dropped, and a line is a record only when the text
+    before one of its " -> " is this HOME's own slot path (_same_slot_path), so no suffix search can pick
+    another slot. A backup with no record, or a record made under another home, refuses."""
     slots = _backup_slots()
     records, unreadable, seen = [], [], set()
 
@@ -225,6 +227,8 @@ def _read_backup(backup_path: Path) -> tuple:
             unreadable.append(f"a second record for {kind}: {shown!r}")
         elif not target:
             unreadable.append(f"an empty target for {kind}: {shown!r}")
+        elif "\0" in target:  # no link can hold a NUL; os.symlink would raise ValueError after the prompt
+            unreadable.append(f"a NUL byte in the target for {kind}: {shown!r}")
         else:
             seen.add(kind)
             records.append((slots[kind], target))
@@ -238,19 +242,42 @@ def _read_backup(backup_path: Path) -> tuple:
             entry = links / kind
             if entry.is_file() and not entry.is_symlink():
                 add(kind, os.fsdecode(entry.read_bytes()), str(entry))
-        return records, unreadable
-    rels = {kind: f"/{slot.parent.parent.name}/{slot.parent.name}/{slot.name} -> " for kind, slot in slots.items()}
-    for raw_line in (backup_path / "symlinks.txt").read_bytes().split(b"\n"):
-        line = os.fsdecode(raw_line[:-1] if raw_line.endswith(b"\r") else raw_line)
-        if not line:
-            continue
-        found = [(line.find(rel), kind) for kind, rel in rels.items() if rel in line]
-        if not found:
-            unreadable.append(f"not a record of a migrated link: {line!r}")
-            continue
-        at, kind = min(found)
-        add(kind, line[at + len(rels[kind]):], line)
+    else:
+        for raw_line in (backup_path / "symlinks.txt").read_bytes().split(b"\n"):
+            line = os.fsdecode(raw_line[:-1] if raw_line.endswith(b"\r") else raw_line)
+            if not line:
+                continue
+            # At most one split can match: two prefixes of one line differ by a " -> ", which no spelling removes.
+            found = [(kind, line[at + 4:]) for kind, slot in slots.items()
+                     for at in _arrow_positions(line) if _same_slot_path(line[:at], str(slot))]
+            if not found:
+                unreadable.append(f"not a record of a migrated link in this home ({Path.home()}): {line!r}")
+                continue
+            add(*found[0], line)
+    if not records and not unreadable:
+        unreadable.append("no record of a migrated link")
     return records, unreadable
+
+
+def _arrow_positions(line: str) -> list:
+    """Every index of " -> " in line."""
+    at, found = line.find(" -> "), []
+    while at != -1:
+        found.append(at)
+        at = line.find(" -> ", at + 1)
+    return found
+
+
+def _same_slot_path(recorded: str, slot: str) -> bool:
+    """Whether a released migrate's record path names this slot: the shell writer wrote $HOME literally (a trailing
+    slash gives example//.claude), the Python writer str(Path) on its platform (backslashes on Windows)."""
+    from ..lib.config import IS_WINDOWS
+
+    if IS_WINDOWS:
+        import ntpath
+
+        return ntpath.normcase(ntpath.normpath(recorded)) == ntpath.normcase(ntpath.normpath(slot))
+    return re.sub("/+", "/", recorded) == re.sub("/+", "/", slot)
 
 
 def migrate(dry_run: bool = False) -> None:
@@ -414,9 +441,10 @@ def rollback(backup_dir: str) -> None:
 
     # migrate removes a Claude slot only when it records it, and never recreates it, so a Claude slot
     # the backup does not list (an alias migrate left alone, or a later link) is not rollback's to remove.
+    # A recorded slot keeps its current link until the restore below replaces it.
     recorded = {slot for slot, _ in records}
     for symlink in symlinks_to_remove:
-        if symlink.parent.parent == CLAUDE_DIR and symlink not in recorded:
+        if symlink in recorded or (symlink.parent.parent == CLAUDE_DIR and symlink not in recorded):
             continue
         if is_symlink(symlink):
             remove_symlink(symlink)
@@ -434,24 +462,41 @@ def rollback(backup_dir: str) -> None:
 
     # Restore old symlinks
     Console.subheader("Restoring old symlinks...")
+    from ..lib.config import IS_WINDOWS
+
+    failed = []
     for symlink_path, raw_target in records:
         ensure_directory(symlink_path.parent)
-        from ..lib.config import IS_WINDOWS
-
-        if IS_WINDOWS:  # a junction needs no admin rights; create_symlink makes one
-            if not create_symlink(Path(raw_target), symlink_path):
-                Console.error(f"Failed to restore: {symlink_path}")
-            continue
-        # the raw text, not a Path: Path() would normalize it (a//b, a trailing /) and create_symlink resolves it
+        # The new link is made beside the slot and renamed over it, so a link the filesystem refuses leaves the
+        # current one in place.
+        staged = symlink_path.with_name(f".{symlink_path.name}.aec-restore-{os.getpid()}")
         try:
-            os.symlink(raw_target, symlink_path)
+            if IS_WINDOWS:  # a junction needs no admin rights; create_symlink makes one
+                if not create_symlink(Path(raw_target), staged):
+                    raise OSError(f"could not create a junction at {staged}")
+                # shortcut: Windows cannot rename a junction over another, so the current one goes first;
+                # a failed rename then leaves the slot empty. Upgrade if rollback is used on Windows.
+                if is_symlink(symlink_path):
+                    remove_symlink(symlink_path)
+            else:
+                # the raw text, not a Path: Path() would normalize it (a//b, a trailing /)
+                os.symlink(raw_target, staged)
+            os.replace(staged, symlink_path)
         except OSError as e:
+            failed.append(symlink_path)
             Console.error(f"Failed to restore: {symlink_path} -> {raw_target!r}: {e.strerror or e}")
+            if os.path.lexists(staged):
+                remove_symlink(staged)
             continue
         if os.path.exists(os.path.join(symlink_path.parent, raw_target)):
             Console.success(f"Restored: {symlink_path} -> {raw_target!r}")
         else:
             Console.warning(f"Restored, but the target does not exist: {symlink_path} -> {raw_target!r}")
+
+    if failed:
+        Console.error(f"Rollback incomplete: {len(failed)} link(s) not restored; each slot above kept its current link")
+        Console.print(f"The backup is preserved at: {backup_path}")
+        raise SystemExit(1)
 
     Console.header("Rollback Complete")
     Console.success("Restored old symlink structure")
