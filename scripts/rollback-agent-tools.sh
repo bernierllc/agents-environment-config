@@ -90,11 +90,12 @@ if [ -z "$BACKUP_DIR" ]; then
         if [ -d "$dir" ]; then
             FOUND_BACKUPS=true
             # Show timestamp and what's in the backup
-            if [ -f "$dir/symlinks.txt" ]; then
-                SYMLINK_COUNT=$(wc -l < "$dir/symlinks.txt" | tr -d ' ')
-                echo "  $dir ($SYMLINK_COUNT symlinks recorded)"
+            if [ -d "$dir/links" ]; then
+                echo "  $dir ($(find "$dir/links" -type f | wc -l | tr -d ' ') symlinks recorded)"
+            elif [ -f "$dir/symlinks.txt" ]; then
+                echo "  $dir (older backup, symlinks.txt)"
             else
-                echo "  $dir (no symlinks.txt found)"
+                echo "  $dir (no links/ or symlinks.txt found)"
             fi
         fi
     done
@@ -113,49 +114,91 @@ if [ ! -d "$BACKUP_DIR" ]; then
     exit 1
 fi
 
-# Check for symlinks.txt
-if [ ! -f "$BACKUP_DIR/symlinks.txt" ]; then
-    echo -e "${RED}Error: No symlinks.txt found in backup directory${NC}"
-    echo "This backup may be from an older version or corrupted."
+# links/ (one file per link) or, from older migrations, symlinks.txt
+if [ ! -d "$BACKUP_DIR/links" ] && [ ! -f "$BACKUP_DIR/symlinks.txt" ]; then
+    echo -e "${RED}Error: No links/ or symlinks.txt found in backup directory${NC}"
+    echo "This backup may be corrupted."
     exit 1
 fi
 
 echo -e "${BLUE}=== Agent Tools Rollback ===${NC}\n"
 echo -e "Backup source: ${GREEN}$BACKUP_DIR${NC}\n"
 
-# Each record is "<slot> -> <target>", <slot> one of the four links migrate records, matched whole, so a home or a
-# target holding " -> " splits one way only. A line that is not such a record (a path or target split by a newline,
-# a path migrate never records) refuses the whole backup before any change.
-SLOTS=("$HOME/.claude/agents/agents-environment-config" "$HOME/.claude/skills/agents-environment-config"
-       "$HOME/.cursor/rules/agents-environment-config" "$HOME/.cursor/commands/agents-environment-config")
-# split_record <line>: sets REC_PATH and REC_TARGET; status 1 when <line> is not a record
-split_record() {
-    local slot
-    for slot in "${SLOTS[@]}"; do
-        if [ "${1#"$slot -> "}" != "$1" ]; then
-            REC_PATH="$slot"
-            REC_TARGET="${1#"$slot -> "}"
-            return 0
+# Every record is read here, before any change: REC_PATHS[i] is the slot in this HOME, REC_TARGETS[i] its target.
+# Each kind is one of the four links migrate records, restored into this HOME's slot for it.
+KINDS=(claude-agents claude-skills cursor-rules cursor-commands)
+REL_SLOTS=(.claude/agents/agents-environment-config .claude/skills/agents-environment-config
+           .cursor/rules/agents-environment-config .cursor/commands/agents-environment-config)
+REC_PATHS=()
+REC_TARGETS=()
+unreadable=0
+# add_record <index into KINDS> <target> <shown as>: an empty target or a kind already read refuses the backup
+add_record() {
+    local i
+    for i in "${!REC_PATHS[@]}"; do
+        if [ "${REC_PATHS[$i]}" = "$HOME/${REL_SLOTS[$1]}" ]; then
+            printf "  ${RED}✗${NC} A second record for %q: %q\n" "${KINDS[$1]}" "$3"
+            unreadable=1
+            return
         fi
     done
-    return 1
+    if [ -z "$2" ]; then
+        printf "  ${RED}✗${NC} An empty target for %q: %q\n" "${KINDS[$1]}" "$3"
+        unreadable=1
+        return
+    fi
+    REC_PATHS+=("$HOME/${REL_SLOTS[$1]}")
+    REC_TARGETS+=("$2")
+    printf "  %q -> %q\n" "$HOME/${REL_SLOTS[$1]}" "$2"
 }
 
-# `|| [ -n "$line" ]` reads a last record with no newline (aec agent-tools migrate wrote them so).
 echo -e "${BLUE}Backed up symlinks:${NC}"
-unreadable=0
-while IFS= read -r line || [ -n "$line" ]; do
-    [ -n "$line" ] || continue
-    if split_record "$line"; then
-        echo "  $line"
-    else
-        printf "  ${RED}✗${NC} Not a record of a migrated link: %q\n" "$line"
-        unreadable=1
-    fi
-done < "$BACKUP_DIR/symlinks.txt"
+if [ -d "$BACKUP_DIR/links" ]; then
+    # Anything in links/ but the four kinds' regular files refuses the backup
+    for f in "$BACKUP_DIR/links"/* "$BACKUP_DIR/links"/.*; do
+        name="${f##*/}"
+        case "$name" in .|..) continue ;; esac
+        [ -e "$f" ] || [ -L "$f" ] || continue  # an unmatched glob
+        known=0
+        for kind in "${KINDS[@]}"; do [ "$kind" = "$name" ] && known=1; done
+        if [ "$known" = 0 ] || [ -L "$f" ] || [ ! -f "$f" ]; then
+            printf "  ${RED}✗${NC} Not a record of a migrated link: %q\n" "$f"
+            unreadable=1
+        fi
+    done
+    # Read in KINDS order, the order migrate records them. links/<kind> holds the raw target with no terminator;
+    # the sentinel keeps trailing newlines.
+    for i in "${!KINDS[@]}"; do
+        f="$BACKUP_DIR/links/${KINDS[$i]}"
+        { [ -f "$f" ] && [ ! -L "$f" ]; } || continue
+        t="$(cat -- "$f"; printf x)"
+        add_record "$i" "${t%x}" "$f"
+    done
+else
+    # An older migration wrote one "<slot path> -> <target>" line per link. Lines split on LF only, one trailing CR
+    # (a CRLF copy) is dropped, and each splits at the first "/<slot> -> " of the kind that appears first, so a home
+    # spelled another way (example//.claude) or holding " -> " still reads. Any other line (a target split by a
+    # newline, a path migrate never records) refuses the whole backup.
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        [ -n "$line" ] || continue
+        idx="" best=""
+        for i in "${!REL_SLOTS[@]}"; do
+            rest="${line#*"/${REL_SLOTS[$i]} -> "}"
+            [ "$rest" != "$line" ] || continue
+            if [ -z "$idx" ] || [ "${#rest}" -gt "${#best}" ]; then idx="$i"; best="$rest"; fi
+        done
+        if [ -z "$idx" ]; then
+            printf "  ${RED}✗${NC} Not a record of a migrated link: %q\n" "$line"
+            unreadable=1
+            continue
+        fi
+        add_record "$idx" "$best" "$line"
+    done < "$BACKUP_DIR/symlinks.txt"
+fi
 echo ""
 if [ "$unreadable" = 1 ]; then
-    echo -e "${RED}Error: a line above is not \"<link> -> <target>\" for a link migrate records; nothing was changed.${NC}"
+    echo -e "${RED}Error: the backup holds a record above that rollback cannot restore exactly; nothing was changed.${NC}"
     echo "Restore those links by hand."
     exit 1
 fi
@@ -186,15 +229,12 @@ raw_target() {
 }
 
 # Rollback cannot tell who made a link that is in a slot now, so it never decides: the person does.
-# symlinks.txt is read on fd 3 so the answers come from stdin.
-# shortcut: one record per line cannot hold a newline in a path or target (such a backup is refused above); O4's manifest fixes that.
 failed=0
-while IFS= read -r line <&3 || [ -n "$line" ]; do
+for i in "${!REC_PATHS[@]}"; do
     previous=""  # the link this run moved out of the slot, put back if the backed-up one cannot be made
     aside=""     # where that link waits until the slot is settled, so no failure (python3 not starting included) loses it
-    split_record "$line" || continue  # only a blank line: every other line was checked above
-    symlink_path="$REC_PATH"
-    symlink_target="$REC_TARGET"
+    symlink_path="${REC_PATHS[$i]}"
+    symlink_target="${REC_TARGETS[$i]}"
 
     if [ -n "$symlink_path" ] && [ -n "$symlink_target" ]; then
         # Read before anything is moved, so no command between the move-aside and the restore can exit the script.
@@ -292,7 +332,7 @@ except OSError as e:
             echo -e "  ${YELLOW}⚠${NC} Restored, but the target does not exist: $symlink_path → $symlink_target"
         fi
     fi
-done 3< "$BACKUP_DIR/symlinks.txt"
+done
 
 if [ -d "$AGENT_TOOLS_DIR" ]; then
     echo -e "\n  ${BLUE}Note:${NC} ~/.agent-tools/ is kept; links may still resolve through it."

@@ -154,7 +154,7 @@ def test_rollback_restores_only_what_migration_changed(tmp_path: Path):
     assert migrated.returncode == 0, migrated.stdout + migrated.stderr
     backups = list(home.glob(".agent-tools-backup-*"))
     assert len(backups) == 1
-    assert str(private) not in (backups[0] / "symlinks.txt").read_text(encoding="utf-8")
+    assert not (backups[0] / "links" / "claude-agents").exists()
 
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backups[0])], input="y\n", env=env, capture_output=True, encoding="utf-8")
@@ -321,7 +321,7 @@ def test_two_migrations_keep_separate_backups(tmp_path: Path):
     assert _run(home).returncode == 0
     backups = sorted(home.glob(".agent-tools-backup-*"))
     assert len(backups) == 2
-    texts = [(b / "symlinks.txt").read_text(encoding="utf-8") for b in backups]
+    texts = ["".join(f.read_text(encoding="utf-8") for f in (b / "links").iterdir()) for b in backups]
     assert sum(str(old_rules) in t for t in texts) == 1
 
 
@@ -428,8 +428,8 @@ def test_aec_rollback_reads_records_by_slot(tmp_path: Path, monkeypatch, good: b
         assert not asked
 
 
-def test_migrate_leaves_a_link_rollback_could_not_read_back(tmp_path: Path):
-    """Codex r35: a home holding a newline would split its record across lines, so migrate leaves the link."""
+def test_a_home_holding_a_newline_round_trips(tmp_path: Path):
+    """Codex r36: one file per link needs no line splitting, so migrate removes the link and rollback restores it."""
     home = tmp_path / "a\nb"
     (home / ".claude" / "agents").mkdir(parents=True)
     (home / ".claude" / "skills").mkdir(parents=True)
@@ -437,8 +437,85 @@ def test_migrate_leaves_a_link_rollback_could_not_read_back(tmp_path: Path):
     slot.symlink_to(REPO / ".claude" / "agents")
     migrated = _run(home)
     assert migrated.returncode == 0, migrated.stdout + migrated.stderr
+    assert not os.path.lexists(slot)
+    rolled = _migrate_then_rollback(home)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     assert os.readlink(slot) == str(REPO / ".claude" / "agents")
-    assert "rollback could not restore it" in migrated.stdout, migrated.stdout
+
+
+def test_a_cursor_link_with_newlines_round_trips(tmp_path: Path):
+    """Codex r36: migrate replaces the Cursor link, so its backup must keep newlines inside and at the end."""
+    home = _home(tmp_path)
+    old = str(tmp_path / "old\nrules") + "\n"
+    os.mkdir(old)
+    rules = home / ".cursor" / "rules" / "agents-environment-config"
+    rules.parent.mkdir(parents=True)
+    (home / ".cursor" / "commands").mkdir()
+    rules.symlink_to(old)
+    migrated = _run(home)
+    assert migrated.returncode == 0, migrated.stdout + migrated.stderr
+    assert os.readlink(rules) != old
+    rolled = _migrate_then_rollback(home, "y\ny\n")
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert os.readlink(rules) == old
+
+
+def _backup_cases(home: Path, tmp: Path) -> dict:
+    """name -> (backup files {relative path: bytes}, the slot, the target bytes restored there or None: refused)."""
+    agents = home / ".claude" / "agents" / "agents-environment-config"
+    rules = home / ".cursor" / "rules" / "agents-environment-config"
+    t, a = os.fsencode(str(tmp)), os.fsencode(str(agents))
+    doubled = os.fsencode(str(home.parent) + "//home" + "/.claude/agents/agents-environment-config")
+    return {
+        "links-newlines": ({"links/cursor-rules": t + b"/a\nb\n"}, rules, t + b"/a\nb\n"),
+        "links-u2028-cr": ({"links/claude-agents": t + "/x\u2028y\r".encode()}, agents, t + "/x\u2028y\r".encode()),
+        "links-latin1": ({"links/claude-agents": t + b"/caf\xe9"}, agents, t + b"/caf\xe9"),
+        "links-empty": ({"links/claude-agents": b""}, agents, None),
+        "links-unknown": ({"links/claude-agents": t + b"/t", "links/other": b"/x"}, agents, None),
+        "legacy-doubled-slash": ({"symlinks.txt": doubled + b" -> " + t + b"/t\n"}, agents, t + b"/t"),
+        "legacy-latin1": ({"symlinks.txt": a + b" -> " + t + b"/caf\xe9\n"}, agents, t + b"/caf\xe9"),
+        "legacy-u2028": ({"symlinks.txt": a + b" -> " + t + "/a\u2028b\n".encode()}, agents, t + "/a\u2028b".encode()),
+        "legacy-slot-in-target": ({"symlinks.txt": a + b" -> " + t + b"/.cursor/rules/agents-environment-config -> x\n"},
+                                  agents, t + b"/.cursor/rules/agents-environment-config -> x"),
+        "legacy-crlf":({"symlinks.txt": a + b" -> " + t + b"/t\r\n"}, agents, t + b"/t"),
+        "legacy-empty": ({"symlinks.txt": a + b" -> \n"}, agents, None),
+        "legacy-twice": ({"symlinks.txt": a + b" -> " + t + b"/t\n" + a + b" -> " + t + b"/u\n"}, agents, None),
+    }
+
+
+@pytest.mark.parametrize("rollback", ["script", "aec"])
+@pytest.mark.parametrize("case", list(_backup_cases(Path("/h/home"), Path("/t"))))
+def test_rollback_restores_the_exact_target_or_refuses(tmp_path: Path, monkeypatch, rollback: str, case: str):
+    """Codex r36: both rollbacks restore the recorded bytes (newlines, CR, U+2028, ISO-8859-1, a home spelled with
+    //) into this home's slot, and refuse an empty target, an unknown file or a second record, changing nothing."""
+    home = _home(tmp_path)
+    (home / ".cursor" / "rules").mkdir(parents=True)
+    files, slot, expected = _backup_cases(home, tmp_path)[case]
+    backup = home / ".agent-tools-backup-20250101_000000"
+    for rel, data in files.items():
+        (backup / rel).parent.mkdir(parents=True, exist_ok=True)
+        (backup / rel).write_bytes(data)
+    if rollback == "script":
+        env = {"HOME": str(home), "PATH": os.environ["PATH"], "LC_ALL": "en_US.UTF-8"}
+        rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input=b"y\n", env=env, capture_output=True)
+        ok = rolled.returncode == 0
+        assert rolled.returncode in (0, 1), rolled
+    else:
+        from aec.commands import agent_tools
+
+        monkeypatch.setattr(agent_tools, "CLAUDE_DIR", home / ".claude")
+        monkeypatch.setattr(agent_tools, "CURSOR_DIR", home / ".cursor")
+        monkeypatch.setattr(agent_tools, "AGENT_TOOLS_DIR", home / ".agent-tools")
+        monkeypatch.setattr(agent_tools, "prompt", lambda *a, **k: "y")
+        try:
+            agent_tools.rollback(str(backup))
+            ok = True
+        except SystemExit:
+            ok = False
+    if expected is None:
+        assert not ok and not os.path.lexists(slot)
+    else:
+        assert ok and os.fsencode(os.readlink(slot)) == expected
 
 
 def test_rollback_reads_a_last_record_with_no_newline(tmp_path: Path):
@@ -711,7 +788,7 @@ def test_migrate_removes_only_the_link_text_it_recorded(tmp_path: Path):
     assert os.readlink(slot) == str(other), migrated.stdout
     assert "Left alone: Claude agents" in migrated.stdout
     (backup,) = home.glob(".agent-tools-backup-*")
-    assert f"{slot} -> {REPO / '.claude' / 'agents'}" in (backup / "symlinks.txt").read_text(encoding="utf-8")
+    assert (backup / "links" / "claude-agents").read_bytes() == os.fsencode(str(REPO / ".claude" / "agents"))
 
 
 @pytest.mark.parametrize("swap", [None, "file", "user link"])

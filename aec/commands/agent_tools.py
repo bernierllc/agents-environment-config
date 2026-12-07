@@ -202,6 +202,57 @@ def setup(dry_run: bool = False) -> None:
         Console.print("      └── [for future use - Cursor global commands currently broken]")
 
 
+def _backup_slots() -> dict:
+    """The links migrate records, by the name of their file under <backup>/links/."""
+    return {
+        "claude-agents": CLAUDE_DIR / "agents" / "agents-environment-config",
+        "claude-skills": CLAUDE_DIR / "skills" / "agents-environment-config",
+        "cursor-rules": CURSOR_DIR / "rules" / "agents-environment-config",
+        "cursor-commands": CURSOR_DIR / "commands" / "agents-environment-config",
+    }
+
+
+def _read_backup(backup_path: Path) -> tuple:
+    """(records, unreadable): records are (slot, raw target) for this HOME's slots, unreadable names what refuses
+    the backup. links/<kind> holds the exact target bytes; an older backup's symlinks.txt is read as the shell
+    rollback reads it: LF-separated lines, one trailing CR dropped, split at the first "/<slot> -> " of the kind
+    that appears first, so a home spelled another way or holding " -> " still reads."""
+    slots = _backup_slots()
+    records, unreadable, seen = [], [], set()
+
+    def add(kind, target, shown):
+        if kind in seen:
+            unreadable.append(f"a second record for {kind}: {shown!r}")
+        elif not target:
+            unreadable.append(f"an empty target for {kind}: {shown!r}")
+        else:
+            seen.add(kind)
+            records.append((slots[kind], target))
+
+    links = backup_path / "links"
+    if links.is_dir():
+        for entry in sorted(links.iterdir()):
+            if entry.name not in slots or entry.is_symlink() or not entry.is_file():
+                unreadable.append(f"not a record of a migrated link: {str(entry)!r}")
+        for kind in slots:  # the order migrate records them
+            entry = links / kind
+            if entry.is_file() and not entry.is_symlink():
+                add(kind, os.fsdecode(entry.read_bytes()), str(entry))
+        return records, unreadable
+    rels = {kind: f"/{slot.parent.parent.name}/{slot.parent.name}/{slot.name} -> " for kind, slot in slots.items()}
+    for raw_line in (backup_path / "symlinks.txt").read_bytes().split(b"\n"):
+        line = os.fsdecode(raw_line[:-1] if raw_line.endswith(b"\r") else raw_line)
+        if not line:
+            continue
+        found = [(line.find(rel), kind) for kind, rel in rels.items() if rel in line]
+        if not found:
+            unreadable.append(f"not a record of a migrated link: {line!r}")
+            continue
+        at, kind = min(found)
+        add(kind, line[at + len(rels[kind]):], line)
+    return records, unreadable
+
+
 def migrate(dry_run: bool = False) -> None:
     """Migrate from old symlink structure to new."""
     Console.header("Agent Tools Migration")
@@ -238,12 +289,7 @@ def migrate(dry_run: bool = False) -> None:
         ensure_directory(backup_dir)
 
     # Find and backup existing symlinks
-    symlinks_to_backup = [
-        CLAUDE_DIR / "agents" / "agents-environment-config",
-        CLAUDE_DIR / "skills" / "agents-environment-config",
-        CURSOR_DIR / "rules" / "agents-environment-config",
-        CURSOR_DIR / "commands" / "agents-environment-config",
-    ]
+    symlinks_to_backup = _backup_slots()
 
     # setup no longer relinks the Claude agents slot, so only AEC's exact link leaves it; any other
     # link there (an alias, a private catalog) may carry per-agent links and is left alone, as in the shell script.
@@ -251,9 +297,9 @@ def migrate(dry_run: bool = False) -> None:
 
     claude_agents_link = CLAUDE_DIR / "agents" / "agents-environment-config"
 
-    backup_content = []
+    backup_content = {}  # kind -> the target as rollback restores it
     recorded = {}  # slot -> raw link text, read once: the ownership check, the backup and the removal all use it
-    for symlink in symlinks_to_backup:
+    for kind, symlink in symlinks_to_backup.items():
         try:
             raw = os.readlink(symlink)
         except OSError:  # nothing there, or not a link: nothing to record
@@ -262,20 +308,19 @@ def migrate(dry_run: bool = False) -> None:
             Console.notice(f"Left alone: {symlink} -> {raw} is not AEC's catalog link")
             continue
         target = raw[4:] if os.name == "nt" and raw.startswith("\\\\?\\") else raw
-        if "\n" in str(symlink) + target:
-            # rollback reads one record per line: not recorded, so not removed
-            Console.notice(f"Left alone: {symlink!r}: its path or target holds a newline")
-            continue
         recorded[symlink] = raw
-        backup_content.append(f"{symlink} -> {target}")
+        backup_content[kind] = target
         if dry_run:
             Console.info(f"Would record: {symlink}")
         else:
             Console.success(f"Recorded: {symlink}")
 
     if not dry_run and backup_content:
-        (backup_dir / "symlinks.txt").write_text("".join(f"{line}\n" for line in backup_content), encoding="utf-8")
-        Console.success(f"Backup saved to: {backup_dir / 'symlinks.txt'}")
+        # one file per link, the exact target bytes with no terminator, as scripts/migrate-to-agent-tools.sh writes
+        ensure_directory(backup_dir / "links")
+        for kind, target in backup_content.items():
+            (backup_dir / "links" / kind).write_bytes(os.fsencode(target))
+        Console.success(f"Backup saved to: {backup_dir / 'links'}")
 
     # Remove old symlinks
     Console.subheader("Removing old symlinks...")
@@ -319,36 +364,22 @@ def rollback(backup_dir: str) -> None:
         Console.error(f"Backup directory not found: {backup_path}")
         raise SystemExit(1)
 
-    symlinks_file = backup_path / "symlinks.txt"
-    if not symlinks_file.exists():
-        Console.error("No symlinks.txt found in backup directory")
+    if not (backup_path / "links").is_dir() and not (backup_path / "symlinks.txt").exists():
+        Console.error("No links/ or symlinks.txt found in backup directory")
         raise SystemExit(1)
 
     Console.print(f"Backup source: {Console.path(backup_path)}")
 
     # Show what will be restored
     Console.subheader("Backed up symlinks:")
-    content = symlinks_file.read_text(encoding="utf-8")
-    # "<slot> -> <target>" with <slot> one of the four links migrate records, matched whole (as the shell rollback
-    # does), so a home or target holding " -> " splits one way only; any other line refuses the backup unchanged
-    slots = [str(CLAUDE_DIR / "agents" / "agents-environment-config"), str(CLAUDE_DIR / "skills" / "agents-environment-config"),
-             str(CURSOR_DIR / "rules" / "agents-environment-config"), str(CURSOR_DIR / "commands" / "agents-environment-config")]
-    records, unreadable = [], []
-    for line in content.splitlines():
-        if not line:
-            continue
-        slot = next((s for s in slots if line.startswith(f"{s} -> ")), None)
-        if slot is None:
-            unreadable.append(line)
-        else:
-            records.append((slot, line[len(slot) + 4:]))
-    for line in unreadable:
-        Console.error(f"Not a record of a migrated link: {line!r}")
+    records, unreadable = _read_backup(backup_path)
+    for problem in unreadable:
+        Console.error(f"Cannot restore exactly: {problem}")
     if unreadable:
         Console.error("Nothing was changed; restore those links by hand")
         raise SystemExit(1)
     for slot, target in records:
-        Console.print(f"  {slot} -> {target}")
+        Console.print(f"  {slot} -> {target!r}")
 
     Console.print()
     Console.warning("This will:")
@@ -385,7 +416,7 @@ def rollback(backup_dir: str) -> None:
     # the backup does not list (an alias migrate left alone, or a later link) is not rollback's to remove.
     recorded = {slot for slot, _ in records}
     for symlink in symlinks_to_remove:
-        if symlink.parent.parent == CLAUDE_DIR and str(symlink) not in recorded:
+        if symlink.parent.parent == CLAUDE_DIR and symlink not in recorded:
             continue
         if is_symlink(symlink):
             remove_symlink(symlink)
@@ -403,20 +434,24 @@ def rollback(backup_dir: str) -> None:
 
     # Restore old symlinks
     Console.subheader("Restoring old symlinks...")
-    for slot, raw_target in records:
-        symlink_path = Path(slot)
-        target = Path(raw_target)
-
+    for symlink_path, raw_target in records:
         ensure_directory(symlink_path.parent)
+        from ..lib.config import IS_WINDOWS
 
-        if target.exists():
-            if create_symlink(target, symlink_path):
-                Console.success(f"Restored: {symlink_path} -> {target}")
-            else:
+        if IS_WINDOWS:  # a junction needs no admin rights; create_symlink makes one
+            if not create_symlink(Path(raw_target), symlink_path):
                 Console.error(f"Failed to restore: {symlink_path}")
+            continue
+        # the raw text, not a Path: Path() would normalize it (a//b, a trailing /) and create_symlink resolves it
+        try:
+            os.symlink(raw_target, symlink_path)
+        except OSError as e:
+            Console.error(f"Failed to restore: {symlink_path} -> {raw_target!r}: {e.strerror or e}")
+            continue
+        if os.path.exists(os.path.join(symlink_path.parent, raw_target)):
+            Console.success(f"Restored: {symlink_path} -> {raw_target!r}")
         else:
-            Console.warning(f"Target doesn't exist, creating anyway: {symlink_path} -> {target}")
-            create_symlink(target, symlink_path)
+            Console.warning(f"Restored, but the target does not exist: {symlink_path} -> {raw_target!r}")
 
     Console.header("Rollback Complete")
     Console.success("Restored old symlink structure")

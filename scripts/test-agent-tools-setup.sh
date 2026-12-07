@@ -277,7 +277,7 @@ test_rollback() {
     fi
 
     echo -e "\n${BLUE}Backup created at: $BACKUP_DIR${NC}\n"
-    assert_file_exists "$BACKUP_DIR/symlinks.txt" "symlinks.txt backup"
+    assert_file_exists "$BACKUP_DIR/links/claude-skills" "links/claude-skills backup"
 
     echo "Running rollback..."
     echo "y" | run_script "$SCRIPT_DIR/rollback-agent-tools.sh" "$BACKUP_DIR" 2>&1 | head -50

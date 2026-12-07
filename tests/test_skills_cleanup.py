@@ -287,6 +287,27 @@ class TestAgentsCatalogLinkCleanup:
         assert os.readlink(slot) == str(alias)
         assert mine.exists(), "per-agent link must still resolve after rollback"
 
+    def test_migrate_then_rollback_keeps_a_cursor_target_with_newlines(self, temp_dir: Path, monkeypatch):
+        """Codex r36: setup replaces the Cursor link, so the backup keeps its exact target and rollback restores it."""
+        from aec.commands import agent_tools
+
+        monkeypatch.setenv("HOME", str(temp_dir))
+        monkeypatch.setattr(agent_tools, "CLAUDE_DIR", temp_dir / ".claude")
+        monkeypatch.setattr(agent_tools, "CURSOR_DIR", temp_dir / ".cursor")
+        monkeypatch.setattr(agent_tools, "AGENT_TOOLS_DIR", temp_dir / ".agent-tools")
+        old = str(temp_dir / "old\nrules") + "\n"
+        os.mkdir(old)
+        rules = temp_dir / ".cursor" / "rules" / "agents-environment-config"
+        rules.parent.mkdir(parents=True)
+        rules.symlink_to(old)
+
+        agent_tools.migrate(dry_run=False)
+        backup = next(temp_dir.glob(".agent-tools-backup-*"))
+        assert (backup / "links" / "cursor-rules").read_bytes() == os.fsencode(old)
+        monkeypatch.setattr(agent_tools, "prompt", lambda *a, **k: "y")
+        agent_tools.rollback(str(backup))
+        assert os.readlink(rules) == old
+
     def test_migrate_removes_aecs_exact_agents_link(self, temp_dir: Path, monkeypatch):
         from aec.commands import agent_tools
         from aec.lib import get_repo_root

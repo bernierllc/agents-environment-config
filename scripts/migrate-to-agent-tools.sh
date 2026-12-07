@@ -96,11 +96,15 @@ is_our_symlink() {
     return 1
 }
 
+# backup_symlink <kind> <path> [raw]: writes the link text, byte for byte with no terminator, to
+# $BACKUP_DIR/links/<kind> (claude-agents, claude-skills, cursor-rules, cursor-commands). One file per link needs
+# no parsing, so any byte a path or target can hold (newline, CR, " -> ") survives. Optional raw: the text the
+# caller already read, recorded as is.
 backup_symlink() {
-    local path="$1"  # optional $2: the link text the caller already read, recorded as is
-    local backup_target="$BACKUP_DIR/symlinks.txt"
+    local kind="$1" path="$2"
+    shift 2
 
-    if [ $# -lt 2 ] && [ ! -L "$path" ]; then
+    if [ $# -lt 1 ] && [ ! -L "$path" ]; then
         return 0
     fi
 
@@ -109,10 +113,15 @@ backup_symlink() {
         return 0
     fi
 
-    mkdir -p "$BACKUP_DIR"
+    mkdir -p "$BACKUP_DIR/links"
     local target
-    if [ $# -ge 2 ]; then target="$2"; else target=$(readlink "$path"); fi
-    echo "$path -> $target" >> "$backup_target"
+    if [ $# -ge 1 ]; then
+        target="$1"
+    else
+        target="$(readlink -n "$path"; printf x)"  # the sentinel keeps trailing newlines that belong to the target
+        target="${target%x}"
+    fi
+    printf '%s' "$target" > "$BACKUP_DIR/links/$kind"
     RECORDED=true
     echo -e "  ${GREEN}✓${NC} Recorded symlink: $path"
 }
@@ -258,24 +267,18 @@ for kind in agents skills; do
     raw="$(readlink -n "$slot"; printf x)"  # the sentinel keeps trailing newlines that belong to the target
     raw="${raw%x}"
     if [ "$raw" = "$AGENT_TOOLS_DIR/$kind/agents-environment-config" ] || [ "$raw" = "$REPO_ROOT/.claude/$kind" ]; then
-        # rollback reads one record per line, so a link it could not read back is not recorded, and so not removed
-        case "$slot$raw" in
-            *$'\n'*)
-                printf "  ${YELLOW}!${NC} Left alone: %q: its path or target holds a newline, so rollback could not restore it\n" "$slot"
-                continue ;;
-        esac
         printf -v "RECORDED_$kind" '%s' "$raw"
-        backup_symlink "$slot" "$raw"
+        backup_symlink "claude-$kind" "$slot" "$raw"
     fi
 done
-for symlink in "$CURSOR_DIR/rules/agents-environment-config" "$CURSOR_DIR/commands/agents-environment-config"; do
-    if [ -L "$symlink" ]; then
-        backup_symlink "$symlink"
+for kind in rules commands; do
+    if [ -L "$CURSOR_DIR/$kind/agents-environment-config" ]; then
+        backup_symlink "cursor-$kind" "$CURSOR_DIR/$kind/agents-environment-config"
     fi
 done
 
 if [ "$RECORDED" = true ]; then
-    echo -e "  ${GREEN}✓${NC} Symlink backup saved to: $BACKUP_DIR/symlinks.txt"
+    echo -e "  ${GREEN}✓${NC} Symlink backup saved to: $BACKUP_DIR/links"
 fi
 
 # --- Step 4: Create ~/.agent-tools/ structure ---
@@ -400,7 +403,7 @@ else
 
     echo ""
     if [ "$RECORDED" = true ]; then
-        echo -e "Symlink backup: ${GREEN}$BACKUP_DIR/symlinks.txt${NC}"
+        echo -e "Symlink backup: ${GREEN}$BACKUP_DIR/links${NC}"
     else
         echo "Symlink backup: none (no old links to record; nothing to roll back)"
     fi
