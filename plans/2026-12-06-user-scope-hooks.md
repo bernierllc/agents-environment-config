@@ -52,7 +52,11 @@ not a changed requirement.
    (checked against Gemini's `hookRunner`, Cursor's terminal executor and Claude's `sh -c`, and in bash, zsh and sh).
    Uninstall, install (retiring a previous render) and repair remove an entry only when it carries the item's marker,
    so ownership is read from the file and a crash anywhere leaves nothing a re-run cannot find. There is no
-   `pending_write`, no `reconcile_pending` and no `pending_install`.
+   `pending_write`, no `reconcile_pending` and no `pending_install`. Removal works per command: a user's command
+   added beside ours in a matcher group stays. Two kinds of entry cannot carry a marker: exec form (`args` present,
+   so `command` is an executable path) and hooks with no command (prompt hooks). Install records those, and git
+   blocks, in state before it writes them, and removal finds them by that record. Every record names the settings
+   file it was written to, so a link that was retargeted since is still cleaned in its old file.
 2. **State is a map, not a proof.** State names the agents and files to look in (saved before the first write), keeps
    the per-hook records that drift compares, and lists the event lists the install created. It is saved after each file
    is written; the item version and file hash change last, so an interrupted install reads as out of date (verify

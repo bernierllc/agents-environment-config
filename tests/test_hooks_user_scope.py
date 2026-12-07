@@ -869,3 +869,86 @@ class TestManifest:
         (src / "hooks.json").write_text(json.dumps(data))
         errors, _ = validate_hooks_file(load_hooks_file(src / "hooks.json"), expected_version="1.0.0")
         assert len([e for e in errors if "user" in e.message]) == 2
+
+
+def _override_skill(root: Path, claude: list, scope: str = "user") -> Path:
+    src = root / NAME
+    src.mkdir(parents=True)
+    (src / "SKILL.md").write_text(f"---\nname: {NAME}\nversion: 1.0.0\n---\nbody\n")
+    data = {"$schema": "x", "version": "1.0.0", "hooks": [], "claude": claude}
+    if scope != "repo":
+        data["scope"] = scope
+    (src / "hooks.json").write_text(json.dumps(data))
+    return src
+
+
+def _pre_tool_groups(home: Path) -> list:
+    return _settings(home).get("hooks", {}).get("PreToolUse", [])
+
+
+def test_uninstall_keeps_a_command_a_user_added_beside_ours_in_a_group(home, tmp_path):
+    src = _override_skill(tmp_path / "s", [{"event": "PreToolUse", "matcher": "Edit",
+                                            "hooks": [{"type": "command", "command": "echo ours"}]}])
+    _wire(src, home, agents=["claude"])
+    cfg = _settings(home)
+    cfg["hooks"]["PreToolUse"][0]["hooks"].append({"type": "command", "command": "echo mine"})
+    (home / ".claude" / "settings.json").write_text(json.dumps(cfg))
+    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
+    (group,) = _pre_tool_groups(home)
+    assert [h["command"] for h in group["hooks"]] == ["echo mine"]
+
+
+def test_exec_form_hook_keeps_its_command_unmarked_and_is_removed_by_record(home, tmp_path):
+    src = _override_skill(tmp_path / "s", [{"event": "PreToolUse", "matcher": "Edit", "hooks": [
+        {"type": "command", "command": "/usr/bin/true", "args": []}]}])
+    _wire(src, home, agents=["claude"])
+    (group,) = _pre_tool_groups(home)
+    assert group["hooks"][0]["command"] == "/usr/bin/true"
+    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
+    assert _pre_tool_groups(home) == []
+
+
+def test_a_prompt_hook_is_removed_when_the_state_save_after_its_write_failed(home, tmp_path):
+    src = _override_skill(tmp_path / "s", [{"event": "PreToolUse", "matcher": "Edit", "hooks": [
+        {"type": "prompt", "prompt": "check it"}]}])
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(3)):
+        with pytest.raises(OSError):
+            _wire(src, home, agents=["claude"])  # saves: agents, record before the write, after it
+    assert _pre_tool_groups(home)
+    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
+    assert _pre_tool_groups(home) == []
+
+
+def test_uninstall_cleans_the_file_written_before_a_link_was_retargeted(home, tmp_path):
+    original = tmp_path / "d1" / "settings.json"
+    original.parent.mkdir()
+    original.write_text("{}")
+    link = home / ".claude" / "settings.json"
+    link.symlink_to(original)
+    _wire(_make_skill(tmp_path / "src"), home, agents=["claude"])
+    other = tmp_path / "d2" / "settings.json"
+    other.parent.mkdir()
+    other.write_text("{}")
+    link.unlink()
+    link.symlink_to(other)
+    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
+    assert "# aec:" not in original.read_text()
+
+
+def test_a_git_block_is_removed_when_the_state_save_after_its_write_failed(tmp_path):
+    import subprocess
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    src = tmp_path / "s" / NAME
+    src.mkdir(parents=True)
+    (src / "hooks.json").write_text(json.dumps({
+        "$schema": "x", "version": "1.0.0", "hooks": [],
+        "git": [{"id": "g", "hook_name": "pre-commit", "command": "exit 1"}]}))
+    hook_file = repo / ".git" / "hooks" / "pre-commit"
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(3)):
+        with pytest.raises(OSError):
+            install_item_hooks(item_type="skill", item_key=NAME, item_version="1.0.0",
+                               item_dir=src, repo_root=repo, agents=["git"])
+    assert "exit 1" in hook_file.read_text()
+    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=repo)
+    assert not hook_file.exists() or "exit 1" not in hook_file.read_text()

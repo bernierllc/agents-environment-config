@@ -394,6 +394,11 @@ def _owned(entry, marker: str) -> bool:
 
 def _mark_commands(node, marker: str):
     if isinstance(node, dict):
+        if "args" in node:
+            # Exec form: `command` is an executable path, so a comment would break it.
+            # Such an entry (like one with no command at all, e.g. a prompt hook) is
+            # owned by its recorded fingerprint, which install saves before writing.
+            return node
         return {k: (_append_marker(v, marker) if k == "command" and isinstance(v, str)
                     else _mark_commands(v, marker)) for k, v in node.items()}
     if isinstance(node, list):
@@ -457,31 +462,75 @@ def _co_owned(repo_root: Path, item_type: str, item_key: str) -> set:
     }
 
 
-def _is_ours(entry, event: str, marker: str, recorded: set, co_owned: set, keep: set) -> bool:
-    """Whether install/uninstall removes this entry: it carries the item's marker,
-    or it is an unmarked entry a released version recorded for this item (legacy)
-    that no other item also records."""
-    k = (event, fingerprint_hook(entry))
-    if k in keep:
-        return False
-    return _owned(entry, marker) or (k in recorded and k not in co_owned)
+def _unmarked(node, marker: str) -> bool:
+    """True if a hook inside `node` cannot be found by its marker."""
+    if isinstance(node, list):
+        return any(_unmarked(c, marker) for c in node)
+    if isinstance(node, dict) and isinstance(node.get("hooks"), list):
+        return _unmarked(node["hooks"], marker)
+    return isinstance(node, dict) and not _owned(node, marker)
+
+
+def _scrub(entry, marker: str):
+    """`entry` without the commands that carry `marker`; None when nothing is left.
+
+    A matcher group keeps any command a user added beside ours."""
+    children = entry.get("hooks") if isinstance(entry, dict) else None
+    if isinstance(children, list):
+        kept = [c for c in children if not _owned(c, marker)]
+        if len(kept) == len(children):
+            return entry
+        return {**entry, "hooks": kept} if kept else None
+    return None if _owned(entry, marker) else entry
 
 
 def _retire_from(config: dict, marker: str, recorded: set, co_owned: set, keep: set) -> None:
+    """Remove this item's entries: marked commands, plus unmarked entries a record
+    names (released versions, exec-form and prompt hooks) that no other item records."""
     hooks = config.get("hooks", {})
     for event, arr in hooks.items():
-        if isinstance(arr, list):
-            hooks[event] = [e for e in arr
-                            if not _is_ours(e, event, marker, recorded, co_owned, keep)]
+        if not isinstance(arr, list):
+            continue
+        out = []
+        for e in arr:
+            k = (event, fingerprint_hook(e))
+            if k in keep:
+                out.append(e)
+            elif k in recorded and k not in co_owned:
+                continue
+            else:
+                s = _scrub(e, marker)
+                if s is not None:
+                    out.append(s)
+        hooks[event] = out
 
 
-def _record(entry: dict, agent: str, item_version: str, updated: dict) -> dict:
+def _stale_files(root: Path, agent: str, hooks: List[dict], rpath: str) -> List[Path]:
+    """Files an earlier install wrote this agent's hooks to that the settings path no
+    longer resolves to (a retargeted link). Only those that still exist."""
+    names = {h["settings_file"] for h in hooks
+             if h["agent"] == agent and h.get("settings_file")} - {rpath}
+    return [p for p in (root / n for n in sorted(names)) if p.is_file()]
+
+
+def _retire_stale(root: Path, agent: str, hooks: List[dict], rpath: str, marker: str,
+                  recorded: set, co_owned: set) -> None:
+    for p in _stale_files(root, agent, hooks, rpath):
+        config = _read_config(p)
+        before = json.dumps(config)
+        _retire_from(config, marker, recorded, co_owned, set())
+        if json.dumps(config) != before:
+            atomic_write_json(p, config)
+
+
+def _record(entry: dict, agent: str, item_version: str, updated: dict, rpath: str) -> dict:
     fp = fingerprint_hook(entry["payload"])
     arr = updated.get("hooks", {}).get(entry["event_key"], [])
     idx = next((i for i, e in enumerate(arr) if fingerprint_hook(e) == fp), -1)
     return {
         "hook_id": entry["source_hook_id"],
         "agent": agent,
+        "settings_file": rpath,
         "target_json_pointer": f"/hooks/{entry['event_key']}/{idx}",
         "content_fingerprint": fp,
         "version": item_version,
@@ -549,7 +598,7 @@ def _plan_file(
                 if e["event_key"] not in present}
     config = _MERGE[agent](config, entries)
     _prune_empty_events(config, _created_at(created, agent, rpath))
-    records = [_record(e, agent, item_version, config) for e in entries]
+    records = [_record(e, agent, item_version, config, rpath) for e in entries]
     live = config.get("hooks", {})
     still = {k for k in created
              if _split_created(k)[:2] != (agent, rpath) or _split_created(k)[2] in live}
@@ -703,9 +752,17 @@ def install_item_hooks(
         config, recs, created = _plan_file(
             path, rpath, agent, entries, marker, recorded[agent],
             {(ev, fp) for a, ev, fp in co_owned if a == agent}, created, item_version)
+        _retire_stale(repo_root, agent, st.hooks_installed, rpath, marker,
+                      recorded[agent], {(ev, fp) for a, ev, fp in co_owned if a == agent})
+        old = [r for r in records if r["agent"] != agent]
         if config != _read_config(path):
+            if any(_unmarked(e["payload"], marker) for e in entries):
+                # An entry that cannot carry the marker (exec form, prompt hook) is
+                # found by its recorded fingerprint, so record it before it exists.
+                records[:] = old + recs
+                checkpoint()
             atomic_write_json(path, config, follow_symlinks=user_scope)
-        records[:] = [r for r in records if r["agent"] != agent] + recs
+        records[:] = old + recs
         checkpoint()
 
     for h in [h for h in records if h["agent"] == "git"]:
@@ -713,7 +770,7 @@ def install_item_hooks(
         records.remove(h)
         checkpoint()
     for entry in by_agent.get("git", []):
-        _write_git(repo_root, [entry], item_type, item_key, item_version)
+        # Recorded before the block is written: removal looks at recorded blocks only.
         records.append({
             "hook_id": entry["source_hook_id"],
             "agent": "git",
@@ -723,6 +780,7 @@ def install_item_hooks(
             "version": item_version,
         })
         checkpoint()
+        _write_git(repo_root, [entry], item_type, item_key, item_version)
 
     st.item_version = item_version
     st.hooks_file_hash = fingerprint_hook(json.loads(hooks_json.read_text()))
@@ -749,6 +807,8 @@ def remove_item_hooks(
         recorded = {(_event_of(h), h["content_fingerprint"])
                     for h in st.hooks_installed if h["agent"] == agent}
         path = repo_root / _SETTINGS_REL[agent]
+        _retire_stale(repo_root, agent, st.hooks_installed, _resolved(repo_root, agent),
+                      marker, recorded, {(ev, fp) for a, ev, fp in co_owned if a == agent})
         if recorded:
             path = _settings_target(repo_root, agent, follow)  # refuses a repo link
         elif not follow and escapes(repo_root, [path]):
