@@ -138,8 +138,10 @@ REC_TARGETS=()
 # norm_path <path>: sets NORM to <path> with each run of slashes made one, as a released shell migrate wrote
 # $HOME literally (HOME=/x/ gives /x//.claude/...)
 norm_path() {
+    local two="//"
     NORM="$1"
-    while [[ "$NORM" == *//* ]]; do NORM="${NORM//\/\//\/}"; done
+    # the pattern sits in a variable: bash 3.2 (macOS /bin/bash) keeps the backslash of an escaped "\/" replacement
+    while [[ "$NORM" == *//* ]]; do NORM="${NORM//$two//}"; done
 }
 NORM_SLOTS=()
 for rel in "${REL_SLOTS[@]}"; do norm_path "$HOME/$rel"; NORM_SLOTS+=("$NORM"); done

@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="bash script")
 
 def _run(home: Path, answer: str = "y\n") -> subprocess.CompletedProcess:
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-    return subprocess.run(["bash", str(SCRIPT)], input=answer, env=env, capture_output=True, encoding="utf-8")
+    return subprocess.run([str(SCRIPT)], input=answer, env=env, capture_output=True, encoding="utf-8")
 
 
 def _aside_entries(slot: Path) -> list:
@@ -157,7 +157,7 @@ def test_rollback_restores_only_what_migration_changed(tmp_path: Path):
     assert not (backups[0] / "links" / "claude-agents").exists()
 
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backups[0])], input="y\n", env=env, capture_output=True, encoding="utf-8")
+    rolled = subprocess.run([str(ROLLBACK), str(backups[0])], input="y\n", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     assert os.readlink(private) == private_target
     assert os.readlink(exact) == str(REPO / ".claude" / "skills")
@@ -167,7 +167,7 @@ def _migrate_then_rollback(home: Path, answers: str = "y\n") -> subprocess.Compl
     backups = list(home.glob(".agent-tools-backup-*"))
     assert len(backups) == 1
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-    return subprocess.run(["bash", str(ROLLBACK), str(backups[0])], input=answers, env=env, capture_output=True, encoding="utf-8")
+    return subprocess.run([str(ROLLBACK), str(backups[0])], input=answers, env=env, capture_output=True, encoding="utf-8")
 
 
 def test_rollback_keeps_a_claude_link_made_after_migration(tmp_path: Path):
@@ -339,7 +339,7 @@ def test_rollback_leaves_a_slot_that_changed_while_the_prompt_waited(tmp_path: P
     slot.symlink_to(tmp_path / "now")
     backup = _backup_for(home, slot, tmp_path / "original")
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-    proc = subprocess.Popen(["bash", str(ROLLBACK), str(backup)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    proc = subprocess.Popen([str(ROLLBACK), str(backup)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, env=env, encoding="utf-8")
     proc.stdin.write("y\n")
     proc.stdin.flush()
@@ -364,7 +364,7 @@ def test_rollback_prompt_shows_targets_exactly(tmp_path: Path):
     slot.symlink_to(current)
     backup = _backup_for(home, slot, tmp_path / "old-name")
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\nn\n", env=env, capture_output=True, encoding="utf-8")
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\nn\n", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     lines = rolled.stdout.splitlines()
     assert f"  \x1b[1;33m?\x1b[0m {_bash_q(slot, env)} now → {_bash_q(Path(current), env)}" in lines, rolled.stdout
@@ -398,7 +398,7 @@ def test_rollback_refuses_a_line_that_is_not_a_slot_record(tmp_path: Path, manif
     backup.mkdir()
     (backup / "symlinks.txt").write_text(manifest.format(slot=slot, tmp=tmp_path), encoding="utf-8")
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\ny\n", env=env, capture_output=True, encoding="utf-8")
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\ny\n", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 1 and "nothing was changed" in rolled.stdout, rolled.stdout + rolled.stderr
     assert os.readlink(slot) == str(tmp_path / "now")
     assert not _aside_entries(slot) and not (tmp_path / "elsewhere").exists() and not Path("b").exists()
@@ -500,7 +500,7 @@ def test_rollback_restores_the_exact_target_or_refuses(tmp_path: Path, monkeypat
         (backup / rel).write_bytes(data)
     if rollback == "script":
         env = {"HOME": str(home), "PATH": os.environ["PATH"], "LC_ALL": "en_US.UTF-8"}
-        rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input=b"y\n", env=env, capture_output=True)
+        rolled = subprocess.run([str(ROLLBACK), str(backup)], input=b"y\n", env=env, capture_output=True)
         ok = rolled.returncode == 0
         assert rolled.returncode in (0, 1), rolled
     else:
@@ -529,7 +529,7 @@ def test_rollback_reads_a_last_record_with_no_newline(tmp_path: Path):
     backup.mkdir()
     (backup / "symlinks.txt").write_text(f"{slot} -> {tmp_path / 'original'}", encoding="utf-8")
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\n", env=env, capture_output=True, encoding="utf-8")
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\n", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     assert os.readlink(slot) == str(tmp_path / "original")
 
@@ -541,10 +541,10 @@ def test_rollback_takes_a_y_with_no_newline_at_both_prompts(tmp_path: Path):
     slot.symlink_to(tmp_path / "now")
     backup = _backup_for(home, slot, tmp_path / "original")
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y", env=env, capture_output=True, encoding="utf-8")
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 0 and "Rollback cancelled" not in rolled.stdout, rolled.stdout + rolled.stderr
     assert os.readlink(slot) == str(tmp_path / "now")
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny", env=env, capture_output=True, encoding="utf-8")
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     assert os.readlink(slot) == str(tmp_path / "original")
 
@@ -560,7 +560,7 @@ def test_rollback_keeps_an_entry_swapped_in_after_the_last_check(tmp_path: Path)
     (shim / "mv").write_text('#!/bin/bash\nif [ "$2" = "$T_SLOT" ]; then rm "$2"; echo mine > "$2"; fi\nexec /bin/mv "$@"\n')
     (shim / "mv").chmod(0o755)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}", "T_SLOT": str(slot)}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     kept = _kept_entry(rolled, slot, env, lambda k: (  # the y/N prompt ends without a newline when stdin is not a tty
         "      Replace it with the backed-up link? (y/N): "
@@ -584,7 +584,7 @@ def test_rollback_never_restores_into_something_that_took_the_slot(tmp_path: Pat
     (shim / "mv").write_text(f'#!/bin/bash\n/bin/mv "$@" || exit $?\ncase "$3" in */.aec-aside.*/entry) {take} ;; esac\n')
     (shim / "mv").chmod(0o755)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}", "T_SLOT": str(slot), "T_OTHER": str(other)}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 1  # Codex r21: a link not restored fails the run, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "✓ Restored" not in rolled.stdout, rolled.stdout
     assert not any(other.iterdir())
@@ -603,7 +603,7 @@ def test_rollback_without_python3_changes_nothing(tmp_path: Path):
     (shim / "python3").write_text("#!/bin/bash\nexit 127\n", encoding="utf-8")
     (shim / "python3").chmod(0o755)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode != 0 and "python3 is required" in rolled.stderr, rolled.stdout + rolled.stderr
     assert os.readlink(slot) == str(tmp_path / "now")
 
@@ -618,7 +618,7 @@ def test_rollback_names_the_error_when_a_link_cannot_be_made(tmp_path: Path):
     (shim / "mv").write_text('#!/bin/bash\n/bin/mv "$@" || exit $?\ncase "$3" in */.aec-aside.*/entry) echo mine > "$T_SLOT" ;; esac\n')
     (shim / "mv").chmod(0o755)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}", "T_SLOT": str(slot)}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "File exists" in rolled.stdout, rolled.stdout
     assert "could not be put back" in rolled.stdout, rolled.stdout
@@ -634,7 +634,7 @@ def test_rollback_puts_the_link_back_when_the_backup_cannot_be_made(tmp_path: Pa
     slot = home / ".claude" / "agents" / "agents-environment-config"
     slot.symlink_to(tmp_path / "now")
     backup = _backup_for(home, slot, "/" + "a" * 8192)
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env={"HOME": str(home), "PATH": os.environ["PATH"]},
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n", env={"HOME": str(home), "PATH": os.environ["PATH"]},
                             capture_output=True, encoding="utf-8")
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "the link that was there is back" in rolled.stdout, rolled.stdout
@@ -649,7 +649,7 @@ def test_rollback_puts_the_link_back_with_its_flags(tmp_path: Path):
     slot.symlink_to(tmp_path / "now")
     subprocess.run(["chflags", "-h", "hidden", str(slot)], check=True)
     backup = _backup_for(home, slot, "/" + "a" * 8192)
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env={"HOME": str(home), "PATH": os.environ["PATH"]},
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n", env={"HOME": str(home), "PATH": os.environ["PATH"]},
                             capture_output=True, encoding="utf-8")
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "the link that was there is back" in rolled.stdout, rolled.stdout
@@ -667,7 +667,7 @@ def test_rollback_names_an_empty_aside_dir_left_after_restoring(tmp_path: Path):
     shim.mkdir()
     (shim / "rmdir").write_text('#!/bin/bash\ncase "$2" in */.aec-aside.*) exit 1 ;; esac\nexec /bin/rmdir "$@"\n')
     (shim / "rmdir").chmod(0o755)
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n",
                             env={"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}, capture_output=True, encoding="utf-8")
     assert os.readlink(slot) == str(tmp_path / "original"), rolled.stdout + rolled.stderr
     assert "An empty directory is left at" in rolled.stdout and "A copy of the replaced link" not in rolled.stdout, rolled.stdout
@@ -685,7 +685,7 @@ def test_rollback_fails_when_a_confirmed_replacement_cannot_be_made(tmp_path: Pa
         f.write(f"{other} -> {tmp_path / 'other'}\n")
     slot.parent.chmod(0o555)
     try:
-        rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
+        rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n",
                                 env={"HOME": str(home), "PATH": os.environ["PATH"]}, capture_output=True, encoding="utf-8")
     finally:
         slot.parent.chmod(0o755)
@@ -704,7 +704,7 @@ def test_rollback_fails_when_a_confirmed_link_cannot_be_moved(tmp_path: Path):
     backup = _backup_for(home, slot, tmp_path / "original")
     subprocess.run(["chflags", "-h", "uchg", str(slot)], check=True)
     try:
-        rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
+        rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n",
                                 env={"HOME": str(home), "PATH": os.environ["PATH"]}, capture_output=True, encoding="utf-8")
     finally:
         subprocess.run(["chflags", "-h", "nouchg", str(slot)], check=True)
@@ -729,7 +729,7 @@ def test_rollback_runs_no_mkdir_after_moving_a_link_aside(tmp_path: Path):
     slot.symlink_to(tmp_path / "now")
     backup = _backup_for(home, slot, tmp_path / "original")
     shim = _failing_mkdir_p(tmp_path)
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n",
                             env={"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}, capture_output=True, encoding="utf-8")
     assert os.readlink(slot) == str(tmp_path / "original"), rolled.stdout + rolled.stderr
     assert not list(slot.parent.glob(".aec-aside.*"))
@@ -744,7 +744,7 @@ def test_rollback_names_an_empty_slot_whose_directory_cannot_be_made(tmp_path: P
     slot.unlink()
     slot.parent.rmdir()
     shim = _failing_mkdir_p(tmp_path)
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n",
                             env={"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "its directory could not be made" in rolled.stdout, rolled.stdout
@@ -765,7 +765,7 @@ def test_rollback_keeps_the_replaced_link_when_python_cannot_start(tmp_path: Pat
         f'#!/bin/bash\n[ "$2" = "import os" ] && exec "$T_REAL" "$@"\necho "Argument list too long" >&2\nexit {code}\n')
     (fake / "python3").chmod(0o755)
     env = {"HOME": str(home), "PATH": f"{fake}:{os.environ['PATH']}", "T_REAL": real}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout, rolled.stdout
     kept = _kept_entry(rolled, slot, env,
@@ -786,7 +786,7 @@ def test_migrate_removes_only_the_link_text_it_recorded(tmp_path: Path):
         '#!/bin/bash\ncase "$2" in */.agent-tools/rules) /bin/rm "$T_SLOT"; /bin/ln -s "$T_OTHER" "$T_SLOT" ;; esac\nexec /bin/mkdir "$@"\n')
     (shim / "mkdir").chmod(0o755)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}", "T_SLOT": str(slot), "T_OTHER": str(other)}
-    migrated = subprocess.run(["bash", str(SCRIPT)], input="y\n", env=env, capture_output=True, encoding="utf-8")
+    migrated = subprocess.run([str(SCRIPT)], input="y\n", env=env, capture_output=True, encoding="utf-8")
     assert migrated.returncode == 0, migrated.stdout + migrated.stderr
     assert os.readlink(slot) == str(other), migrated.stdout
     assert "Left alone: Claude agents" in migrated.stdout
@@ -845,7 +845,7 @@ def test_rollback_restores_a_target_spelled_like_an_option(tmp_path: Path):
     cwd.mkdir()
     (cwd / slot.name).write_text("keep", encoding="utf-8")
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\n", env=env, capture_output=True, encoding="utf-8", cwd=cwd)
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\n", env=env, capture_output=True, encoding="utf-8", cwd=cwd)
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     assert (cwd / slot.name).read_text(encoding="utf-8") == "keep"
     assert os.readlink(slot) == "-f"
@@ -864,7 +864,7 @@ def test_rollback_of_an_older_backup_replaces_the_claude_link_when_confirmed(tmp
     (backup / "symlinks.txt").write_text(f"{slot} -> {original}\n", encoding="utf-8")
 
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
-    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
+    rolled = subprocess.run([str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, encoding="utf-8")
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
     assert os.readlink(slot) == str(original)
 
@@ -873,7 +873,7 @@ def _rollback_either(rollback: str, home: Path, backup: Path, monkeypatch, path_
     """Run the script (answering y) or aec agent-tools rollback (prompt y) against home; True when it succeeded."""
     if rollback == "script":
         env = {"HOME": str(home), "PATH": path_prefix + os.environ["PATH"]}
-        rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input=b"y\ny\n", env=env, capture_output=True)
+        rolled = subprocess.run([str(ROLLBACK), str(backup)], input=b"y\ny\n", env=env, capture_output=True)
         assert rolled.returncode in (0, 1), rolled
         return rolled.returncode == 0
     from aec.commands import agent_tools
@@ -911,12 +911,12 @@ def test_aec_rollback_reads_a_windows_record(tmp_path: Path, monkeypatch):
     from aec.commands import agent_tools
     from aec.lib import config
 
-    slot = PureWindowsPath(r"C:\Users\u\.claude\agents\agents-environment-config")
+    slot = PureWindowsPath(r"D:\Profiles\u\.claude\agents\agents-environment-config")
     monkeypatch.setattr(config, "IS_WINDOWS", True)
     monkeypatch.setattr(agent_tools, "_backup_slots", lambda: {"claude-agents": slot})
-    (tmp_path / "symlinks.txt").write_bytes(b"c:\\users\\u\\.claude\\agents\\agents-environment-config -> C:\\old\\agents\r\n")
+    (tmp_path / "symlinks.txt").write_bytes(b"d:\\profiles\\u\\.claude\\agents\\agents-environment-config -> C:\\old\\agents\r\n")
     assert agent_tools._read_backup(tmp_path) == ([(slot, "C:\\old\\agents")], [])
-    (tmp_path / "symlinks.txt").write_bytes(b"D:\\other\\.claude\\agents\\agents-environment-config -> C:\\old\r\n")
+    (tmp_path / "symlinks.txt").write_bytes(b"E:\\other\\.claude\\agents\\agents-environment-config -> C:\\old\r\n")
     records, unreadable = agent_tools._read_backup(tmp_path)
     assert not records and unreadable
 
@@ -974,7 +974,7 @@ def test_migrate_stops_when_a_link_cannot_be_read(tmp_path: Path, slot_kind: str
         target = str(tmp_path / "old")
     slot.symlink_to(target)
     env = {"HOME": str(home), "PATH": _failing(tmp_path, "readlink") + os.environ["PATH"]}
-    migrated = subprocess.run(["bash", str(SCRIPT)], input="y\n", env=env, capture_output=True, encoding="utf-8")
+    migrated = subprocess.run([str(SCRIPT)], input="y\n", env=env, capture_output=True, encoding="utf-8")
     assert migrated.returncode != 0, migrated.stdout + migrated.stderr
     assert os.readlink(slot) == target
     assert not [f for f in home.glob(".agent-tools-backup-*/links/*") if f.read_bytes() == b""]
@@ -997,6 +997,6 @@ def test_rollback_counts_records_when_home_holds_a_newline(tmp_path: Path):
     backup = home / ".agent-tools-backup-20250101_000000"
     (backup / "links").mkdir(parents=True)
     (backup / "links" / "claude-agents").write_text("/t", encoding="utf-8")
-    listed = subprocess.run(["bash", str(ROLLBACK)], env={"HOME": str(home), "PATH": os.environ["PATH"]},
+    listed = subprocess.run([str(ROLLBACK)], env={"HOME": str(home), "PATH": os.environ["PATH"]},
                             capture_output=True, encoding="utf-8")
     assert "(1 symlinks recorded)" in listed.stdout, listed.stdout

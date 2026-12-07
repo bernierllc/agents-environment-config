@@ -22,6 +22,12 @@ unit of impact lives — not a contract.
   they can adopt, overwrite or delete a user's link or files under `~/.agent-tools/`. Fix: one per-slot table of
   the exact targets AEC wrote, compared unresolved, a rollback manifest, record migration. Split out of #241's
   review (DESIGN RESET b). Approved.
+- [Rollback: read a backup without loss, restore without clobbering](2026-12-07-rollback-backup-reader.md):
+  Python rollback overwrites a regular file in a slot, rmtrees `~/.agent-tools` before a restore can fail, and
+  empties a Windows slot when the replacement fails; the shell accepts a NUL in a legacy record and a failed
+  `readlink`. Fix: Python matches the shell's move-aside rule (O4), every read fails closed, bytes validated first.
+  Split out of #241 (rounds 35 to 38, DESIGN RESET b, Traffic Cop · aec ruling). Owner: EEA. P1: two items are
+  regressions #241 ships.
 - [Windows junctions without `cmd /c`](2026-12-06-windows-junction-cmd-quoting.md): junction creation and the
   `dir /al` fallback pass paths through `cmd`, which splits a path containing `&` or `^`. Fix: `_winapi.CreateJunction`
   and `os.readlink`, no shell. Split out of #241's round 8 review, which fixed `remove_symlink`. Proposed.
