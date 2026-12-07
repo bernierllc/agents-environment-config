@@ -145,7 +145,7 @@ remove_symlink() {
             0) ;;
             2) printf "  ${YELLOW}!${NC} Left alone: %s; %q changed while it was being removed; it is kept at %q\n" "$description" "$path" "$KEPT"
                return 0 ;;
-            3) printf "  ${YELLOW}!${NC} Left alone: %s; no directory could be made beside %q to remove it safely\n" "$description" "$path"
+            3) printf "  ${YELLOW}!${NC} Left alone: %s; %q could not be moved aside to remove it safely\n" "$description" "$path"
                return 0 ;;
             *) printf "  ${YELLOW}!${NC} Left alone: %s; %q changed before it could be removed\n" "$description" "$path"
                return 0 ;;

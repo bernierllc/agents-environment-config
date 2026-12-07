@@ -3,6 +3,7 @@
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -465,9 +466,28 @@ def test_rollback_fails_when_a_confirmed_replacement_cannot_be_made(tmp_path: Pa
     finally:
         slot.parent.chmod(0o755)
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
-    assert "Not restored" in rolled.stdout and "no directory could be made beside it" in rolled.stdout, rolled.stdout
+    assert "Not restored" in rolled.stdout and "could not be moved aside" in rolled.stdout, rolled.stdout
     assert os.readlink(slot) == str(tmp_path / "now")
     assert os.readlink(other) == str(tmp_path / "other"), rolled.stdout
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="chflags -h uchg (an immutable symlink) is macOS")
+def test_rollback_fails_when_a_confirmed_link_cannot_be_moved(tmp_path: Path):
+    """Codex r26: an unchanged link that cannot be renamed is not a link that changed: Not restored, exit 1."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    backup = _backup_for(home, slot, tmp_path / "original")
+    subprocess.run(["chflags", "-h", "uchg", str(slot)], check=True)
+    try:
+        rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
+                                env={"HOME": str(home), "PATH": os.environ["PATH"]}, capture_output=True, text=True)
+    finally:
+        subprocess.run(["chflags", "-h", "nouchg", str(slot)], check=True)
+    assert rolled.returncode == 1, rolled.stdout + rolled.stderr
+    assert "Not restored" in rolled.stdout and "changed while waiting" not in rolled.stdout, rolled.stdout
+    assert os.readlink(slot) == str(tmp_path / "now")
+    assert not list(slot.parent.glob(".aec-aside.*"))
 
 
 def _failing_mkdir_p(tmp_path: Path) -> Path:

@@ -22,7 +22,8 @@ is_aec_written_link() {
 # Moves <path> into a fresh directory beside the slot (same filesystem) only when is_aec_written_link accepts
 # it, and checks the moved entry again there, so one swapped in after the first check is never taken for AEC's.
 # Status: 0 moved and still accepted (now at $KEPT); 1 absent or not accepted (left in place);
-# 2 changed during the move (kept at $KEPT); 3 no aside directory could be made (left in place).
+# 2 changed during the move (kept at $KEPT); 3 still accepted but could not be moved aside (no aside directory,
+# or the move failed, for example an immutable link; left in place).
 # shellcheck disable=SC2034  # KEPT is read by the callers
 move_aec_link_aside() {
     local path="$1" aside_dir
@@ -32,6 +33,8 @@ move_aec_link_aside() {
     aside_dir="$(mktemp -d "$(dirname -- "$path")/.aec-aside.XXXXXX" 2>/dev/null)" || return 3
     if ! mv -- "$path" "$aside_dir/entry" 2>/dev/null; then
         rmdir -- "$aside_dir"
+        # A link still there and still AEC's was not moved, which is not the same as one that changed
+        is_aec_written_link "$path" "$@" && return 3
         return 1
     fi
     KEPT="$aside_dir/entry"
@@ -42,7 +45,7 @@ move_aec_link_aside() {
 # remove_aec_link <path> <expected-target>...
 # Removes <path> only when is_aec_written_link accepts it, checking the entry that is deleted (move_aec_link_aside).
 # Status: 0 removed; 1 absent or not accepted (left in place); 2 changed during the move, or could not be
-# deleted (kept at $KEPT); 3 no aside directory could be made (left in place).
+# deleted (kept at $KEPT); 3 could not be moved aside (left in place).
 remove_aec_link() {
     local rc=0
     move_aec_link_aside "$@" || rc=$?

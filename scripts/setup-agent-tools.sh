@@ -122,7 +122,7 @@ if is_claude_installed; then
         case $rc in
             0) echo -e "  ${GREEN}✓${NC} Removed legacy whole-catalog link: $link" ;;
             2) printf "  ${YELLOW}!${NC} Left alone: %q changed while it was being removed; it is kept at %q\n" "$link" "$KEPT" ;;
-            3) printf "  ${YELLOW}!${NC} Left alone: %q; no directory could be made beside it to remove it safely\n" "$link" ;;
+            3) printf "  ${YELLOW}!${NC} Left alone: %q; it could not be moved aside to remove it safely\n" "$link" ;;
             *) if [ -L "$link" ]; then
                    echo -e "  ${YELLOW}!${NC} Left alone: $link -> $(readlink "$link") is not a link AEC wrote"
                fi ;;
