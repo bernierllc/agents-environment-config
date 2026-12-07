@@ -170,13 +170,13 @@ def test_wire_wires_nothing_for_a_user_scope_manifest(catalog):
     assert not (catalog / ".claude" / "settings.json").exists()
 
 
-def test_refresh_state_write_failure_writes_no_config(catalog):
+def test_refresh_state_write_failure_is_finished_by_a_rerun(catalog):
     from aec.lib import catalog_hooks
     from aec.lib.hooks import installer
+    from aec.lib.hooks.state import load_state
 
     catalog_hooks.wire(catalog, "skill", "my-skill", assume_yes=True)
     settings = catalog / ".claude" / "settings.json"
-    before = settings.read_text()
     skill = _skill(catalog, "1.1.0")
     (skill / "scripts" / "guard2.py").write_text("print('ok')\n")
     hooks = skill / "hooks.json"
@@ -185,7 +185,13 @@ def test_refresh_state_write_failure_writes_no_config(catalog):
     with patch.object(installer.hook_state, "save_state", side_effect=OSError("read-only")):
         [line] = catalog_hooks.refresh(catalog)
     assert "not refreshed" in line
-    assert settings.read_text() == before
+
+    [done] = catalog_hooks.refresh(catalog)  # the re-run converges
+    assert "not refreshed" not in done
+    entries = json.loads(settings.read_text())["hooks"]["PreToolUse"]
+    assert len(entries) == 1 and "guard2.py" in json.dumps(entries)
+    assert "guard.py" not in settings.read_text()
+    assert load_state(catalog, "skill", "my-skill").item_version == "1.1.0"
 
 
 def test_refresh_isolates_one_items_failure(catalog):

@@ -451,6 +451,15 @@ def test_rerun_of_global_uninstall_with_repos_all_resumes_after_a_partial_failur
     assert get_installed(load_manifest(mp), str(repo), "skills") == {}
 
 
+def _repo_install(repo: Path, home: Path, tmp_path: Path) -> None:
+    dst = repo / ".claude" / "skills" / NAME
+    _install_single_item(
+        item_type="skill", plural="skills", name=NAME, src=_make_skill(tmp_path / "r", scope="repo"),
+        dst=dst, target_dir=dst.parent, scope_key=str(repo),
+        manifest_file=home / "manifest.json", item_info={"version": "1.0.0"}, yes=True,
+    )
+
+
 def test_a_repo_install_never_writes_through_a_settings_symlink_to_user_settings(home, tmp_path):
     user_settings = home / ".claude" / "settings.json"
     user_settings.write_text(json.dumps({"theme": "dark"}))
@@ -458,16 +467,102 @@ def test_a_repo_install_never_writes_through_a_settings_symlink_to_user_settings
     repo = tmp_path / "repo"
     (repo / ".claude" / "skills").mkdir(parents=True)
     (repo / ".claude" / "settings.json").symlink_to(user_settings)
-    dst = repo / ".claude" / "skills" / NAME
-    _install_single_item(
-        item_type="skill", plural="skills", name=NAME, src=_make_skill(tmp_path / "r", scope="repo"),
-        dst=dst, target_dir=dst.parent, scope_key=str(repo),
-        manifest_file=home / "manifest.json", item_info={"version": "1.0.0"}, yes=True,
-    )
+    with pytest.raises(ValueError, match="symlink"):
+        _repo_install(repo, home, tmp_path)
     assert user_settings.read_text() == before
-    repo_settings = repo / ".claude" / "settings.json"
-    assert not repo_settings.is_symlink()
-    assert "SessionStart" in json.loads(repo_settings.read_text())["hooks"]
+    assert (repo / ".claude" / "settings.json").is_symlink()  # refused, left as it was
+    assert not list((repo / ".aec").glob("installed-hooks/*.json"))
+
+
+def test_a_repo_install_never_writes_through_a_symlinked_agent_directory(home, tmp_path):
+    user_gemini = home / ".gemini"
+    user_gemini.mkdir()
+    (user_gemini / "settings.json").write_text(json.dumps({"theme": "dark"}))
+    before = (user_gemini / "settings.json").read_text()
+    repo = tmp_path / "repo"
+    (repo / ".claude" / "skills").mkdir(parents=True)
+    (repo / ".gemini").symlink_to(user_gemini, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        _repo_install(repo, home, tmp_path)
+    assert (user_gemini / "settings.json").read_text() == before
+    assert not (repo / ".claude" / "settings.json").exists()  # checked before any write
+
+
+def _fail_gemini_install(src: Path, home: Path) -> Path:
+    gemini = home / ".gemini"
+    gemini.mkdir()
+    (gemini / "settings.json").write_text("{}")
+    gemini.chmod(0o555)  # the atomic replace cannot create its tmp file
+    try:
+        with pytest.raises(OSError):
+            _install(src, home)
+    finally:
+        gemini.chmod(0o755)
+    return gemini
+
+
+def test_state_records_only_what_was_written(home, tmp_path):
+    gemini = _fail_gemini_install(_make_skill(tmp_path / "src"), home)
+    assert {h["agent"] for h in load_state(home, "skill", NAME).hooks_installed} == {"claude"}
+    # The user later creates what AEC never wrote: uninstall leaves it alone.
+    (gemini / "settings.json").write_text(json.dumps({"hooks": {"SessionStart": []}}))
+    run_uninstall("skill", NAME, global_flag=True, yes=True)
+    assert json.loads((gemini / "settings.json").read_text()) == {"hooks": {"SessionStart": []}}
+    assert _commands(home) == []
+
+
+def test_verify_does_not_flag_a_retired_hook_after_a_partial_upgrade(home, tmp_path):
+    (home / ".gemini").mkdir()
+    dst = _install(_make_skill(tmp_path / "src"), home)
+    hooks = json.loads((dst / "hooks.json").read_text())
+    hooks["hooks"][0]["command"] += " --changed"
+    (dst / "hooks.json").write_text(json.dumps(hooks))
+    (home / ".gemini").chmod(0o555)
+    try:
+        (result,) = repair_repo(home)
+        assert not result.repaired  # Gemini could not be written
+        statuses = verify_repo(home)
+    finally:
+        (home / ".gemini").chmod(0o755)
+    assert Drift.MISSING not in {s.status for s in statuses}
+    assert {s.agent for s in statuses if s.status is Drift.OK} == {"claude"}
+    (result,) = repair_repo(home)
+    assert result.repaired, result.detail
+    assert all(s.status is Drift.OK for s in verify_repo(home))
+
+
+def test_two_agents_settings_resolving_to_one_file_are_merged_into_one_write(home, tmp_path):
+    shared = tmp_path / "dotfiles" / "settings.json"
+    shared.parent.mkdir()
+    shared.write_text("{}")
+    (home / ".claude" / "settings.json").symlink_to(shared)
+    (home / ".gemini").mkdir()
+    (home / ".gemini" / "settings.json").symlink_to(shared)
+    src = _make_skill(tmp_path / "src", extra={"hooks": [{
+        "id": "trim", "event": "on_file_edit",
+        "command": f"aec run-script {NAME} trim.py", "description": "d"}]})
+    _install(src, home)
+    hooks = json.loads(shared.read_text())["hooks"]
+    assert "PostToolUse" in hooks and "AfterTool" in hooks
+    assert all(s.status is Drift.OK for s in verify_repo(home))
+    before = shared.read_text()
+    (result,) = repair_repo(home)
+    assert not result.repaired and shared.read_text() == before  # nothing to repair
+    run_uninstall("skill", NAME, global_flag=True, yes=True)
+    assert "hooks" not in json.loads(shared.read_text())
+
+
+def test_repair_never_recreates_an_agent_directory_the_user_removed(home, tmp_path):
+    import shutil
+    (home / ".gemini").mkdir()
+    _install(_make_skill(tmp_path / "src"), home)
+    assert {h["agent"] for h in load_state(home, "skill", NAME).hooks_installed} == {"claude", "gemini"}
+    shutil.rmtree(home / ".gemini")
+    (result,) = repair_repo(home)
+    assert result.repaired, result.detail
+    assert not (home / ".gemini").exists()
+    assert {h["agent"] for h in load_state(home, "skill", NAME).hooks_installed} == {"claude"}
+    assert all(s.status is Drift.OK for s in verify_repo(home))
 
 
 def test_verify_flags_hooks_whose_manifest_scope_changed(home, tmp_path):

@@ -127,3 +127,36 @@ Raw per-agent overrides do not support placeholders.
 
 `when` remains detection, not a list of paths to manufacture. Do not declare source
 folders such as `src/app` as resources. Unmet conditions are reported visibly.
+
+## Declaring a user-scope hook
+
+A hook that must run in every session of a user, not in one repo, sets
+`"scope": "user"` at the top of the item's `hooks.json`. `aec install skill <name> -g`
+(or an org item that names the skill) wires it into `~/.claude/settings.json`, and into
+`~/.gemini/settings.json` and `~/.cursor/hooks.json` only when that agent's directory
+already exists; aec never creates an agent's directory in a home. `aec uninstall skill
+<name> -g` removes it, and `aec hooks verify [--repair]` checks it.
+
+```json
+{
+  "version": "1.0.0",
+  "scope": "user",
+  "hooks": [{
+    "id": "trim-plugin-hook",
+    "event": "session_start",
+    "command": "aec run-script my-skill trim.py",
+    "description": "Trim a plugin's SessionStart hook from the per-user plugin cache"
+  }]
+}
+```
+
+A user-scope manifest may not use `when`, `directories` or git hooks, because all three
+are relative to a repository; validation rejects them. The command is rendered as an
+absolute script path guarded by `if [ -f ... ]`, so a missing script leaves the hook
+dormant instead of failing. A repo-scope install of a user-scope skill wires nothing and
+says to use `-g`.
+
+State records what was written to each settings file, after each write. If a write fails
+part-way, re-run the same command, or `aec hooks verify --repair`, to finish. A user-scope
+settings file that is a symlink (dotfiles) is followed and keeps its link; repo-scope
+installs refuse any symlinked settings file or agent directory.

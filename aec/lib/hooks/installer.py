@@ -8,12 +8,14 @@ I/O so they can be tested in isolation — this file grows across Tasks 9a-9g.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 from pathlib import Path
 from typing import Dict, List, Sequence
 
 from ..atomic_write import atomic_write_json
+from ..confine import escapes
 from ..console import Console
 from . import git_blocks, state as hook_state
 from .fingerprint import fingerprint_hook
@@ -386,31 +388,52 @@ def _record(entry: dict, agent: str, item_version: str, updated: dict) -> dict:
     }
 
 
-def _plan_settings(
-    repo_root: Path, agent: str, entries: List[dict], retire: List[dict],
+def _settings_target(root: Path, agent: str, user_scope: bool) -> Path:
+    """The settings file `agent`'s hooks are written to.
+
+    Repo scope refuses a symlink anywhere on the way (`aec.lib.confine`), so a
+    linked file or directory can never carry a repo hook into a shared location.
+    User scope follows links (a dotfiles-managed settings.json) because the
+    caller says so; `atomic_write_json(follow_symlinks=True)` keeps the link.
+    """
+    path = root / _SETTINGS_REL[agent]
+    if not user_scope:
+        problems = escapes(root, [path])
+        if problems:
+            raise ValueError(
+                "refusing to write hooks through a symlink: " + "; ".join(problems))
+    return path
+
+
+def _plan_file(
+    path: Path, per_agent: Dict[str, List[dict]], retire: List[dict],
     created: set, item_version: str,
 ):
-    """The final config of one agent file, computed in memory with no write.
+    """The final config of one settings file, computed in memory with no write.
 
-    Retires `retire` (recorded entries no longer wanted), merges `entries`, and
+    Several agents can resolve to one file (linked settings), so every agent that
+    maps to `path` is merged into the one config and written once. Retires
+    `retire` (recorded entries no longer wanted), merges each agent's entries, and
     drops only the empty event lists this item created (`created` holds
-    "<agent>/<event>"). Returns (path, config, records, created').
+    "<agent>/<event>"). Returns (config, records, created').
     """
-    path = repo_root / _SETTINGS_REL[agent]
     config = _read_config(path)
     for r in retire:
         config = _remove_from_claude(config, _event_of(r), r["content_fingerprint"])
-    present = config.get("hooks", {})
-    created = set(created) | {
-        f"{agent}/{e['event_key']}" for e in entries if e["event_key"] not in present
-    }
-    config = _MERGE[agent](config, entries)
-    mine = {c.split("/", 1)[1] for c in created if c.startswith(f"{agent}/")}
+    created = set(created)
+    for agent, entries in per_agent.items():
+        present = config.get("hooks", {})
+        created |= {f"{agent}/{e['event_key']}" for e in entries
+                    if e["event_key"] not in present}
+        config = _MERGE[agent](config, entries)
+    mine = {c.split("/", 1)[1] for c in created if c.split("/", 1)[0] in per_agent}
     _prune_empty_events(config, mine)
-    records = [_record(e, agent, item_version, config) for e in entries]
+    records = [_record(e, agent, item_version, config)
+               for agent, entries in per_agent.items() for e in entries]
     still = {c for c in created
-             if c.split("/", 1)[0] != agent or c.split("/", 1)[1] in config.get("hooks", {})}
-    return path, config, records, still
+             if c.split("/", 1)[0] not in per_agent
+             or c.split("/", 1)[1] in config.get("hooks", {})}
+    return config, records, still
 
 
 def install_item_hooks(
@@ -425,11 +448,12 @@ def install_item_hooks(
     configure: bool = False,
     assume_yes: bool = False,
 ) -> None:
-    """End-to-end install: load → validate → translate → record state → write.
+    """End-to-end install: load → validate → translate → write, recording as it goes.
 
-    State goes first: it lists everything the writes below may leave behind, so
-    a write that fails part-way leaves hooks the record still covers. Re-running
-    the install, `verify --repair` or an uninstall converges from there.
+    The state records what was written, never what was intended: it is saved after
+    each file is written, so a write that fails part-way leaves a record that
+    covers exactly the hooks that are live. Uninstall, verify and repair act on
+    that record only; re-running the install finishes the rest.
     """
     hooks_json = item_dir / "hooks.json"
     if not hooks_json.exists():
@@ -517,54 +541,67 @@ def install_item_hooks(
               and (h["agent"], _event_of(h), h["content_fingerprint"]) not in co_owned
               and (h["agent"], _event_of(h), h["content_fingerprint"]) not in keep]
     by_agent = dict(rendered)
-    created = set(st.created_event_lists)
-    plans = []
-    records: List[dict] = []
+
+    # One write per resolved file. Retirement only edits a file that exists: it
+    # never creates a settings file or an agent directory the user removed.
+    groups: Dict[str, dict] = {}
     for agent in _SETTINGS_REL:
-        if agent not in by_agent and not any(h["agent"] == agent for h in retire):
+        agent_retire = [h for h in retire if h["agent"] == agent]
+        if agent not in by_agent and not agent_retire:
             continue
-        path, config, recs, created = _plan_settings(
-            repo_root, agent, by_agent.get(agent, []),
-            [h for h in retire if h["agent"] == agent], created, item_version)
-        plans.append((path, config))
-        records += recs
-    git_entries = by_agent.get("git", [])
-    for entry in git_entries:
-        command = entry["payload"]["command"]
-        records.append({
-            "hook_id": entry["source_hook_id"],
-            "agent": "git",
-            "target_json_pointer": f"/git/{entry['event_key']}/{entry['source_hook_id']}",
-            "content_fingerprint": fingerprint_hook(
-                {"command": command, "hook_name": entry["event_key"]}),
-            "version": item_version,
-        })
+        target = _settings_target(repo_root, agent, user_scope)
+        key = os.path.realpath(target) if user_scope else str(target)
+        group = groups.setdefault(key, {"path": target, "agents": {}, "retire": []})
+        group["agents"][agent] = by_agent.get(agent, [])
+        group["retire"] += agent_retire
 
     st.agents_targeted = list(agents)
     st.hooks_skipped = skipped
     st.source_scope = "user" if user_scope else "repo"
     if allow_custom_check:
         st.allow_custom_check = True
-    st.created_event_lists = sorted(created | set(st.created_event_lists))
-    # Superset first: the old records stay until their retraction is written.
-    # The version and file hash stay old too, so an interrupted install still
-    # reads as out of date and the next run redoes it.
-    st.hooks_installed = prior + [r for r in records if r not in prior]
-    hook_state.save_state(repo_root, st)
+    records: List[dict] = list(prior)
+    created = set(st.created_event_lists)
 
-    for path, config in plans:
-        atomic_write_json(path, config, follow_symlinks=user_scope)
-    for h in prior:
-        if h["agent"] == "git":
-            _remove_git(repo_root, _event_of(h), h, item_type, item_key)
-    if git_entries:
-        _write_git(repo_root, git_entries, item_type, item_key, item_version)
+    def checkpoint() -> None:
+        # The version and file hash stay old until the end, so an interrupted
+        # install still reads as out of date and the next run redoes it.
+        st.hooks_installed = records
+        st.created_event_lists = sorted(created)
+        hook_state.save_state(repo_root, st)
+
+    for group in groups.values():
+        agents_here = set(group["agents"])
+        if not any(group["agents"].values()) and not group["path"].exists():
+            records[:] = [r for r in records if r["agent"] not in agents_here]
+            created -= {c for c in created if c.split("/", 1)[0] in agents_here}
+            checkpoint()
+            continue
+        config, recs, created = _plan_file(
+            group["path"], group["agents"], group["retire"], created, item_version)
+        atomic_write_json(group["path"], config, follow_symlinks=user_scope)
+        records[:] = [r for r in records if r["agent"] not in agents_here] + recs
+        checkpoint()
+
+    for h in [h for h in records if h["agent"] == "git"]:
+        _remove_git(repo_root, _event_of(h), h, item_type, item_key)
+        records.remove(h)
+        checkpoint()
+    for entry in by_agent.get("git", []):
+        _write_git(repo_root, [entry], item_type, item_key, item_version)
+        records.append({
+            "hook_id": entry["source_hook_id"],
+            "agent": "git",
+            "target_json_pointer": f"/git/{entry['event_key']}/{entry['source_hook_id']}",
+            "content_fingerprint": fingerprint_hook(
+                {"command": entry["payload"]["command"], "hook_name": entry["event_key"]}),
+            "version": item_version,
+        })
+        checkpoint()
 
     st.item_version = item_version
     st.hooks_file_hash = fingerprint_hook(json.loads(hooks_json.read_text()))
-    st.hooks_installed = records
-    st.created_event_lists = sorted(created)
-    hook_state.save_state(repo_root, st)
+    checkpoint()
 
 
 def remove_item_hooks(
@@ -572,8 +609,8 @@ def remove_item_hooks(
 ) -> None:
     """Remove an item's hooks from all recorded agents, then drop state.
 
-    Idempotent over the recorded state: entries already gone are skipped, and
-    state is deleted last, so a failure part-way is finished by running it
+    Acts on what the state records as written. Idempotent: entries already gone
+    are skipped, a file that is gone is left gone, and state is deleted last, so a failure part-way is finished by running it
     again. Only empty event lists this item created are pruned.
     """
     st = hook_state.load_state(repo_root, item_type=item_type, item_key=item_key)
@@ -581,8 +618,10 @@ def remove_item_hooks(
     co_owned = _co_owned(repo_root, item_type, item_key)
     for agent in _SETTINGS_REL:
         recs = [h for h in st.hooks_installed if h["agent"] == agent]
-        path = repo_root / _SETTINGS_REL[agent]
-        if not recs or not path.exists():
+        if not recs:
+            continue
+        path = _settings_target(repo_root, agent, follow)
+        if not path.exists():
             continue
         config = _read_config(path)
         before = json.dumps(config)

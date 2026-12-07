@@ -40,37 +40,39 @@ user's home, and one new manifest field selects it.
 - Org: an org `skills` item that names the skill already installs it through `_install_single_item`; the global
   scope now wires its user-scope hooks, covered by an apply test against a temp HOME.
 
-## Failure model: state first, no rollback (design reset, round 3)
+## Failure model: record what was written, no rollback (design reset, rounds 3 and 4)
 
-Rounds 1 to 3 kept finding holes in snapshot/restore rollback (a restore that deletes a link target, a state
-write that fails after the settings were restored, empty lists pruned that the item never emptied). Rollback is
-removed. The model is: record intent, then act, and make every operation re-runnable over the record.
+Rounds 1 to 4 kept finding holes in rollback and in state that recorded intent. Rollback is removed and the state
+is written from what actually reached disk. The model: act, then record what was written, and make every operation
+re-runnable over the record.
 
-1. **State first.** `install_item_hooks` computes every agent file's final content in memory, saves the item's
-   state as a superset (old records plus the new ones, `created_event_lists`, the old version and file hash),
-   then writes each settings file, then saves the exact state with the new version. A write that fails part-way
-   raises and leaves the state covering whatever is live. The old version stays in the superset save, so the next
-   install, upgrade or refresh sees the item as out of date and redoes it.
-2. **Idempotent removal and repair.** `remove_item_hooks` works only from the recorded state: entries already
-   gone are skipped, it writes a file only when its content changes, and it deletes the state last. Re-running the
-   same uninstall, `aec hooks verify --repair` or install converges. There is no partial state to roll back.
-3. **Prune only what this item created.** State records `created_event_lists` (`<agent>/<event>`) for each event
-   list the install created. Only those are removed once empty. An empty list the user owns is never touched.
-4. **Migration order.** `migrate_item_to_global` places the global copy, wires its hooks (a failure raises and keeps
+1. **Written record.** `hooks_installed` and `created_event_lists` hold only what AEC wrote to a file. The install
+   computes each file's final content in memory, writes it, then saves the state for that file (checkpoint per
+   settings file, per git block). A write that fails leaves a record that covers exactly what is live. The item
+   version and file hash change last, so an interrupted install still reads as out of date and a re-run finishes it.
+   Intent is never recorded: an entry or event list AEC did not write is never removed by uninstall, verify or repair.
+2. **One write per resolved file.** Agents whose settings resolve to the same file (linked settings) are merged into
+   one config and written once, so a later agent cannot erase an earlier agent's entry.
+3. **Idempotent removal and repair.** `remove_item_hooks` works only from the record: entries already gone are
+   skipped, a file that is gone stays gone, and the state is deleted last.
+4. **Retirement never creates.** Retiring an agent's entries edits a file that exists. A missing settings file or
+   agent directory (user removed it) is not recreated; the agent's records are dropped.
+5. **Prune only what this item created.** `created_event_lists` (`<agent>/<event>`) names the lists the install
+   created; only those are removed once empty.
+6. **Migration order.** `migrate_item_to_global` places the global copy, wires its hooks (a failure raises and keeps
    the repo copies and records), removes each repo's hooks, copy and record, then records the global install.
-5. **Uninstall resumes.** `_purge_scope` removes a scope's hooks, files and record independently and idempotently.
-   `aec uninstall <type> <name> -g --yes --repos all` processes the selected repos even when the global files are
-   already gone, so the same command resumes after a partial failure.
-6. **Symlinks.** User scope follows a symlinked `settings.json` (dotfiles) and keeps the link
-   (`follow_symlinks=True`). Repo scope never does: a repo file linked to user settings is replaced by a real file
-   in the repo (`atomic_write_*` defaults to `follow_symlinks=False`).
+7. **Uninstall resumes.** `_purge_scope` is idempotent per scope; `--repos all` runs even when the global files are
+   already gone.
+8. **Symlinks.** User scope follows a symlinked settings file by explicit parameter
+   (`follow_symlinks=True`) and keeps the link. Repo scope runs `aec.lib.confine.escapes` on every settings target
+   before any write and refuses a symlink on the path (file or parent directory).
 
 ## Steps
 
 1. Schema, validator, dormant count (tests).
 2. Installer and renderer user-scope branch, state `source_scope` (tests against a temp HOME).
 3. Install, uninstall, verify and repair wiring (tests).
-4. Org apply test, docs (README/hook authoring doc), PR into `staging`.
+4. Org apply test, docs (user-scope example and restrictions in `docs/contributors/adding-hook-support.md`), PR into `staging`.
 
 ## Out of scope
 
