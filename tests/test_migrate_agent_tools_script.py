@@ -36,13 +36,13 @@ def _bash_q(path: Path, env: dict) -> str:
 
 def _kept_entry(rolled, slot: Path, env: dict, line) -> Path:
     """The one entry rollback kept aside beside the slot. `line(kept)` builds the stdout line rollback must print for
-    it, given the aside path as `printf %q` prints it under the script's env. It must end a line of stdout (a y/N
-    prompt read without a tty leaves no newline, so the line can start with it), and every path in it sits between
-    fixed text, so a path that only starts with the expected one (now.bak for now) fails."""
+    it, given the aside path as `printf %q` prints it under the script's env. It must be a whole line of stdout, so a
+    path that only starts with the expected one (now.bak for now) fails, and so does a message joined onto the line
+    before it."""
     kept = _aside_entries(slot)
     assert len(kept) == 1, (kept, rolled.stdout)
     expected = line(_bash_q(kept[0], env))
-    assert any(out.endswith(expected) for out in rolled.stdout.splitlines()), (expected, rolled.stdout)
+    assert expected in rolled.stdout.splitlines(), (expected, rolled.stdout)
     return kept[0]
 
 
@@ -383,7 +383,8 @@ def test_rollback_keeps_an_entry_swapped_in_after_the_last_check(tmp_path: Path)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
-    kept = _kept_entry(rolled, slot, env, lambda k: (
+    kept = _kept_entry(rolled, slot, env, lambda k: (  # the y/N prompt ends without a newline when stdin is not a tty
+        "      Replace it with the backed-up link? (y/N): "
         f"  \x1b[1;33m!\x1b[0m Left alone: {_bash_q(slot, env)} changed while waiting; it is kept at {k}; not restored"))
     assert kept.read_text() == "mine\n"
 
