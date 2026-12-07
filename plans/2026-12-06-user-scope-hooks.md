@@ -62,6 +62,16 @@ not a changed requirement.
    using the `settings_file` each record names); nothing is written or cleaned through a link, and the user
    points it back. Known limit: a legacy (pre-marker) group that holds a user's own sibling command is not
    removed, because legacy entries are matched as whole groups.
+1a. **Recovery contract (round 8, option c).** Crash recovery is "re-run install", which is idempotent because
+   ownership is the marker. The state record is never trusted to be complete. When a record is missing, has no
+   completion version, or its saved version or manifest hash differs from the source today, verify reports STALE
+   (never OK) and repair re-runs the install. Uninstall and reinstall act only on marker-identified entries inside
+   the settings file the path resolves to now. For a settings path that is a symlink whose recorded target is moved
+   or was never saved (an install that wrote through it and failed before its first record), install, uninstall
+   and verify refuse and write nothing; the message says how to finish by hand. No new persistence points are
+   added. A command that cannot take a trailing ` # aec:<key>` without changing what it does (it ends in a
+   backslash) is unmarkable like the other forms and is refused at validation, as are empty `hooks` groups and
+   non-object entries.
 2. **State is a map, not a proof.** State names the agents and files to look in (saved before the first write), keeps
    the per-hook records that drift compares, and lists the event lists the install created. It is saved after each file
    is written; the item version and file hash change last, so an interrupted install reads as out of date (verify

@@ -68,16 +68,29 @@ def _check_override_mirror(ov: AgentOverride) -> bool:
     return False
 
 
+def _ends_in_backslash(command: str) -> bool:
+    """A trailing backslash (line continuation or escaped space) swallows the
+    ` # aec:<key>` comment aec appends, so the marker would change the command."""
+    return bool(re.search(r"\\[ \t]*$", command))
+
+
 def _unmarkable(payload: dict) -> str:
     """Why an override's hook cannot carry the marker, or "" if it can."""
-    leaves = payload["hooks"] if isinstance(payload.get("hooks"), list) else [payload]
+    if isinstance(payload.get("hooks"), list):
+        if not payload["hooks"]:
+            return "its `hooks` list is empty, so there is no command to mark"
+        leaves = payload["hooks"]
+    else:
+        leaves = [payload]
     for leaf in leaves:
         if not isinstance(leaf, dict):
-            continue
+            return "it has an entry in `hooks` that is not an object"
         if "args" in leaf:
             return "it uses exec form (`args`)"
         if not (isinstance(leaf.get("command"), str) and leaf["command"].strip()):
             return "it has no `command` (a prompt or other non-command hook)"
+        if _ends_in_backslash(leaf["command"]):
+            return "its command ends in a backslash, which would swallow the marker comment"
     return ""
 
 
@@ -218,6 +231,14 @@ def validate_hooks_file(
                     ),
                     hook_id=ov.id or "",
                 ))
+
+    for h in hf.hooks:
+        if _ends_in_backslash(h.command or ""):
+            errors.append(ValidationError(
+                message=(f"hook {h.id!r} is not supported: its command ends in a backslash, "
+                         "which would swallow aec's ownership marker comment."),
+                hook_id=h.id,
+            ))
 
     # Rule 8: script existence is NOT checked here (deferred to install time)
 

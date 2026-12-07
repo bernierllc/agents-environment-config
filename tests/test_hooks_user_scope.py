@@ -960,3 +960,90 @@ def test_a_git_block_is_removed_when_the_state_save_after_its_write_failed(tmp_p
     assert "exit 1" in hook_file.read_text()
     remove_item_hooks(item_type="skill", item_key=NAME, repo_root=repo)
     assert not hook_file.exists() or "exit 1" not in hook_file.read_text()
+
+
+def _run_sh(command: str) -> str:
+    import subprocess
+    return subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=True).stdout
+
+
+def test_marking_keeps_what_an_ordinary_command_prints_and_refuses_one_ending_in_a_backslash(home, tmp_path):
+    ordinary = "printf '%s\\n' foo"
+    src = _override_skill(tmp_path / "ok", [{"event": "PreToolUse", "matcher": "Edit",
+                                             "hooks": [{"type": "command", "command": ordinary}]}])
+    _wire(src, home, agents=["claude"])
+    (group,) = _pre_tool_groups(home)
+    marked = group["hooks"][0]["command"]
+    assert marked.endswith(f"# aec:skill.{NAME}")
+    assert _run_sh(marked) == _run_sh(ordinary) == "foo\n"
+
+    # Appended to this, the marker would print `foo #` and `aec:...` on another line.
+    assert _run_sh("printf '%s\\n' foo\\ # aec:x") != "foo\n"
+    for scope in ("user", "repo"):
+        bad = _override_skill(tmp_path / f"bad-{scope}", [{"id": "tail", "event": "PreToolUse",
+                              "matcher": "Edit", "hooks": [{"type": "command",
+                              "command": "printf '%s\\n' foo\\"}]}], scope=scope)
+        root = home if scope == "user" else tmp_path / "repo"
+        root.mkdir(exist_ok=True)
+        with pytest.raises(ValueError) as e:
+            install_item_hooks(item_type="skill", item_key=NAME, item_version="1.0.0",
+                               item_dir=bad, repo_root=root, agents=["claude"])
+        assert NAME in str(e.value) and "tail" in str(e.value) and "backslash" in str(e.value)
+
+
+def test_a_generic_hook_ending_in_a_backslash_is_refused(home, tmp_path):
+    src = _make_skill(tmp_path / "g", extra={"hooks": [
+        {"id": "gen", "event": "session_start", "command": "echo hi \\", "description": "d"}]})
+    with pytest.raises(ValueError, match="backslash"):
+        _wire(src, home, agents=["claude"])
+
+
+@pytest.mark.parametrize("claude, reason", [
+    ([{"id": "empty", "event": "PreToolUse", "matcher": "Edit", "hooks": []}], "list is empty"),
+    ([{"id": "leaf", "event": "PreToolUse", "matcher": "Edit", "hooks": ["echo hi"]}], "not an object"),
+])
+def test_an_empty_group_and_a_non_object_leaf_are_refused_naming_the_skill(home, tmp_path, claude, reason):
+    src = _override_skill(tmp_path / "s", claude)
+    with pytest.raises(ValueError) as e:
+        _wire(src, home, agents=["claude"])
+    assert NAME in str(e.value) and reason in str(e.value)
+    assert not (home / ".claude" / "settings.json").exists()  # nothing written
+
+
+def test_verify_reports_an_interrupted_upgrade_as_stale_and_repair_finishes_it(home, tmp_path):
+    dst = _install(_make_skill(tmp_path / "src"), home)
+    assert all(s.status is Drift.OK for s in verify_repo(home))
+    data = json.loads((dst / "hooks.json").read_text())
+    data["version"] = "2.0.0"  # same rendered hooks, new version and manifest hash
+    (dst / "hooks.json").write_text(json.dumps(data))
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(3)):
+        with pytest.raises(OSError):
+            install_item_hooks(item_type="skill", item_key=NAME, item_version="2.0.0",
+                               item_dir=dst, repo_root=home, agents=["claude"])
+    assert any(s.status is Drift.STALE for s in verify_repo(home))  # never "OK"
+    assert any(r.repaired for r in repair_repo(home))
+    assert all(s.status is Drift.OK for s in verify_repo(home))
+
+
+def test_a_link_with_no_recorded_target_is_refused_by_install_uninstall_and_verify(home, tmp_path):
+    original = tmp_path / "d1" / "settings.json"
+    original.parent.mkdir()
+    original.write_text("{}")
+    link = home / ".claude" / "settings.json"
+    link.symlink_to(original)
+    src = _make_skill(tmp_path / "src")
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(2)):
+        with pytest.raises(OSError):
+            _wire(src, home, agents=["claude"])  # wrote through the link, record never saved
+    other = tmp_path / "d2" / "settings.json"
+    other.parent.mkdir()
+    other.write_text("{}")
+    link.unlink()
+    link.symlink_to(other)
+    before = (original.read_text(), other.read_text())
+    for call in (lambda: _wire(src, home, agents=["claude"]),
+                 lambda: remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home),
+                 lambda: verify_repo(home)):
+        with pytest.raises(ValueError, match="did not record where"):
+            call()
+    assert (original.read_text(), other.read_text()) == before

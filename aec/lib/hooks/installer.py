@@ -491,9 +491,18 @@ def _retire_from(config: dict, marker: str, recorded: set, co_owned: set, keep: 
         hooks[event] = out
 
 
-def refuse_retargeted_links(root: Path, hooks: List[dict]) -> None:
-    """Refuse when a settings link points somewhere else than where the hooks were
-    written. Nothing is cleaned through the new target and nothing is written."""
+def refuse_retargeted_links(root: Path, st) -> None:
+    """Refuse to touch a settings link whose earlier target is moved or unknown.
+
+    Moved: the record names a file the link no longer resolves to. Unknown: the
+    install did not finish (no completion version) or a record names no file, so
+    where it wrote through the link was never saved. Either way nothing is cleaned
+    or written through the link; a plain file cannot move, so it is always allowed.
+    Recovery for those is the marker, read in the file the path resolves to today.
+    """
+    hooks = st.hooks_installed
+    incomplete = not st.item_version or any(
+        not h.get("settings_file") for h in hooks if h["agent"] != "git")
     for agent in _SETTINGS_REL:
         wrote = {h["settings_file"] for h in hooks
                  if h["agent"] == agent and h.get("settings_file")}
@@ -503,6 +512,13 @@ def refuse_retargeted_links(root: Path, hooks: List[dict]) -> None:
                 f"{agent} settings link moved: the hooks were written to "
                 f"{', '.join(sorted(wrote))} and the link now points to {now}. "
                 f"Point it back to the recorded file, then re-run.")
+        if (incomplete and agent in st.agents_targeted and not wrote
+                and os.path.islink(root / _SETTINGS_REL[agent])):
+            raise ValueError(
+                f"{agent} settings is a link ({root / _SETTINGS_REL[agent]}) and aec did not "
+                f"record where an earlier, unfinished install wrote through it. Nothing was "
+                f"changed. Remove the '# aec:' entries it left in the file the link points "
+                f"to, then delete this item's state and re-install.")
 
 
 def _record(entry: dict, agent: str, item_version: str, updated: dict, rpath: str) -> dict:
@@ -625,7 +641,7 @@ def install_item_hooks(
                   or (a in ("gemini", "cursor") and (repo_root / _AGENT_CONFIG_DIR[a]).is_dir())]
 
     st = hook_state.load_state(repo_root, item_type=item_type, item_key=item_key)
-    refuse_retargeted_links(repo_root, st.hooks_installed)
+    refuse_retargeted_links(repo_root, st)
     allow_custom_check = allow_custom_check or st.allow_custom_check
     if (configure or hf.directories) and not user_scope:
         from .setup import configure_install
@@ -776,7 +792,7 @@ def remove_item_hooks(
     """
     st = hook_state.load_state(repo_root, item_type=item_type, item_key=item_key)
     follow = st.source_scope == "user"
-    refuse_retargeted_links(repo_root, st.hooks_installed)
+    refuse_retargeted_links(repo_root, st)
     marker = item_marker(item_type, item_key)
     co_owned = _co_owned(repo_root, item_type, item_key)
     for agent in _SETTINGS_REL:

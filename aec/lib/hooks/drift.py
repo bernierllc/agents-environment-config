@@ -237,13 +237,31 @@ def _scope_changed(repo_root: Path, item_type: str, item_key: str) -> bool:
     return (declared.scope == "user") != (state.source_scope == "user")
 
 
+def _record_outdated(repo_root: Path, item_type: str, item_key: str, st) -> bool:
+    """True if the saved completion version or manifest hash differs from the source."""
+    src = _item_source_dir(repo_root, item_type, item_key)
+    if src is None or not (src / "hooks.json").exists():
+        return False
+    try:
+        raw = json.loads((src / "hooks.json").read_text())
+        return (st.item_version != load_hooks_file(src / "hooks.json").version
+                or st.hooks_file_hash != fingerprint_hook(raw))
+    except (OSError, ValueError) as exc:
+        # A source verify cannot read is not proof the record is stale; _rendered has no opinion either.
+        from ..console import Console
+        Console.warning(f"{item_type}:{item_key}: cannot compare record to source: {exc}")
+        return False
+
+
 def verify_repo(repo_root: Path) -> List[HookStatus]:
     """Classify every recorded hook across every installed item in a repo."""
     statuses: List[HookStatus] = []
     for item_type, item_key in list_installed_items(repo_root):
         st = load_state(repo_root, item_type, item_key)
-        refuse_retargeted_links(repo_root, st.hooks_installed)
-        if not st.item_version:
+        refuse_retargeted_links(repo_root, st)
+        first = len(statuses)
+        unfinished = not st.item_version
+        if unfinished:
             # The last install never finished its final checkpoint; repair re-runs it.
             statuses.append(HookStatus(
                 item_type=item_type, item_key=item_key, hook_id="", agent="",
@@ -278,6 +296,14 @@ def verify_repo(repo_root: Path) -> List[HookStatus]:
                         hook_id=hook_id, agent=agent, status=Drift.MISSING,
                         recorded_pointer="",
                     ))
+        if (not unfinished and all(s.status is Drift.OK for s in statuses[first:])
+                and _record_outdated(repo_root, item_type, item_key, st)):
+            # Every hook reads OK, yet the saved version or manifest hash differs from the
+            # source today (an upgrade whose final save failed): the record is not trusted
+            # to be complete, so the item is STALE, never OK. Repair re-runs the install.
+            statuses.append(HookStatus(
+                item_type=item_type, item_key=item_key, hook_id="", agent="",
+                status=Drift.STALE, recorded_pointer=""))
     return statuses
 
 

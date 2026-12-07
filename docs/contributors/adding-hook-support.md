@@ -170,5 +170,9 @@ the link points now; point it back, then re-run.
 
 Prompt hooks (no `command`) and exec-form hooks (`args`) are not supported for Claude, Gemini or
 Cursor, at user or repo scope: they cannot carry the ownership marker, so validation fails with an
-error naming the skill, the hook and the reason. Use a shell `command`. Support is tracked as step 6 of
+error naming the skill, the hook and the reason. Use a shell `command`. A command that ends in a
+backslash, an empty `hooks` group and a non-object entry in `hooks` are refused the same way. If an
+install was interrupted, `aec hooks verify` reports it STALE and `--repair` (or re-running the install)
+finishes it; for a symlinked settings file whose earlier target aec never recorded, aec refuses and
+tells you how to clean up by hand. Support is tracked as step 6 of
 `plans/2026-12-06-user-scope-hooks.md`.

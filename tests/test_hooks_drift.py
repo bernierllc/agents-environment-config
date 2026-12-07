@@ -649,7 +649,9 @@ class TestUnguardedScriptCommands:
         data["hooks"][0]["when"] = {"custom_check": "touch ran"}
         hooks_json.write_text(json.dumps(data))
 
-        assert [s.status for s in verify_repo(repo_root)] == [Drift.OK]
+        # The manifest changed since the install, so the record is outdated (STALE);
+        # verify still never runs the check.
+        assert [s.status for s in verify_repo(repo_root)] == [Drift.OK, Drift.STALE]
         assert not (repo_root / "ran").exists()
 
         # Its file predicates still count.
@@ -801,7 +803,12 @@ class TestUnguardedScriptCommands:
                     {"hooks": [dict(wrong_field, command="true",
                                     when={"repo_has": [42]})]}):
             hooks_json.write_text(json.dumps({"version": "1.0.0", **bad}))
-            assert [s.status for s in verify_repo(repo_root)] == [Drift.OK]
+            # A source verify cannot read has no opinion (OK); one it can read but whose
+            # manifest differs from the recorded hash is STALE.
+            readable = bad == {"hooks": [dict(wrong_field, command="true",
+                                              when={"repo_has": [42]})]}
+            assert [s.status for s in verify_repo(repo_root)] == (
+                [Drift.OK, Drift.STALE] if readable else [Drift.OK])
 
     def test_command_containing_the_end_marker_is_read_whole(self, tmp_path):
         from aec.lib.hooks.drift import Drift, repair_repo, verify_repo
