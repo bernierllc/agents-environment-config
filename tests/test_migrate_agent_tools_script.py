@@ -24,7 +24,12 @@ def _run(home: Path, answer: str = "y\n") -> subprocess.CompletedProcess:
 def _aside_entries(slot: Path) -> list:
     """Entries moved aside beside the slot. glob.glob, not Path.glob: before Python 3.13 Path.glob drops a dangling
     symlink (it tests exists(), not lexists()), and a kept link usually points at a target that is gone."""
-    return [Path(p) for p in glob.glob(str(slot.parent / ".aec-aside.*" / "entry"))]
+    return [Path(p) for p in glob.glob(glob.escape(str(slot.parent)) + "/.aec-aside.*/entry")]
+
+
+def _bash_q(path: Path) -> str:
+    """A path as the scripts print it (printf %q), so a temp dir with glob or shell characters still matches."""
+    return subprocess.run(["bash", "-c", 'printf %q "$1"', "_", str(path)], capture_output=True, text=True, check=True).stdout
 
 
 def _home(tmp_path: Path) -> Path:
@@ -422,7 +427,7 @@ def test_rollback_names_the_error_when_a_link_cannot_be_made(tmp_path: Path):
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "File exists" in rolled.stdout, rolled.stdout
-    assert "could not be put back" in rolled.stdout and "kept at" in rolled.stdout and str(tmp_path / "now") in rolled.stdout
+    assert "could not be put back" in rolled.stdout and "kept at" in rolled.stdout and _bash_q(tmp_path / "now") in rolled.stdout
     kept = _aside_entries(slot)
     assert len(kept) == 1 and os.readlink(kept[0]) == str(tmp_path / "now")
     assert slot.read_text() == "mine\n"
