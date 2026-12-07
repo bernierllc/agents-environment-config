@@ -159,4 +159,6 @@ says to use `-g`.
 State records what was written to each settings file, after each write. If a write fails
 part-way, re-run the same command, or `aec hooks verify --repair`, to finish. A user-scope
 settings file that is a symlink (dotfiles) is followed and keeps its link; repo-scope
-installs refuse any symlinked settings file or agent directory.
+installs refuse any symlinked settings file or agent directory. A user-scope install also
+refuses, writing nothing, when two agents' settings resolve to one file or when a settings
+link points into a directory that no longer exists.

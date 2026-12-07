@@ -2,6 +2,8 @@
 
 import json
 from pathlib import Path
+
+from ..atomic_write import atomic_write_json
 from typing import Any, Dict, List
 
 LANGUAGE_HOOKS: Dict[str, Dict[str, Any]] = {
@@ -395,14 +397,25 @@ def write_hook_config(
         if mode == "show":
             return "show"
         if mode == "merge":
+            _refuse_symlinked(project_dir, config_path)
             existing = json.loads(config_path.read_text())
             existing.update(new_config)
-            config_path.write_text(json.dumps(existing, indent=2) + "\n")
+            atomic_write_json(config_path, existing)
             return "merged"
         # mode == "auto" and file exists
         return "exists"
 
     # File doesn't exist — create it
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(json.dumps(new_config, indent=2) + "\n")
+    _refuse_symlinked(project_dir, config_path)
+    atomic_write_json(config_path, new_config)
     return "created"
+
+
+def _refuse_symlinked(project_dir: Path, config_path: Path) -> None:
+    """Repo setup never writes through a link (file or directory) to a path
+    outside the repo: the same confinement the item-hook installer applies."""
+    from ..confine import escapes
+
+    problems = escapes(project_dir, [config_path])
+    if problems:
+        raise ValueError("refusing to write hooks through a symlink: " + "; ".join(problems))

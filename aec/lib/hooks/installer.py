@@ -362,20 +362,42 @@ def _event_of(installed: dict) -> str:
     return installed["target_json_pointer"].split("/")[2]
 
 
+def _resolved(root: Path, agent: str) -> str:
+    """The file `agent`'s settings path resolves to today (links followed)."""
+    return os.path.realpath(root / _SETTINGS_REL[agent])
+
+
+def _rec_path(root: Path, h: dict) -> str:
+    """The resolved file a recorded entry was written to. A record saved before
+    the path was recorded is repo scope, where links are refused, so its path is
+    the agent's settings file."""
+    return h.get("settings_path") or _resolved(root, h["agent"])
+
+
+def _created_key(rpath: str, event: str) -> str:
+    return f"{rpath}::{event}"
+
+
+def _created_at(keys, rpath: str) -> set:
+    """Event names in `keys` that AEC created in the file `rpath`."""
+    return {k.rsplit("::", 1)[1] for k in keys if k.rsplit("::", 1)[0] == rpath}
+
+
 def _co_owned(repo_root: Path, item_type: str, item_key: str) -> set:
-    """(agent, event, fingerprint) other items record: settings entries dedupe
-    on merge, so two items that render one payload share a single entry."""
+    """(resolved file, event, fingerprint) other items record: settings entries
+    dedupe on merge, so two items that render one payload share a single entry."""
     return {
-        (h["agent"], _event_of(h), h["content_fingerprint"])
+        (_rec_path(repo_root, h), _event_of(h), h["content_fingerprint"])
         for other in hook_state.list_installed_items(repo_root)
         if other != (item_type, item_key)
         for h in hook_state.load_state(
             repo_root, item_type=other[0], item_key=other[1]
         ).hooks_installed
+        if h["agent"] != "git"
     }
 
 
-def _record(entry: dict, agent: str, item_version: str, updated: dict) -> dict:
+def _record(entry: dict, agent: str, item_version: str, updated: dict, rpath: str) -> dict:
     fp = fingerprint_hook(entry["payload"])
     arr = updated.get("hooks", {}).get(entry["event_key"], [])
     idx = next((i for i, e in enumerate(arr) if fingerprint_hook(e) == fp), -1)
@@ -385,7 +407,37 @@ def _record(entry: dict, agent: str, item_version: str, updated: dict) -> dict:
         "target_json_pointer": f"/hooks/{entry['event_key']}/{idx}",
         "content_fingerprint": fp,
         "version": item_version,
+        "settings_path": rpath,
     }
+
+
+def reconcile_pending(repo_root: Path, item_type: str, item_key: str) -> hook_state.ItemHookState:
+    """Load an item's state, settling a settings write that was interrupted.
+
+    The install saves the planned write before it touches the file. If the file
+    holds every planned entry and none of the retired ones, the write landed and
+    the plan becomes the written record; otherwise it did not, and the old record
+    still describes the file. Either way the pending marker is cleared.
+    """
+    st = hook_state.load_state(repo_root, item_type=item_type, item_key=item_key)
+    p = st.pending_write
+    if not p:
+        return st
+    path = Path(p["settings_path"])
+    hooks = _read_config(path).get("hooks", {}) if path.exists() else {}
+
+    def has(event: str, fp: str) -> bool:
+        return any(fingerprint_hook(e) == fp for e in hooks.get(event, []) if isinstance(e, dict))
+
+    landed = (all(has(_event_of(r), r["content_fingerprint"]) for r in p["records"])
+              and not any(has(ev, fp) for ev, fp in p["retired"]))
+    if landed:
+        st.hooks_installed = [r for r in st.hooks_installed
+                              if r["agent"] not in p["agents"]] + p["records"]
+        st.created_event_lists = list(p["created"])
+    st.pending_write = None
+    hook_state.save_state(repo_root, st)
+    return st
 
 
 def _settings_target(root: Path, agent: str, user_scope: bool) -> Path:
@@ -405,34 +457,52 @@ def _settings_target(root: Path, agent: str, user_scope: bool) -> Path:
     return path
 
 
+def _refuse_unsafe_user_targets(root: Path, agents: Sequence[str]) -> None:
+    """User scope writes nothing when its settings files are not one file each.
+
+    Two agents whose settings resolve to one file would share entries and event
+    lists that only one of them owns, and a followed link whose target directory
+    is gone would make the write recreate an agent directory the user removed.
+    Both are refused with an error before any file is written.
+    """
+    seen: Dict[str, str] = {}
+    for agent in agents:
+        rpath = _resolved(root, agent)
+        if rpath in seen:
+            raise ValueError(
+                f"refusing to write user hooks: {seen[rpath]} and {agent} settings "
+                f"resolve to the same file {rpath}; unlink one of them")
+        seen[rpath] = agent
+        lexical = os.path.realpath(root) + os.sep + str(_SETTINGS_REL[agent])
+        if rpath != lexical and not Path(rpath).parent.is_dir():
+            raise ValueError(
+                f"refusing to write user hooks: {agent} settings link to {rpath}, "
+                f"whose directory does not exist; fix or remove the link")
+
+
 def _plan_file(
-    path: Path, per_agent: Dict[str, List[dict]], retire: List[dict],
+    path: Path, rpath: str, agent: str, entries: List[dict], retire: List[dict],
     created: set, item_version: str,
 ):
     """The final config of one settings file, computed in memory with no write.
 
-    Several agents can resolve to one file (linked settings), so every agent that
-    maps to `path` is merged into the one config and written once. Retires
-    `retire` (recorded entries no longer wanted), merges each agent's entries, and
-    drops only the empty event lists this item created (`created` holds
-    "<agent>/<event>"). Returns (config, records, created').
+    Retires `retire` (recorded entries no longer wanted), merges `entries`, and
+    drops only the empty event lists this item created in this file (`created`
+    holds "<resolved file>::<event>"). Returns (config, records, created').
     """
     config = _read_config(path)
     for r in retire:
         config = _remove_from_claude(config, _event_of(r), r["content_fingerprint"])
     created = set(created)
-    for agent, entries in per_agent.items():
-        present = config.get("hooks", {})
-        created |= {f"{agent}/{e['event_key']}" for e in entries
-                    if e["event_key"] not in present}
-        config = _MERGE[agent](config, entries)
-    mine = {c.split("/", 1)[1] for c in created if c.split("/", 1)[0] in per_agent}
-    _prune_empty_events(config, mine)
-    records = [_record(e, agent, item_version, config)
-               for agent, entries in per_agent.items() for e in entries]
-    still = {c for c in created
-             if c.split("/", 1)[0] not in per_agent
-             or c.split("/", 1)[1] in config.get("hooks", {})}
+    present = config.get("hooks", {})
+    created |= {_created_key(rpath, e["event_key"]) for e in entries
+                if e["event_key"] not in present}
+    config = _MERGE[agent](config, entries)
+    _prune_empty_events(config, _created_at(created, rpath))
+    records = [_record(e, agent, item_version, config, rpath) for e in entries]
+    live = config.get("hooks", {})
+    still = {k for k in created
+             if k.rsplit("::", 1)[0] != rpath or k.rsplit("::", 1)[1] in live}
     return config, records, still
 
 
@@ -473,7 +543,7 @@ def install_item_hooks(
         agents = [a for a in agents if a == "claude"
                   or (a in ("gemini", "cursor") and (repo_root / _AGENT_CONFIG_DIR[a]).is_dir())]
 
-    st = hook_state.load_state(repo_root, item_type=item_type, item_key=item_key)
+    st = reconcile_pending(repo_root, item_type, item_key)
     allow_custom_check = allow_custom_check or st.allow_custom_check
     if (configure or hf.directories) and not user_scope:
         from .setup import configure_install
@@ -531,29 +601,42 @@ def install_item_hooks(
     # the new payloads: the merge dedupes on an exact fingerprint only, so a
     # hook whose command changed would otherwise keep its old entry firing.
     # An unchanged hook (same agent, event, fingerprint) keeps its place.
-    prior = list(st.hooks_installed)
+    by_agent = dict(rendered)
+    settings_agents = [a for a in _SETTINGS_REL if a in by_agent
+                       or any(h["agent"] == a for h in st.hooks_installed)]
+    if user_scope:
+        _refuse_unsafe_user_targets(
+            repo_root, [a for a in settings_agents if a in by_agent])
+    else:
+        for agent in settings_agents:
+            _settings_target(repo_root, agent, False)  # refuses a symlink, before any write
+
+    # A record or created list bound to a file this agent no longer resolves to
+    # (a retargeted link) is dropped, never acted on: it is not ours to edit now.
+    current = {_resolved(repo_root, a) for a in _SETTINGS_REL}
+    prior = [h for h in st.hooks_installed
+             if h["agent"] == "git" or _rec_path(repo_root, h) == _resolved(repo_root, h["agent"])]
     co_owned = _co_owned(repo_root, item_type, item_key)
     keep = {
-        (agent, e["event_key"], fingerprint_hook(e["payload"]))
+        (_resolved(repo_root, agent), e["event_key"], fingerprint_hook(e["payload"]))
         for agent, entries in rendered if agent != "git" for e in entries
     }
-    retire = [h for h in prior if h["agent"] != "git"
-              and (h["agent"], _event_of(h), h["content_fingerprint"]) not in co_owned
-              and (h["agent"], _event_of(h), h["content_fingerprint"]) not in keep]
-    by_agent = dict(rendered)
 
-    # One write per resolved file. Retirement only edits a file that exists: it
-    # never creates a settings file or an agent directory the user removed.
-    groups: Dict[str, dict] = {}
-    for agent in _SETTINGS_REL:
-        agent_retire = [h for h in retire if h["agent"] == agent]
-        if agent not in by_agent and not agent_retire:
-            continue
-        target = _settings_target(repo_root, agent, user_scope)
-        key = os.path.realpath(target) if user_scope else str(target)
-        group = groups.setdefault(key, {"path": target, "agents": {}, "retire": []})
-        group["agents"][agent] = by_agent.get(agent, [])
-        group["retire"] += agent_retire
+    def retired(h: dict) -> bool:
+        k = (_rec_path(repo_root, h), _event_of(h), h["content_fingerprint"])
+        return k not in co_owned and k not in keep
+
+    # One group per settings file, one agent each (aliases were refused above).
+    # Retirement only edits a file that exists: it never creates a settings file
+    # or an agent directory the user removed.
+    groups: List[dict] = []
+    for agent in settings_agents:
+        mine = [h for h in prior if h["agent"] == agent]
+        groups.append({
+            "agent": agent, "path": _settings_target(repo_root, agent, user_scope),
+            "entries": by_agent.get(agent, []),
+            "retire": [h for h in mine if retired(h)],
+        })
 
     st.agents_targeted = list(agents)
     st.hooks_skipped = skipped
@@ -561,26 +644,41 @@ def install_item_hooks(
     if allow_custom_check:
         st.allow_custom_check = True
     records: List[dict] = list(prior)
-    created = set(st.created_event_lists)
+    created = {k for k in st.created_event_lists if k.rsplit("::", 1)[0] in current}
 
     def checkpoint() -> None:
-        # The version and file hash stay old until the end, so an interrupted
-        # install still reads as out of date and the next run redoes it.
+        # The version and file hash stay old until the end, and `pending_install`
+        # names the version being installed, so an interrupted install reads as
+        # out of date and the next run redoes it.
         st.hooks_installed = records
         st.created_event_lists = sorted(created)
+        st.pending_install = item_version
         hook_state.save_state(repo_root, st)
 
-    for group in groups.values():
-        agents_here = set(group["agents"])
-        if not any(group["agents"].values()) and not group["path"].exists():
-            records[:] = [r for r in records if r["agent"] not in agents_here]
-            created -= {c for c in created if c.split("/", 1)[0] in agents_here}
+    for group in groups:
+        agent, rpath = group["agent"], _resolved(repo_root, group["agent"])
+        if not group["entries"] and not group["path"].exists():
+            records[:] = [r for r in records if r["agent"] != agent]
+            created -= {_created_key(rpath, e) for e in _created_at(created, rpath)}
             checkpoint()
             continue
-        config, recs, created = _plan_file(
-            group["path"], group["agents"], group["retire"], created, item_version)
-        atomic_write_json(group["path"], config, follow_symlinks=user_scope)
-        records[:] = [r for r in records if r["agent"] not in agents_here] + recs
+        config, recs, new_created = _plan_file(
+            group["path"], rpath, agent, group["entries"], group["retire"], created,
+            item_version)
+        new_records = [r for r in records if r["agent"] != agent] + recs
+        if config != _read_config(group["path"]):
+            # Save the plan first: if the write lands but the save after it
+            # fails, reconcile_pending finds the entries on disk and keeps them.
+            st.pending_write = {
+                "settings_path": rpath, "agents": [agent], "records": recs,
+                "retired": [[_event_of(h), h["content_fingerprint"]] for h in group["retire"]],
+                "created": sorted(new_created),
+            }
+            checkpoint()
+            atomic_write_json(group["path"], config, follow_symlinks=user_scope)
+        records[:] = new_records
+        created = new_created
+        st.pending_write = None
         checkpoint()
 
     for h in [h for h in records if h["agent"] == "git"]:
@@ -602,6 +700,8 @@ def install_item_hooks(
     st.item_version = item_version
     st.hooks_file_hash = fingerprint_hook(json.loads(hooks_json.read_text()))
     checkpoint()
+    st.pending_install = ""
+    hook_state.save_state(repo_root, st)
 
 
 def remove_item_hooks(
@@ -613,11 +713,15 @@ def remove_item_hooks(
     are skipped, a file that is gone is left gone, and state is deleted last, so a failure part-way is finished by running it
     again. Only empty event lists this item created are pruned.
     """
-    st = hook_state.load_state(repo_root, item_type=item_type, item_key=item_key)
+    st = reconcile_pending(repo_root, item_type, item_key)
     follow = st.source_scope == "user"
     co_owned = _co_owned(repo_root, item_type, item_key)
     for agent in _SETTINGS_REL:
-        recs = [h for h in st.hooks_installed if h["agent"] == agent]
+        rpath = _resolved(repo_root, agent)
+        # Only what was written to the file this agent's settings resolve to now:
+        # a link that was retargeted or aliased since is someone else's file.
+        recs = [h for h in st.hooks_installed
+                if h["agent"] == agent and _rec_path(repo_root, h) == rpath]
         if not recs:
             continue
         path = _settings_target(repo_root, agent, follow)
@@ -626,10 +730,9 @@ def remove_item_hooks(
         config = _read_config(path)
         before = json.dumps(config)
         for h in recs:
-            if (agent, _event_of(h), h["content_fingerprint"]) not in co_owned:
+            if (rpath, _event_of(h), h["content_fingerprint"]) not in co_owned:
                 config = _remove_from_claude(config, _event_of(h), h["content_fingerprint"])
-        _prune_empty_events(config, {
-            c.split("/", 1)[1] for c in st.created_event_lists if c.startswith(f"{agent}/")})
+        _prune_empty_events(config, _created_at(st.created_event_lists, rpath))
         if json.dumps(config) != before:
             atomic_write_json(path, config, follow_symlinks=follow)
     for h in st.hooks_installed:

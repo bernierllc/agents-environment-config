@@ -130,7 +130,10 @@ def test_refresh_write_failure_keeps_state_covering_what_is_wired(catalog):
 
     catalog_hooks.wire(catalog, "skill", "my-skill", assume_yes=True)
     before = load_state(catalog, "skill", "my-skill").hooks_installed
-    _skill(catalog, "1.1.0")
+    skill = _skill(catalog, "1.1.0")
+    (skill / "scripts" / "guard2.py").write_text("print('ok')\n")
+    hooks = skill / "hooks.json"
+    hooks.write_text(hooks.read_text().replace("guard.py", "guard2.py"))  # a write is needed
 
     with patch.object(installer, "atomic_write_json", side_effect=OSError("disk full")):
         [line] = catalog_hooks.refresh(catalog)

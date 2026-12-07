@@ -235,9 +235,17 @@ def _scope_changed(repo_root: Path, item_type: str, item_key: str) -> bool:
 
 def verify_repo(repo_root: Path) -> List[HookStatus]:
     """Classify every recorded hook across every installed item in a repo."""
+    from .installer import reconcile_pending
+
     statuses: List[HookStatus] = []
     for item_type, item_key in list_installed_items(repo_root):
-        st = load_state(repo_root, item_type=item_type, item_key=item_key)
+        # Settle a write an interrupted install left pending before judging it.
+        st = reconcile_pending(repo_root, item_type, item_key)
+        if st.pending_install:
+            # The last install never finished its final checkpoint; repair re-runs it.
+            statuses.append(HookStatus(
+                item_type=item_type, item_key=item_key, hook_id="", agent="",
+                status=Drift.STALE, recorded_pointer=""))
         recorded: Dict[Tuple[str, str, str], List[Optional[str]]] = {}
         for installed in st.hooks_installed:
             statuses.append(

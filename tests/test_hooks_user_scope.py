@@ -4,13 +4,17 @@ user's agent settings by a global install, verified, repaired and removed."""
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from aec.commands.install_cmd import _dormant_hook_guard, _install_single_item
 from aec.commands.uninstall import run_uninstall
 from aec.lib.apply_core import DesiredItem, execute_apply, plan_apply
+from aec.lib.hooks import state as hook_state
+from aec.lib.hooks.installer import install_item_hooks, remove_item_hooks
 from aec.lib.hooks.drift import Drift, repair_repo, verify_repo
 from aec.lib.hooks.schema import HooksSchemaError, load_hooks_file
 from aec.lib.hooks.state import load_state
@@ -531,25 +535,136 @@ def test_verify_does_not_flag_a_retired_hook_after_a_partial_upgrade(home, tmp_p
     assert all(s.status is Drift.OK for s in verify_repo(home))
 
 
-def test_two_agents_settings_resolving_to_one_file_are_merged_into_one_write(home, tmp_path):
+def _wire(src: Path, home: Path, key: str = NAME, agents=("claude", "gemini", "cursor")) -> None:
+    install_item_hooks(item_type="skill", item_key=key, item_version="1.0.0",
+                       item_dir=src, repo_root=home, agents=list(agents))
+
+
+def test_user_scope_refuses_two_agents_settings_that_resolve_to_one_file(home, tmp_path):
     shared = tmp_path / "dotfiles" / "settings.json"
     shared.parent.mkdir()
     shared.write_text("{}")
     (home / ".claude" / "settings.json").symlink_to(shared)
     (home / ".gemini").mkdir()
     (home / ".gemini" / "settings.json").symlink_to(shared)
-    src = _make_skill(tmp_path / "src", extra={"hooks": [{
-        "id": "trim", "event": "on_file_edit",
-        "command": f"aec run-script {NAME} trim.py", "description": "d"}]})
-    _install(src, home)
-    hooks = json.loads(shared.read_text())["hooks"]
-    assert "PostToolUse" in hooks and "AfterTool" in hooks
+    with pytest.raises(ValueError, match="same file"):
+        _wire(_make_skill(tmp_path / "src"), home)
+    assert shared.read_text() == "{}"
+    assert not list((home / ".aec").glob("installed-hooks/*.json"))
+
+
+def test_uninstall_does_not_delete_another_items_hook_through_a_settings_alias(home, tmp_path):
+    src = _make_skill(tmp_path / "src")
+    _wire(src, home, "item-a", agents=["claude"])
+    (home / ".gemini").mkdir()
+    _wire(src, home, "item-b", agents=["claude", "gemini"])  # separate files; claude's entry is shared
+    gemini = home / ".gemini" / "settings.json"
+    gemini.unlink()
+    gemini.symlink_to(home / ".claude" / "settings.json")  # gemini now aliases claude's file
+    remove_item_hooks(item_type="skill", item_key="item-b", repo_root=home)
+    assert len(_commands(home)) == 1  # item-a's hook is still live
     assert all(s.status is Drift.OK for s in verify_repo(home))
-    before = shared.read_text()
+
+
+def test_repair_retires_a_deleted_agent_even_when_its_hook_is_co_owned(home, tmp_path):
+    (home / ".gemini").mkdir()
+    src = _make_skill(tmp_path / "src")
+    _wire(src, home, "item-a")
+    _wire(src, home, "item-b")
+    shutil.rmtree(home / ".gemini")
+    for key in ("item-a", "item-b"):  # what repair does: reinstall for the recorded agents
+        _wire(src, home, key)
+        assert {h["agent"] for h in load_state(home, "skill", key).hooks_installed} == {"claude"}
+    assert not (home / ".gemini").exists()
+
+
+def test_user_scope_refuses_a_link_whose_directory_was_removed(home, tmp_path):
+    (home / ".gemini").mkdir()
+    (home / ".gemini" / "settings.json").write_text("{}")
+    (home / ".claude" / "settings.json").symlink_to(home / ".gemini" / "settings.json")
+    shutil.rmtree(home / ".gemini")
+    with pytest.raises(ValueError, match="does not exist"):
+        _wire(_make_skill(tmp_path / "src"), home, agents=["claude"])
+    assert not (home / ".gemini").exists()
+
+
+def test_uninstall_leaves_a_user_created_event_list_in_a_retargeted_file(home, tmp_path):
+    original = tmp_path / "d1" / "settings.json"
+    original.parent.mkdir()
+    original.write_text("{}")
+    link = home / ".claude" / "settings.json"
+    link.symlink_to(original)
+    _wire(_make_skill(tmp_path / "src"), home, agents=["claude"])
+    other = tmp_path / "d2" / "settings.json"
+    other.parent.mkdir()
+    other.write_text(json.dumps({"hooks": {"SessionStart": []}}))
+    link.unlink()
+    link.symlink_to(other)
+    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
+    assert json.loads(other.read_text()) == {"hooks": {"SessionStart": []}}
+
+
+def _fail_save_number(n: int):
+    real, calls = hook_state.save_state, {"n": 0}
+
+    def save(root, st):
+        calls["n"] += 1
+        if calls["n"] == n:
+            raise OSError("read-only")
+        real(root, st)
+    return save
+
+
+def test_uninstall_after_a_failed_state_save_removes_the_live_hook(home, tmp_path):
+    src = _make_skill(tmp_path / "src")
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(2)):
+        with pytest.raises(OSError):
+            _wire(src, home, agents=["claude"])  # the write landed; the save after it failed
+    assert len(_commands(home)) == 1 and not load_state(home, "skill", NAME).hooks_installed
+    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
+    assert _commands(home) == []
+    assert "SessionStart" not in _settings(home).get("hooks", {})  # the list this install created
+
+
+def test_repair_finishes_an_install_whose_state_save_failed(home, tmp_path):
+    src = _make_skill(tmp_path / "src")
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(2)):
+        with pytest.raises(OSError):
+            _install(src, home)
+    statuses = verify_repo(home)  # reconciles the pending write against the file
+    assert load_state(home, "skill", NAME).hooks_installed
+    assert any(s.status is Drift.STALE for s in statuses)  # unfinished, not "OK"
     (result,) = repair_repo(home)
-    assert not result.repaired and shared.read_text() == before  # nothing to repair
-    run_uninstall("skill", NAME, global_flag=True, yes=True)
-    assert "hooks" not in json.loads(shared.read_text())
+    assert result.repaired, result.detail
+    assert all(s.status is Drift.OK for s in verify_repo(home))
+    assert len(_commands(home)) == 1
+
+
+def test_a_failed_final_checkpoint_reads_as_incomplete_until_repaired(home, tmp_path):
+    src = _make_skill(tmp_path / "src")
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(3)):
+        with pytest.raises(OSError):
+            _install(src, home)
+    assert load_state(home, "skill", NAME).item_version == ""
+    assert any(s.status is Drift.STALE for s in verify_repo(home))
+    (result,) = repair_repo(home)
+    assert result.repaired, result.detail
+    st = load_state(home, "skill", NAME)
+    assert st.item_version == "1.0.0" and not st.pending_install
+    assert all(s.status is Drift.OK for s in verify_repo(home))
+
+
+def test_legacy_setup_write_never_goes_through_a_settings_symlink(tmp_path):
+    from aec.lib.hooks import write_hook_config
+
+    outside = tmp_path / "outside.json"
+    outside.write_text("{}")
+    proj = tmp_path / "proj"
+    (proj / ".claude").mkdir(parents=True)
+    (proj / ".claude" / "settings.json").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        write_hook_config(proj, "claude", ["ruff check ."], mode="merge")
+    assert outside.read_text() == "{}"
 
 
 def test_repair_never_recreates_an_agent_directory_the_user_removed(home, tmp_path):

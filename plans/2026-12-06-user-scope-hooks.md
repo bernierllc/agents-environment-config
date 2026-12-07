@@ -51,21 +51,34 @@ re-runnable over the record.
    settings file, per git block). A write that fails leaves a record that covers exactly what is live. The item
    version and file hash change last, so an interrupted install still reads as out of date and a re-run finishes it.
    Intent is never recorded: an entry or event list AEC did not write is never removed by uninstall, verify or repair.
-2. **One write per resolved file.** Agents whose settings resolve to the same file (linked settings) are merged into
-   one config and written once, so a later agent cannot erase an earlier agent's entry.
+   **Pending record (round 5).** Before a settings file is written the planned records, retired entries and event
+   lists are saved as `pending_write`, and `pending_install` names the version being installed. `reconcile_pending`
+   (run first by install, uninstall, verify and repair) checks the file: every planned entry present and no retired one
+   means the write landed and the plan becomes the written record; otherwise the old record stands. A failed save
+   after a landed write is therefore recovered, and an install that never finished its last checkpoint verifies as
+   STALE until repair re-runs it.
+2. **One agent per resolved file.** User scope refuses (a `ValueError`, nothing written) when two agents' settings
+   resolve to one file, so a shared entry or event list can never belong to only one of them. Each record carries the
+   resolved file it was written to (`settings_path`), and so does each created event list
+   (`<resolved file>::<event>`); co-ownership is judged per resolved file.
 3. **Idempotent removal and repair.** `remove_item_hooks` works only from the record: entries already gone are
    skipped, a file that is gone stays gone, and the state is deleted last.
 4. **Retirement never creates.** Retiring an agent's entries edits a file that exists. A missing settings file or
-   agent directory (user removed it) is not recreated; the agent's records are dropped.
-5. **Prune only what this item created.** `created_event_lists` (`<agent>/<event>`) names the lists the install
-   created; only those are removed once empty.
+   agent directory (user removed it) is not recreated; the agent's records are dropped even when another item
+   co-owns the entry (co-ownership only stops a live payload being deleted). A followed user link whose resolved
+   directory does not exist is refused before any write, so no agent directory is recreated through a dangling link.
+5. **Prune only what this item created, where it created it.** `created_event_lists` names the lists the install
+   created and the resolved file they are in; only those are removed once empty. Uninstall, install and prune act on
+   a record or list only while the agent's settings still resolve to the file it names; a retargeted link leaves the
+   new file alone.
 6. **Migration order.** `migrate_item_to_global` places the global copy, wires its hooks (a failure raises and keeps
    the repo copies and records), removes each repo's hooks, copy and record, then records the global install.
 7. **Uninstall resumes.** `_purge_scope` is idempotent per scope; `--repos all` runs even when the global files are
    already gone.
 8. **Symlinks.** User scope follows a symlinked settings file by explicit parameter
    (`follow_symlinks=True`) and keeps the link. Repo scope runs `aec.lib.confine.escapes` on every settings target
-   before any write and refuses a symlink on the path (file or parent directory).
+   before any write and refuses a symlink on the path (file or parent directory). The legacy repo setup writer
+   (`write_hook_config`) uses the same check and the atomic writer.
 
 ## Steps
 
