@@ -125,7 +125,7 @@ class TestHooksVerifyCLI:
         )
         assert result.exit_code == 0
         settings = json.loads((repo_root / ".claude/settings.json").read_text())
-        assert settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"] == "echo hi"
+        assert settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"] == "echo hi # aec:skill.demo"
 
     def test_repair_failure_continues_to_next_repo_and_exits_one(self, tmp_path):
         from tests.test_hooks_drift import _install_with_source
@@ -143,4 +143,4 @@ class TestHooksVerifyCLI:
         assert result.exit_code == 1
         assert "cannot repair" in result.stdout.lower()
         settings = json.loads((healthy / ".claude/settings.json").read_text())
-        assert settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"] == "echo hi"
+        assert settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"] == "echo hi # aec:skill.demo"

@@ -106,7 +106,7 @@ def remove_hooks_for_item(
     state to act on. Driven entirely from the recorded state file so it works
     even when the source item directory has already been deleted.
     """
-    from .state import _state_path, load_state, remove_state
+    from .state import _state_path
 
     try:
         sp = _state_path(repo_root, item_type=item_type, item_key=item_key)
@@ -116,10 +116,8 @@ def remove_hooks_for_item(
         return False
     if not sp.exists():
         return False
-    state = load_state(repo_root, item_type=item_type, item_key=item_key)
-    if not state.hooks_installed:
-        remove_state(repo_root, item_type=item_type, item_key=item_key)
-        return True
+    # Always scan: an install that failed before its first checkpoint recorded
+    # nothing but may have written marked entries, which only the scan finds.
     from .installer import remove_item_hooks
 
     remove_item_hooks(item_type=item_type, item_key=item_key, repo_root=repo_root)

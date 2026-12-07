@@ -35,16 +35,11 @@ class ItemHookState:
     # ponytail: per-state for now; move to per-hook-entry only once a global
     # install can wire repo hooks (then one state file mixes both origins).
     source_scope: str = "repo"
-    # "<agent>/<event_key>" for each event list this item created in an agent
-    # config (the key was absent before). Only these are pruned once empty; an
-    # empty list the item did not create is the user's.
+    # "<agent>::<resolved settings file>::<event_key>" for each event list this
+    # item created in an agent config (the key was absent before). Only these are
+    # pruned once empty, and only in the file they name; an empty list the item
+    # did not create is the user's.
     created_event_lists: List[str] = field(default_factory=list)
-    # The settings write in flight: saved before the file is written, reconciled
-    # against the file on disk by the next verify, repair, install or uninstall
-    # (`reconcile_pending`), then promoted to the written record or discarded.
-    pending_write: dict | None = None
-    # Target version of an install that has not finished its last checkpoint.
-    pending_install: str = ""
     schema_version: int = SCHEMA_VERSION
 
 
@@ -80,8 +75,6 @@ def load_state(repo_root: Path, item_type: str, item_key: str) -> ItemHookState:
         hooks_enabled=data.get("hooks_enabled"),
         source_scope=data.get("source_scope", "repo"),
         created_event_lists=list(data.get("created_event_lists", [])),
-        pending_write=data.get("pending_write"),
-        pending_install=data.get("pending_install", ""),
         schema_version=int(data.get("schema_version", SCHEMA_VERSION)),
     )
 
@@ -102,8 +95,6 @@ def save_state(repo_root: Path, state: ItemHookState) -> None:
         "hooks_enabled": state.hooks_enabled,
         "source_scope": state.source_scope,
         "created_event_lists": state.created_event_lists,
-        "pending_write": state.pending_write,
-        "pending_install": state.pending_install,
     }
     atomic_write_json(path, payload)
 

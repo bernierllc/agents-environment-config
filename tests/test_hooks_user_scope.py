@@ -535,9 +535,209 @@ def test_verify_does_not_flag_a_retired_hook_after_a_partial_upgrade(home, tmp_p
     assert all(s.status is Drift.OK for s in verify_repo(home))
 
 
-def _wire(src: Path, home: Path, key: str = NAME, agents=("claude", "gemini", "cursor")) -> None:
-    install_item_hooks(item_type="skill", item_key=key, item_version="1.0.0",
-                       item_dir=src, repo_root=home, agents=list(agents))
+def test_user_scope_refuses_two_agents_settings_that_resolve_to_one_file(home, tmp_path):
+    shared = tmp_path / "dotfiles" / "settings.json"
+    shared.parent.mkdir()
+    shared.write_text("{}")
+    (home / ".claude" / "settings.json").symlink_to(shared)
+    (home / ".gemini").mkdir()
+    (home / ".gemini" / "settings.json").symlink_to(shared)
+    with pytest.raises(ValueError, match="same file"):
+        _wire(_make_skill(tmp_path / "src"), home)
+    assert shared.read_text() == "{}"
+    assert not list((home / ".aec").glob("installed-hooks/*.json"))
+
+
+def _marked(cmds, key=NAME) -> bool:
+    return all(c.endswith(f" # aec:skill.{key}") for c in cmds)
+
+
+def _all_commands(cfg) -> list:
+    out = []
+
+    def walk(n):
+        if isinstance(n, dict):
+            for k, v in n.items():
+                if k == "command" and isinstance(v, str):
+                    out.append(v)
+                else:
+                    walk(v)
+        elif isinstance(n, list):
+            for v in n:
+                walk(v)
+    walk(cfg)
+    return out
+
+
+def _as_legacy(home: Path, key: str = NAME) -> None:
+    """Rewrite an install into what a released version wrote: no marker, and the
+    recorded fingerprints of the unmarked entries."""
+    from aec.lib.hooks.fingerprint import fingerprint_hook
+
+    suffix = f" # aec:skill.{key}"
+    for rel in (".claude/settings.json", ".gemini/settings.json", ".cursor/hooks.json"):
+        f = home / rel
+        if not f.exists():
+            continue
+        f.write_text(f.read_text().replace(suffix, ""))
+    st = load_state(home, "skill", key)
+    for h in st.hooks_installed:
+        cfg = json.loads((home / {"claude": ".claude/settings.json", "gemini": ".gemini/settings.json",
+                                  "cursor": ".cursor/hooks.json"}[h["agent"]]).read_text())
+        event = h["target_json_pointer"].split("/")[2]
+        entry = cfg["hooks"][event][int(h["target_json_pointer"].split("/")[3])]
+        h["content_fingerprint"] = fingerprint_hook(entry)
+    hook_state.save_state(home, st)
+
+
+def test_every_entry_written_carries_the_item_marker_in_all_three_agents(home, tmp_path):
+    (home / ".gemini").mkdir()
+    (home / ".cursor").mkdir()
+    src = _make_skill(tmp_path / "src")
+    hooks = json.loads((src / "hooks.json").read_text())
+    hooks["hooks"][0]["event"] = "on_file_edit"  # cursor has no session_start
+    (src / "hooks.json").write_text(json.dumps(hooks))
+    _install(src, home)
+    for rel in (".claude/settings.json", ".gemini/settings.json", ".cursor/hooks.json"):
+        cmds = _all_commands(json.loads((home / rel).read_text()))
+        assert cmds and _marked(cmds), (rel, cmds)
+
+
+def test_repo_scope_entries_carry_the_item_marker(home, tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".claude" / "skills").mkdir(parents=True)
+    _repo_install(repo, home, tmp_path)
+    cmds = _all_commands(json.loads((repo / ".claude" / "settings.json").read_text()))
+    assert cmds and _marked(cmds)
+
+
+def test_two_items_with_an_identical_hook_each_get_an_entry_and_both_run(home, tmp_path):
+    """Pinned behaviour: the marker makes each item's entry its own, so an
+    identical hook declared by two items runs twice. Dedup is a plan step."""
+    src = _make_skill(tmp_path / "src")
+    _wire(src, home, "item-a", agents=["claude"])
+    _wire(src, home, "item-b", agents=["claude"])
+    cmds = _commands(home)
+    assert len(cmds) == 2
+    assert cmds[0].endswith("# aec:skill.item-a") and cmds[1].endswith("# aec:skill.item-b")
+    remove_item_hooks(item_type="skill", item_key="item-b", repo_root=home)
+    (left,) = _commands(home)
+    assert left.endswith("# aec:skill.item-a")
+    assert all(s.status is Drift.OK for s in verify_repo(home))
+
+
+def test_uninstall_leaves_an_identical_hook_another_item_owns(home, tmp_path):
+    src = _make_skill(tmp_path / "src")
+    _wire(src, home, "item-a", agents=["claude"])
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(2)):
+        with pytest.raises(OSError):
+            _wire(src, home, "item-b", agents=["claude"])  # b's entry landed, its record did not
+    remove_item_hooks(item_type="skill", item_key="item-a", repo_root=home)
+    (left,) = _commands(home)
+    assert left.endswith("# aec:skill.item-b")  # a's removal never touches b's entry
+
+
+def test_uninstall_is_driven_by_the_marker_when_state_lists_no_hooks(home, tmp_path):
+    from aec.lib.hooks.lifecycle import remove_hooks_for_item
+
+    src = _make_skill(tmp_path / "src")
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(2)):
+        with pytest.raises(OSError):
+            _wire(src, home, agents=["claude"])  # the write landed; the save after it failed
+    assert len(_commands(home)) == 1 and not load_state(home, "skill", NAME).hooks_installed
+    assert remove_hooks_for_item(item_type="skill", item_key=NAME, repo_root=home)
+    assert _commands(home) == []
+    assert not (home / ".aec" / "installed-hooks" / f"skill.{NAME}.json").exists()
+
+
+def test_cli_uninstall_removes_a_live_hook_whose_record_was_never_saved(home, tmp_path):
+    src = _make_skill(tmp_path / "src")
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(2)):
+        with pytest.raises(OSError):
+            _install(src, home)
+    assert len(_commands(home)) == 1
+    run_uninstall("skill", NAME, global_flag=True, yes=True)
+    assert _commands(home) == []
+
+
+def test_repair_finishes_an_install_whose_state_save_failed_without_a_second_entry(home, tmp_path):
+    src = _make_skill(tmp_path / "src")
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(2)):
+        with pytest.raises(OSError):
+            _install(src, home)
+    assert any(s.status is Drift.STALE for s in verify_repo(home))  # unfinished, not "OK"
+    (result,) = repair_repo(home)
+    assert result.repaired, result.detail
+    assert all(s.status is Drift.OK for s in verify_repo(home))
+    assert len(_commands(home)) == 1  # the entry the failed run wrote is reused, not doubled
+
+
+def test_a_failed_final_checkpoint_reads_as_incomplete_until_repaired(home, tmp_path):
+    src = _make_skill(tmp_path / "src")
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(3)):
+        with pytest.raises(OSError):
+            _install(src, home)
+    assert load_state(home, "skill", NAME).item_version == ""
+    assert any(s.status is Drift.STALE for s in verify_repo(home))
+    (result,) = repair_repo(home)
+    assert result.repaired, result.detail
+    assert load_state(home, "skill", NAME).item_version == "1.0.0"
+    assert all(s.status is Drift.OK for s in verify_repo(home))
+
+
+def test_created_event_lists_name_the_agent_and_the_file(home, tmp_path):
+    _install(_make_skill(tmp_path / "src"), home)
+    assert load_state(home, "skill", NAME).created_event_lists == [
+        "claude::.claude/settings.json::SessionStart"]
+
+
+def test_repo_state_survives_moving_the_repo(home, tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".claude" / "skills").mkdir(parents=True)
+    _repo_install(repo, home, tmp_path)
+    st = load_state(repo, "skill", NAME)
+    assert str(tmp_path) not in json.dumps(st.hooks_installed + st.created_event_lists)
+    moved = tmp_path / "moved"
+    shutil.move(str(repo), str(moved))
+    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=moved)
+    assert "hooks" not in json.loads((moved / ".claude" / "settings.json").read_text())
+
+
+def test_legacy_unmarked_entries_are_removed_by_their_recorded_fingerprint(home, tmp_path):
+    _install(_make_skill(tmp_path / "src"), home)
+    _as_legacy(home)
+    (cmd,) = _commands(home)
+    assert "# aec:" not in cmd
+    hand = {"hooks": [{"type": "command", "command": "echo mine"}]}
+    cfg = _settings(home)
+    cfg["hooks"]["SessionStart"].insert(0, hand)
+    (home / ".claude" / "settings.json").write_text(json.dumps(cfg))
+    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
+    assert _commands(home) == ["echo mine"]
+
+
+def test_upgrading_a_legacy_install_replaces_the_unmarked_entry(home, tmp_path):
+    src = _make_skill(tmp_path / "src")
+    _install(src, home)
+    _as_legacy(home)
+    _install(src, home)
+    (cmd,) = _commands(home)
+    assert cmd.endswith(f"# aec:skill.{NAME}")
+    assert all(s.status is Drift.OK for s in verify_repo(home))
+
+
+def test_a_legacy_entry_two_items_both_recorded_is_kept_until_the_last_uninstall(home, tmp_path):
+    src = _make_skill(tmp_path / "src")
+    _wire(src, home, "item-a", agents=["claude"])
+    _as_legacy(home, "item-a")
+    # a released version deduped item-b onto the same entry and recorded it too
+    st = load_state(home, "skill", "item-a")
+    st.item_key = "item-b"
+    hook_state.save_state(home, st)
+    remove_item_hooks(item_type="skill", item_key="item-a", repo_root=home)
+    assert len(_commands(home)) == 1  # item-b still records it
+    remove_item_hooks(item_type="skill", item_key="item-b", repo_root=home)
+    assert _commands(home) == []
 
 
 def test_user_scope_refuses_two_agents_settings_that_resolve_to_one_file(home, tmp_path):
@@ -553,20 +753,17 @@ def test_user_scope_refuses_two_agents_settings_that_resolve_to_one_file(home, t
     assert not list((home / ".aec").glob("installed-hooks/*.json"))
 
 
-def test_uninstall_does_not_delete_another_items_hook_through_a_settings_alias(home, tmp_path):
-    src = _make_skill(tmp_path / "src")
-    _wire(src, home, "item-a", agents=["claude"])
+def test_user_scope_refuses_a_link_whose_directory_was_removed(home, tmp_path):
     (home / ".gemini").mkdir()
-    _wire(src, home, "item-b", agents=["claude", "gemini"])  # separate files; claude's entry is shared
-    gemini = home / ".gemini" / "settings.json"
-    gemini.unlink()
-    gemini.symlink_to(home / ".claude" / "settings.json")  # gemini now aliases claude's file
-    remove_item_hooks(item_type="skill", item_key="item-b", repo_root=home)
-    assert len(_commands(home)) == 1  # item-a's hook is still live
-    assert all(s.status is Drift.OK for s in verify_repo(home))
+    (home / ".gemini" / "settings.json").write_text("{}")
+    (home / ".claude" / "settings.json").symlink_to(home / ".gemini" / "settings.json")
+    shutil.rmtree(home / ".gemini")
+    with pytest.raises(ValueError, match="does not exist"):
+        _wire(_make_skill(tmp_path / "src"), home, agents=["claude"])
+    assert not (home / ".gemini").exists()
 
 
-def test_repair_retires_a_deleted_agent_even_when_its_hook_is_co_owned(home, tmp_path):
+def test_repair_retires_a_deleted_agent_even_when_another_item_wrote_the_same_hook(home, tmp_path):
     (home / ".gemini").mkdir()
     src = _make_skill(tmp_path / "src")
     _wire(src, home, "item-a")
@@ -575,16 +772,6 @@ def test_repair_retires_a_deleted_agent_even_when_its_hook_is_co_owned(home, tmp
     for key in ("item-a", "item-b"):  # what repair does: reinstall for the recorded agents
         _wire(src, home, key)
         assert {h["agent"] for h in load_state(home, "skill", key).hooks_installed} == {"claude"}
-    assert not (home / ".gemini").exists()
-
-
-def test_user_scope_refuses_a_link_whose_directory_was_removed(home, tmp_path):
-    (home / ".gemini").mkdir()
-    (home / ".gemini" / "settings.json").write_text("{}")
-    (home / ".claude" / "settings.json").symlink_to(home / ".gemini" / "settings.json")
-    shutil.rmtree(home / ".gemini")
-    with pytest.raises(ValueError, match="does not exist"):
-        _wire(_make_skill(tmp_path / "src"), home, agents=["claude"])
     assert not (home / ".gemini").exists()
 
 
@@ -604,6 +791,11 @@ def test_uninstall_leaves_a_user_created_event_list_in_a_retargeted_file(home, t
     assert json.loads(other.read_text()) == {"hooks": {"SessionStart": []}}
 
 
+def _wire(src: Path, home: Path, key: str = NAME, agents=("claude", "gemini", "cursor")) -> None:
+    install_item_hooks(item_type="skill", item_key=key, item_version="1.0.0",
+                       item_dir=src, repo_root=home, agents=list(agents))
+
+
 def _fail_save_number(n: int):
     real, calls = hook_state.save_state, {"n": 0}
 
@@ -613,45 +805,6 @@ def _fail_save_number(n: int):
             raise OSError("read-only")
         real(root, st)
     return save
-
-
-def test_uninstall_after_a_failed_state_save_removes_the_live_hook(home, tmp_path):
-    src = _make_skill(tmp_path / "src")
-    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(2)):
-        with pytest.raises(OSError):
-            _wire(src, home, agents=["claude"])  # the write landed; the save after it failed
-    assert len(_commands(home)) == 1 and not load_state(home, "skill", NAME).hooks_installed
-    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
-    assert _commands(home) == []
-    assert "SessionStart" not in _settings(home).get("hooks", {})  # the list this install created
-
-
-def test_repair_finishes_an_install_whose_state_save_failed(home, tmp_path):
-    src = _make_skill(tmp_path / "src")
-    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(2)):
-        with pytest.raises(OSError):
-            _install(src, home)
-    statuses = verify_repo(home)  # reconciles the pending write against the file
-    assert load_state(home, "skill", NAME).hooks_installed
-    assert any(s.status is Drift.STALE for s in statuses)  # unfinished, not "OK"
-    (result,) = repair_repo(home)
-    assert result.repaired, result.detail
-    assert all(s.status is Drift.OK for s in verify_repo(home))
-    assert len(_commands(home)) == 1
-
-
-def test_a_failed_final_checkpoint_reads_as_incomplete_until_repaired(home, tmp_path):
-    src = _make_skill(tmp_path / "src")
-    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(3)):
-        with pytest.raises(OSError):
-            _install(src, home)
-    assert load_state(home, "skill", NAME).item_version == ""
-    assert any(s.status is Drift.STALE for s in verify_repo(home))
-    (result,) = repair_repo(home)
-    assert result.repaired, result.detail
-    st = load_state(home, "skill", NAME)
-    assert st.item_version == "1.0.0" and not st.pending_install
-    assert all(s.status is Drift.OK for s in verify_repo(home))
 
 
 def test_legacy_setup_write_never_goes_through_a_settings_symlink(tmp_path):

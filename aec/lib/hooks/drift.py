@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 from .fingerprint import fingerprint_hook
-from .installer import _resolve_script_commands, config_dir_blocked
+from .installer import _resolve_script_commands, config_dir_blocked, mark_entries
 from .predicates import evaluate_when
 from .schema import load_hooks_file
 from .state import list_installed_items, load_state
@@ -116,6 +116,8 @@ def _rendered(repo_root: Path, item_type: str, item_key: str,
                 applied, src, repo_root, agent, f"{item_type}:{item_key}",
                 user_scope=state.source_scope == "user"),
         )
+        if agent != "git":  # install writes settings entries with the item marker
+            entries = mark_entries(entries, item_type, item_key)
     # Broad on purpose: item content is untrusted input, and verify/doctor must
     # report on every other hook rather than crash on one bad file. Install
     # (and so repair) surfaces the real error.
@@ -235,13 +237,10 @@ def _scope_changed(repo_root: Path, item_type: str, item_key: str) -> bool:
 
 def verify_repo(repo_root: Path) -> List[HookStatus]:
     """Classify every recorded hook across every installed item in a repo."""
-    from .installer import reconcile_pending
-
     statuses: List[HookStatus] = []
     for item_type, item_key in list_installed_items(repo_root):
-        # Settle a write an interrupted install left pending before judging it.
-        st = reconcile_pending(repo_root, item_type, item_key)
-        if st.pending_install:
+        st = load_state(repo_root, item_type, item_key)
+        if not st.item_version:
             # The last install never finished its final checkpoint; repair re-runs it.
             statuses.append(HookStatus(
                 item_type=item_type, item_key=item_key, hook_id="", agent="",

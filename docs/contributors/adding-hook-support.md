@@ -156,9 +156,12 @@ absolute script path guarded by `if [ -f ... ]`, so a missing script leaves the 
 dormant instead of failing. A repo-scope install of a user-scope skill wires nothing and
 says to use `-g`.
 
-State records what was written to each settings file, after each write. If a write fails
-part-way, re-run the same command, or `aec hooks verify --repair`, to finish. A user-scope
-settings file that is a symlink (dotfiles) is followed and keeps its link; repo-scope
-installs refuse any symlinked settings file or agent directory. A user-scope install also
-refuses, writing nothing, when two agents' settings resolve to one file or when a settings
+Every settings entry aec writes ends each command with a shell comment, `# aec:<type>.<key>`
+(Claude, Gemini and Cursor all run hooks through `<shell> -c`, so it is inert). Uninstall, verify
+and repair find an item's entries by that marker, not by state, so a write that fails part-way is
+finished by re-running the same command, or `aec hooks verify --repair`, and an interrupted install
+can always be removed. Two items that declare an identical hook each get their own entry, so the hook
+runs once per item. A user-scope settings file that is a symlink (dotfiles) is followed and keeps its
+link; repo-scope installs refuse any symlinked settings file or agent directory. A user-scope install
+also refuses, writing nothing, when two agents' settings resolve to one file or when a settings
 link points into a directory that no longer exists.

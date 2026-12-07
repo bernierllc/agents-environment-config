@@ -32,7 +32,7 @@ class TestInstallItemHooksClaude:
 
         settings = json.loads((repo_root / ".claude/settings.json").read_text())
         assert settings["hooks"]["PostToolUse"][0]["matcher"] == "Edit|Write|MultiEdit"
-        assert settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"] == "echo hi"
+        assert settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"] == "echo hi # aec:skill.demo"
 
         state_path = repo_root / ".aec/installed-hooks/skill.demo.json"
         state = json.loads(state_path.read_text())
@@ -204,7 +204,7 @@ class TestResolveScriptCommands:
         settings = json.loads((repo_root / ".claude/settings.json").read_text())
         cmd = settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
         assert str(script) in cmd
-        assert cmd.endswith("--flag")
+        assert cmd.endswith("--flag # aec:skill.demo")
         assert "aec run-script" not in cmd
 
     def test_non_executable_script_runs_through_its_interpreter(self, tmp_path):
@@ -386,7 +386,7 @@ class TestInstallGeminiAndCursor:
         gemini = json.loads((repo_root / ".gemini/settings.json").read_text())
         assert "hooks" in gemini
         cursor = json.loads((repo_root / ".cursor/hooks.json").read_text())
-        assert cursor["hooks"]["afterFileEdit"][0]["command"] == "echo hi"
+        assert cursor["hooks"]["afterFileEdit"][0]["command"] == "echo hi # aec:skill.demo"
 
 
 class TestInstallGitHusky:
@@ -508,7 +508,7 @@ class TestReinstallReplacesChangedHooks:
             for entry in settings["hooks"]["PostToolUse"]
             for hook in entry["hooks"]
         ]
-        assert commands == ["echo v2"]
+        assert commands == ["echo v2 # aec:skill.demo"]
 
 
 class TestRepoLocalScriptRendering:
@@ -794,7 +794,7 @@ class TestRepoLocalScriptRendering:
         self._install(repo_root, ["cursor"])
         cfg = json.loads((repo_root / ".cursor/hooks.json").read_text())
         (cmd,) = list(self._commands(cfg))
-        assert cmd == "/bin/sh .claude/skills/demo/scripts/check.sh --flag"
+        assert cmd == "/bin/sh .claude/skills/demo/scripts/check.sh --flag # aec:skill.demo"
         assert str(repo_root) not in cmd
         # Cursor runs project hooks from the project root.
         out = subprocess.run(["sh", "-c", cmd], cwd=repo_root,
@@ -846,7 +846,7 @@ class TestRepoLocalScriptRendering:
         )
         settings = json.loads((repo_root / ".claude/settings.json").read_text())
         cmd = settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
-        assert cmd == f"/bin/sh {script}"
+        assert cmd == f"/bin/sh {script} # aec:skill.demo"
 
 
 class TestReinstallKeepsSettingsOrder:

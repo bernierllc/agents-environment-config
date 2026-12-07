@@ -40,45 +40,54 @@ user's home, and one new manifest field selects it.
 - Org: an org `skills` item that names the skill already installs it through `_install_single_item`; the global
   scope now wires its user-scope hooks, covered by an apply test against a temp HOME.
 
-## Failure model: record what was written, no rollback (design reset, rounds 3 and 4)
+## Failure model: ownership is in the settings file (design reset, round 6)
 
-Rounds 1 to 4 kept finding holes in rollback and in state that recorded intent. Rollback is removed and the state
-is written from what actually reached disk. The model: act, then record what was written, and make every operation
-re-runnable over the record.
+Rounds 1 to 5 kept finding holes in state that recorded intent or tried to recover a crash between a write and its
+checkpoint (rollback, then a pending record, then reconcile). The state could not prove ownership, so every fix grew
+the recovery machinery. Round 6 moves the proof into the file AEC writes: a simplification of the same requirements,
+not a changed requirement.
 
-1. **Written record.** `hooks_installed` and `created_event_lists` hold only what AEC wrote to a file. The install
-   computes each file's final content in memory, writes it, then saves the state for that file (checkpoint per
-   settings file, per git block). A write that fails leaves a record that covers exactly what is live. The item
-   version and file hash change last, so an interrupted install still reads as out of date and a re-run finishes it.
-   Intent is never recorded: an entry or event list AEC did not write is never removed by uninstall, verify or repair.
-   **Pending record (round 5).** Before a settings file is written the planned records, retired entries and event
-   lists are saved as `pending_write`, and `pending_install` names the version being installed. `reconcile_pending`
-   (run first by install, uninstall, verify and repair) checks the file: every planned entry present and no retired one
-   means the write landed and the plan becomes the written record; otherwise the old record stands. A failed save
-   after a landed write is therefore recovered, and an install that never finished its last checkpoint verifies as
-   STALE until repair re-runs it.
-2. **One agent per resolved file.** User scope refuses (a `ValueError`, nothing written) when two agents' settings
-   resolve to one file, so a shared entry or event list can never belong to only one of them. Each record carries the
-   resolved file it was written to (`settings_path`), and so does each created event list
-   (`<resolved file>::<event>`); co-ownership is judged per resolved file.
-3. **Idempotent removal and repair.** `remove_item_hooks` works only from the record: entries already gone are
-   skipped, a file that is gone stays gone, and the state is deleted last.
-4. **Retirement never creates.** Retiring an agent's entries edits a file that exists. A missing settings file or
-   agent directory (user removed it) is not recreated; the agent's records are dropped even when another item
-   co-owns the entry (co-ownership only stops a live payload being deleted). A followed user link whose resolved
-   directory does not exist is refused before any write, so no agent directory is recreated through a dangling link.
-5. **Prune only what this item created, where it created it.** `created_event_lists` names the lists the install
-   created and the resolved file they are in; only those are removed once empty. Uninstall, install and prune act on
-   a record or list only while the agent's settings still resolve to the file it names; a retargeted link leaves the
-   new file alone.
-6. **Migration order.** `migrate_item_to_global` places the global copy, wires its hooks (a failure raises and keeps
+1. **Marker ownership.** Every settings entry AEC writes (Claude, Gemini, Cursor) ends each `command` with the shell
+   comment `# aec:<type>.<key>`. All three agents run a hook as `<shell> -c <command>`, which makes the comment inert
+   (checked against Gemini's `hookRunner`, Cursor's terminal executor and Claude's `sh -c`, and in bash, zsh and sh).
+   Uninstall, install (retiring a previous render) and repair remove an entry only when it carries the item's marker,
+   so ownership is read from the file and a crash anywhere leaves nothing a re-run cannot find. There is no
+   `pending_write`, no `reconcile_pending` and no `pending_install`.
+2. **State is a map, not a proof.** State names the agents and files to look in (saved before the first write), keeps
+   the per-hook records that drift compares, and lists the event lists the install created. It is saved after each file
+   is written; the item version and file hash change last, so an interrupted install reads as out of date (verify
+   reports STALE, repair re-runs it). `remove_hooks_for_item` always scans, even when state lists no hooks, so an install
+   that wrote but never recorded is still removed.
+3. **Legacy entries (written before the marker).** An unmarked entry is removed only when the item's own record names
+   its fingerprint and no other item records the same one (released versions deduped identical entries across items,
+   so those stay until the last owner goes). Reinstall or repair of a legacy install replaces the unmarked entry with a
+   marked one. The legacy path is covered by tests and can be deleted once no pre-marker release is in use.
+4. **One agent per resolved file.** User scope refuses (a `ValueError`, nothing written) when two agents' settings
+   resolve to one file, or when a followed link's resolved directory does not exist, so no entry or event list can
+   belong to an agent that does not own it and no removed agent directory is recreated.
+5. **Prune only what this item created, where it created it.** `created_event_lists` holds
+   `<agent>::<resolved settings file>::<event>`; a list is removed once empty only for the agent and file it names, and
+   a retargeted link leaves the new file alone. The file is stored relative to the repo or home root when it lies
+   inside it, so state survives moving a repo; only a link that leaves the root is stored absolute. A crash can leak
+   an empty list the install created; it never removes one the user made.
+6. **Idempotent removal and repair.** `remove_item_hooks` skips entries already gone, never recreates a missing file,
+   and deletes state last.
+7. **Retirement never creates.** Retiring an agent's entries edits a file that exists; a missing settings file or
+   agent directory is not recreated, and the agent's records are dropped.
+8. **Migration order.** `migrate_item_to_global` places the global copy, wires its hooks (a failure raises and keeps
    the repo copies and records), removes each repo's hooks, copy and record, then records the global install.
-7. **Uninstall resumes.** `_purge_scope` is idempotent per scope; `--repos all` runs even when the global files are
+9. **Uninstall resumes.** `_purge_scope` is idempotent per scope; `--repos all` runs even when the global files are
    already gone.
-8. **Symlinks.** User scope follows a symlinked settings file by explicit parameter
-   (`follow_symlinks=True`) and keeps the link. Repo scope runs `aec.lib.confine.escapes` on every settings target
-   before any write and refuses a symlink on the path (file or parent directory). The legacy repo setup writer
-   (`write_hook_config`) uses the same check and the atomic writer.
+10. **Symlinks.** User scope follows a symlinked settings file by explicit parameter (`follow_symlinks=True`) and keeps
+    the link. Repo scope runs `aec.lib.confine.escapes` on every settings target before any write and refuses a
+    symlink on the path. The legacy repo setup writer (`write_hook_config`) uses the same check and the atomic writer.
+
+### Known behaviour: an identical hook in two items runs twice
+
+The marker is part of the command, so two items that declare the same hook each get their own entry and the hook runs
+once per item. This is pinned by `test_two_items_with_an_identical_hook_each_get_an_entry_and_both_run`. Before the
+marker, identical entries were deduped and uninstalling one item could delete the other's hook, which is the bug class
+this design removes. Running twice is the safer failure. Step 5 below files dedup properly.
 
 ## Steps
 
@@ -86,11 +95,13 @@ re-runnable over the record.
 2. Installer and renderer user-scope branch, state `source_scope` (tests against a temp HOME).
 3. Install, uninstall, verify and repair wiring (tests).
 4. Org apply test, docs (user-scope example and restrictions in `docs/contributors/adding-hook-support.md`), PR into `staging`.
+5. (Follow-up, owner: agents-environment-config maintainers) Dedup an identical hook declared by several items: share
+   one marked entry with an owner list (`# aec:a.x,b.y`), removed when the last owner goes. Ships with a release that
+   drops the legacy unmarked path. Separate PR; not needed for this one.
 
 ## Out of scope
 
 - A downstream org catalog entry that ships a user-scope skill (separate repo, follows this).
 - Unrelated cleanups noticed while working (plan-label marker copying, worktree-pruning exit codes): separate PRs.
-- Known limit, same as repo scope: a hook entry that exactly matches one already in the settings file is treated
-  as aec's own, so uninstall removes it. Distinguishing a hand-written identical entry needs an ownership marker in
-  the settings schema; follow-up.
+- A hand-written entry identical to aec's is no longer taken as aec's: ownership is the marker, so uninstall leaves it.
+  Entries written before the marker are removed by recorded fingerprint (failure model item 3).

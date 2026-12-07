@@ -181,7 +181,7 @@ class TestRepairRepo:
         assert any(r.repaired for r in results)
         assert [s.status for s in verify_repo(repo_root)] == [Drift.OK]
         settings = json.loads((repo_root / ".claude/settings.json").read_text())
-        assert settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"] == "echo hi"
+        assert settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"] == "echo hi # aec:skill.demo"
 
     def test_repair_healthy_repo_is_noop(self, tmp_path):
         from aec.lib.hooks.drift import repair_repo
@@ -786,7 +786,7 @@ class TestUnguardedScriptCommands:
         assert any(r.repaired for r in repair_repo(repo_root))
         settings = json.loads((repo_root / ".claude/settings.json").read_text())
         cmds = {h["hooks"][0]["command"] for h in settings["hooks"]["PostToolUse"]}
-        assert cmds == {"echo one", "echo two"}
+        assert cmds == {"echo one # aec:skill.demo", "echo two # aec:skill.demo"}
 
     def test_malformed_source_entry_does_not_crash_verify(self, tmp_path):
         from aec.lib.hooks.drift import Drift, verify_repo
