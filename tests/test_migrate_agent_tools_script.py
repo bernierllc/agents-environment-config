@@ -432,8 +432,27 @@ def test_rollback_puts_the_link_back_when_the_backup_cannot_be_made(tmp_path: Pa
     assert os.readlink(slot) == str(tmp_path / "now") and not list(slot.parent.glob(".aec-aside.*"))
 
 
-def test_rollback_keeps_the_replaced_link_when_python_cannot_start(tmp_path: Path):
-    """Codex r22: python3 failing to start after the old link is moved out (e.g. E2BIG) leaves that link aside, named."""
+def test_rollback_names_an_empty_aside_dir_left_after_restoring(tmp_path: Path):
+    """Codex r23: rmdir failing after the old link is deleted reports the empty directory, not a copy of the link."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    backup = _backup_for(home, slot, tmp_path / "original")
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    (shim / "rmdir").write_text('#!/bin/bash\ncase "$2" in */.aec-aside.*) exit 1 ;; esac\nexec /bin/rmdir "$@"\n')
+    (shim / "rmdir").chmod(0o755)
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
+                            env={"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}, capture_output=True, text=True)
+    assert os.readlink(slot) == str(tmp_path / "original"), rolled.stdout + rolled.stderr
+    assert "An empty directory is left at" in rolled.stdout and "A copy of the replaced link" not in rolled.stdout, rolled.stdout
+    assert not list(slot.parent.glob(".aec-aside.*/entry"))
+
+
+@pytest.mark.parametrize("code", [126, 1])
+def test_rollback_keeps_the_replaced_link_when_python_cannot_start(tmp_path: Path, code: int):
+    """Codex r22/r23: python3 failing to start (E2BIG, 126) or exiting 1 unexpectedly (an uncaught exception) after
+    the old link is moved out leaves that link aside, named; only an explicit result releases it."""
     home = _home(tmp_path)
     slot = home / ".claude" / "agents" / "agents-environment-config"
     slot.symlink_to(tmp_path / "now")
@@ -442,7 +461,7 @@ def test_rollback_keeps_the_replaced_link_when_python_cannot_start(tmp_path: Pat
     fake.mkdir()
     real = shutil.which("python3")
     (fake / "python3").write_text(
-        f'#!/bin/bash\n[ "$2" = "import os" ] && exec "{real}" "$@"\necho "Argument list too long" >&2\nexit 126\n')
+        f'#!/bin/bash\n[ "$2" = "import os" ] && exec "{real}" "$@"\necho "Argument list too long" >&2\nexit {code}\n')
     (fake / "python3").chmod(0o755)
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n",
                             env={"HOME": str(home), "PATH": f"{fake}:{os.environ['PATH']}"}, capture_output=True, text=True)

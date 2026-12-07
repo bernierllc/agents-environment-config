@@ -223,16 +223,20 @@ except OSError as e:
         print(f"; the link that was there could not be put back ({e2.strerror or e2})", end="")
         sys.exit(2)
     print("; the link that was there is back", end="")
-    sys.exit(1)' "$symlink_target" "$symlink_path" "$previous" 2>&1)" || rc=$?
-        # 0: the backed-up link is in the slot; 1: it is not, and the link that was there is back (or there was none).
-        # Anything else (2, or python3 not starting) leaves that link only aside, so it stays there and is named.
-        if [ -n "$aside" ] && [ "$rc" -le 1 ]; then
-            rm -- "$aside" && rmdir -- "$(dirname -- "$aside")" ||
+    sys.exit(10)' "$symlink_target" "$symlink_path" "$previous" 2>&1)" || rc=$?
+        # Only an explicit result releases the aside: 0, the backed-up link is in the slot; 10, it is not and the
+        # link that was there is back. Anything else (1 from an uncaught exception or with nothing to put back,
+        # 2, or python3 not starting) leaves that link only aside, so it stays there and is named.
+        if [ -n "$aside" ] && { [ "$rc" -eq 0 ] || [ "$rc" -eq 10 ]; }; then
+            if ! rm -- "$aside"; then
                 printf "  ${YELLOW}!${NC} A copy of the replaced link is left at %q\n" "$aside"
+            elif ! rmdir -- "$(dirname -- "$aside")"; then
+                printf "  ${YELLOW}!${NC} An empty directory is left at %q\n" "$(dirname -- "$aside")"
+            fi
         fi
         if [ "$rc" -ne 0 ]; then
             printf "  ${YELLOW}!${NC} Not restored: %q: %s\n" "$symlink_path" "$err"
-            if [ -n "$aside" ] && [ "$rc" -gt 1 ]; then
+            if [ -n "$aside" ] && [ "$rc" -ne 10 ]; then
                 printf "      the link that was there is kept at %q → %q\n" "$aside" "$previous"
             fi
             failed=1
