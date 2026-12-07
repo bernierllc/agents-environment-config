@@ -71,7 +71,10 @@ not a changed requirement.
    and verify refuse and write nothing; the message says how to finish by hand. No new persistence points are
    added. A command that cannot take a trailing ` # aec:<key>` without changing what it does (it ends in a
    backslash) is unmarkable like the other forms and is refused at validation, as are empty `hooks` groups and
-   non-object entries.
+   non-object entries. The marker counts as ownership only in shell comment position (not after an escaped
+   space), and an outdated record is reported STALE even when a hook also reads MISSING. Known limitation: the
+   contract holds while the environment is unchanged between the interruption and the re-run; the rest is split
+   into `2026-12-07-hook-install-crash-recovery.md`.
 2. **State is a map, not a proof.** State names the agents and files to look in (saved before the first write), keeps
    the per-hook records that drift compares, and lists the event lists the install created. It is saved after each file
    is written; the item version and file hash change last, so an interrupted install reads as out of date (verify

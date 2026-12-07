@@ -1025,6 +1025,59 @@ def test_verify_reports_an_interrupted_upgrade_as_stale_and_repair_finishes_it(h
     assert all(s.status is Drift.OK for s in verify_repo(home))
 
 
+def _interrupted_upgrade(home, tmp_path):
+    dst = _install(_make_skill(tmp_path / "src"), home)
+    data = json.loads((dst / "hooks.json").read_text())
+    data["version"] = "2.0.0"
+    (dst / "hooks.json").write_text(json.dumps(data))
+    with patch.object(hook_state, "save_state", side_effect=_fail_save_number(3)):
+        with pytest.raises(OSError):
+            install_item_hooks(item_type="skill", item_key=NAME, item_version="2.0.0",
+                               item_dir=dst, repo_root=home, agents=["claude"])
+    return dst
+
+
+def test_recovery_contract_rerun_install_and_verify_never_says_ok_until_then(home, tmp_path):
+    dst = _interrupted_upgrade(home, tmp_path)
+    assert not any(s.status is Drift.OK and s.hook_id == "" for s in verify_repo(home))
+    assert any(s.status is Drift.STALE for s in verify_repo(home))
+    install_item_hooks(item_type="skill", item_key=NAME, item_version="2.0.0",
+                       item_dir=dst, repo_root=home, agents=["claude"])  # the recovery: re-run
+    assert all(s.status is Drift.OK for s in verify_repo(home))
+
+
+def test_an_outdated_record_is_stale_even_when_a_hook_also_reads_missing(home, tmp_path):
+    _interrupted_upgrade(home, tmp_path)
+    settings = home / ".claude" / "settings.json"
+    settings.write_text("{}")  # the hook entry is gone: MISSING
+    statuses = verify_repo(home)
+    assert any(s.status is Drift.MISSING for s in statuses)
+    assert any(s.status is Drift.STALE and s.hook_id == "" for s in statuses)
+
+
+def test_a_marker_after_an_escaped_space_is_not_ownership_and_uninstall_keeps_the_hook(home, tmp_path):
+    from aec.lib.hooks.installer import _owned
+    marker = f"# aec:skill.{NAME}"
+    escaped = f"printf '%s\\n' foo\\ {marker}"
+    assert _run_sh(escaped) != "foo\n"  # sh reads the marker as an argument, not a comment
+    assert not _owned({"command": escaped}, marker)
+    assert not _owned({"command": f"printf %s foo\\\\\\ {marker}"}, marker)  # three backslashes: odd
+    assert _owned({"command": f"printf %s foo\\\\ {marker}"}, marker)  # two: the space is real
+    assert _owned({"command": f"echo hi {marker}"}, marker)
+
+    settings = home / ".claude" / "settings.json"
+    src = _make_skill(tmp_path / "src")
+    _wire(src, home, agents=["claude"])
+    data = json.loads(settings.read_text())
+    data["hooks"].setdefault("PreToolUse", []).append(
+        {"matcher": "Edit", "hooks": [{"type": "command", "command": escaped}]})
+    settings.write_text(json.dumps(data))
+    remove_item_hooks(item_type="skill", item_key=NAME, repo_root=home)
+    kept = [h["command"] for g in json.loads(settings.read_text())["hooks"]["PreToolUse"]
+            for h in g["hooks"]]
+    assert kept == [escaped]
+
+
 def test_a_link_with_no_recorded_target_is_refused_by_install_uninstall_and_verify(home, tmp_path):
     original = tmp_path / "d1" / "settings.json"
     original.parent.mkdir()

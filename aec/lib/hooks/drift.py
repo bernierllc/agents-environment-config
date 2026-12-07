@@ -296,11 +296,13 @@ def verify_repo(repo_root: Path) -> List[HookStatus]:
                         hook_id=hook_id, agent=agent, status=Drift.MISSING,
                         recorded_pointer="",
                     ))
-        if (not unfinished and all(s.status is Drift.OK for s in statuses[first:])
+        if (not unfinished and not any(s.status is Drift.STALE for s in statuses[first:])
                 and _record_outdated(repo_root, item_type, item_key, st)):
-            # Every hook reads OK, yet the saved version or manifest hash differs from the
-            # source today (an upgrade whose final save failed): the record is not trusted
-            # to be complete, so the item is STALE, never OK. Repair re-runs the install.
+            # The saved version or manifest hash differs from the source today (an upgrade
+            # whose final save failed): the record is not trusted to be complete, so the item
+            # is STALE, never OK, whatever else reads MISSING. Judged independently of the
+            # hook rows; skipped only when a hook row already says STALE.
+            # Repair re-runs the install.
             statuses.append(HookStatus(
                 item_type=item_type, item_key=item_key, hook_id="", agent="",
                 status=Drift.STALE, recorded_pointer=""))

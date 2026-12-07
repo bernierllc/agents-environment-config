@@ -673,7 +673,7 @@ class TestUnguardedScriptCommands:
         hooks_json.write_text(json.dumps(data))
 
         assert sorted((s.hook_id, s.status) for s in verify_repo(repo_root)) == [
-            ("lint", Drift.OK), ("new", Drift.MISSING)]
+            ("", Drift.STALE), ("lint", Drift.OK), ("new", Drift.MISSING)]
         assert any(r.repaired for r in repair_repo(repo_root))
         assert [s.status for s in verify_repo(repo_root)] == [Drift.OK] * 2
 
@@ -704,7 +704,8 @@ class TestUnguardedScriptCommands:
                 "id": "lint", "event": "on_file_edit", "command": "true",
                 "description": "d"}],
         }))
-        assert [s.status for s in verify_repo(repo_root)] == [Drift.MISSING]
+        # MISSING, plus the item-level STALE: the manifest changed since the record was saved.
+        assert [s.status for s in verify_repo(repo_root)] == [Drift.MISSING, Drift.STALE]
 
     def test_agent_unblocked_since_install_is_missing(self, tmp_path):
         from aec.lib.hooks.drift import Drift, repair_repo, verify_repo
@@ -755,8 +756,8 @@ class TestUnguardedScriptCommands:
         assert [s.status for s in verify_repo(repo_root)] == [Drift.OK]
 
         write("echo one", "echo two")
-        assert sorted(s.status for s in verify_repo(repo_root)) == [
-            Drift.MISSING, Drift.OK]
+        assert sorted(s.status for s in verify_repo(repo_root)) == sorted(
+            [Drift.MISSING, Drift.OK, Drift.STALE])
         assert any(r.repaired for r in repair_repo(repo_root))
         assert [s.status for s in verify_repo(repo_root)] == [Drift.OK] * 2
 

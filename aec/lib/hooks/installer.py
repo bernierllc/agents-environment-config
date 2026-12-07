@@ -387,9 +387,19 @@ def _commands(node):
 
 
 def _owned(entry, marker: str) -> bool:
-    """True if `entry` carries `marker` as the trailing comment of a command."""
-    return any(c.endswith(marker) and c[:-len(marker)][-1:] in (" ", "\n")
-               for c in _commands(entry))
+    """True if `entry` carries `marker` as the trailing comment of a command.
+
+    The separator before `#` must be real whitespace to the shell: after an odd run of
+    backslashes (`foo\\ # aec:x`) it is escaped, the `#` is argument text, not a comment.
+    """
+    def commented(c: str) -> bool:
+        if not c.endswith(marker):
+            return False
+        head = c[:-len(marker)]
+        if head[-1:] not in (" ", "\n"):
+            return False
+        return (len(head[:-1]) - len(head[:-1].rstrip("\\"))) % 2 == 0
+    return any(commented(c) for c in _commands(entry))
 
 
 def _mark_commands(node, marker: str):

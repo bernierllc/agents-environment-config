@@ -172,7 +172,14 @@ Prompt hooks (no `command`) and exec-form hooks (`args`) are not supported for C
 Cursor, at user or repo scope: they cannot carry the ownership marker, so validation fails with an
 error naming the skill, the hook and the reason. Use a shell `command`. A command that ends in a
 backslash, an empty `hooks` group and a non-object entry in `hooks` are refused the same way. If an
-install was interrupted, `aec hooks verify` reports it STALE and `--repair` (or re-running the install)
-finishes it; for a symlinked settings file whose earlier target aec never recorded, aec refuses and
-tells you how to clean up by hand. Support is tracked as step 6 of
-`plans/2026-12-06-user-scope-hooks.md`.
+install was interrupted, **re-run the same install**: `aec hooks verify` reports it STALE, never OK,
+until then (also when another hook of the item reads MISSING), and `--repair` does the same re-run. For
+a symlinked settings file whose earlier target aec never recorded, aec refuses and tells you how to
+clean up by hand. A command counts as aec's only when the marker is a real shell comment: after an
+escaped space (`foo\ # aec:...`) the `#` is argument text, so uninstall leaves that hand-written hook.
+Support for prompt and exec-form hooks is tracked as step 6 of `plans/2026-12-06-user-scope-hooks.md`.
+
+Known limitation: this holds while the environment is unchanged between the interruption and the
+re-run. An interrupted reinstall followed by a retargeted settings link, a smaller agent list, or a
+lost state file is not recovered automatically; it is tracked in
+`plans/2026-12-07-hook-install-crash-recovery.md`.
