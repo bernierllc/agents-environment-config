@@ -432,7 +432,9 @@ def test_rollback_names_the_error_when_a_link_cannot_be_made(tmp_path: Path):
     assert "could not be put back" in rolled.stdout, rolled.stdout
     kept = _aside_entries(slot)
     assert len(kept) == 1 and os.readlink(kept[0]) == str(tmp_path / "now")
-    assert f"kept at {_bash_q(kept[0], env)} → {_bash_q(tmp_path / 'now', env)}" in rolled.stdout, rolled.stdout
+    # the whole line, so a target that only starts with the expected path (now.bak) fails
+    assert f"      the link that was there is kept at {_bash_q(kept[0], env)} → {_bash_q(tmp_path / 'now', env)}" \
+        in rolled.stdout.splitlines(), rolled.stdout
     assert slot.read_text() == "mine\n"
 
 
@@ -578,7 +580,9 @@ def test_rollback_keeps_the_replaced_link_when_python_cannot_start(tmp_path: Pat
     assert "Not restored" in rolled.stdout, rolled.stdout
     kept = _aside_entries(slot)
     assert len(kept) == 1 and os.readlink(kept[0]) == str(tmp_path / "now")
-    assert f"kept at {_bash_q(kept[0], env)} → {_bash_q(tmp_path / 'now', env)}" in rolled.stdout, rolled.stdout
+    # the whole line, so a target that only starts with the expected path (now.bak) fails
+    assert f"      the link that was there is kept at {_bash_q(kept[0], env)} → {_bash_q(tmp_path / 'now', env)}" \
+        in rolled.stdout.splitlines(), rolled.stdout
     assert not os.path.lexists(slot)
 
 
