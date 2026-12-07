@@ -30,6 +30,11 @@ unit of impact lives — not a contract.
 - [Windows junctions without `cmd /c`](2026-12-06-windows-junction-cmd-quoting.md): junction creation and the
   `dir /al` fallback pass paths through `cmd`, which splits a path containing `&` or `^`. Fix: `_winapi.CreateJunction`
   and `os.readlink`, no shell. Split out of #241's round 8 review, which fixed `remove_symlink`. Proposed.
+- [User-scope hooks: recovery from interrupted installs and shell-safe ownership](2026-12-07-hook-install-crash-recovery.md):
+  an interrupted `scope: user` hook install is detected and finished or removed by aec, and aec recognises its own
+  entries by shell grammar, never by look-alike text. Carries the six open findings from #243's review verbatim as
+  its acceptance list; the implementation is on branch `feat/user-scope-hooks` at `ca71803c`. Split out of #243
+  (Program Cop ruling #218). Approved, owner: agents-environment-config maintainers.
 - [Extra protected checks opt-in](2026-12-05-extra-protected-checks-opt-in.md): the canonical `main-via-staging.yml`
   cannot carry a repo's `EXTRA_PROTECTED_CHECKS`, so consumers hand-edit their copies and a re-vendor would silently
   drop it. The opt-in moves to a repo-owned file the detector step reads, with tests, then consumers return to a
