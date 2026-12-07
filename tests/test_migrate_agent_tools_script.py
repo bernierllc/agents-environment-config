@@ -1,5 +1,6 @@
 """scripts/migrate-to-agent-tools.sh: only the exact Claude links AEC wrote are removed, and reruns succeed."""
 
+import glob
 import os
 import shutil
 import stat
@@ -18,6 +19,12 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="bash script")
 def _run(home: Path, answer: str = "y\n") -> subprocess.CompletedProcess:
     env = {"HOME": str(home), "PATH": os.environ["PATH"]}
     return subprocess.run(["bash", str(SCRIPT)], input=answer, env=env, capture_output=True, text=True)
+
+
+def _aside_entries(slot: Path) -> list:
+    """Entries moved aside beside the slot. glob.glob, not Path.glob: before Python 3.13 Path.glob drops a dangling
+    symlink (it tests exists(), not lexists()), and a kept link usually points at a target that is gone."""
+    return [Path(p) for p in glob.glob(str(slot.parent / ".aec-aside.*" / "entry"))]
 
 
 def _home(tmp_path: Path) -> Path:
@@ -357,7 +364,7 @@ def test_rollback_keeps_an_entry_swapped_in_after_the_last_check(tmp_path: Path)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
     assert rolled.returncode == 0, rolled.stdout + rolled.stderr
-    kept = list(slot.parent.glob(".aec-aside.*/entry"))
+    kept = _aside_entries(slot)
     assert len(kept) == 1 and kept[0].read_text() == "mine\n", rolled.stdout
     assert "kept at" in rolled.stdout
 
@@ -416,7 +423,7 @@ def test_rollback_names_the_error_when_a_link_cannot_be_made(tmp_path: Path):
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "File exists" in rolled.stdout, rolled.stdout
     assert "could not be put back" in rolled.stdout and "kept at" in rolled.stdout and str(tmp_path / "now") in rolled.stdout
-    kept = list(slot.parent.glob(".aec-aside.*/entry"))
+    kept = _aside_entries(slot)
     assert len(kept) == 1 and os.readlink(kept[0]) == str(tmp_path / "now")
     assert slot.read_text() == "mine\n"
 
@@ -464,7 +471,7 @@ def test_rollback_names_an_empty_aside_dir_left_after_restoring(tmp_path: Path):
                             env={"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}, capture_output=True, text=True)
     assert os.readlink(slot) == str(tmp_path / "original"), rolled.stdout + rolled.stderr
     assert "An empty directory is left at" in rolled.stdout and "A copy of the replaced link" not in rolled.stdout, rolled.stdout
-    assert not list(slot.parent.glob(".aec-aside.*/entry"))
+    assert not _aside_entries(slot)
 
 
 def test_rollback_fails_when_a_confirmed_replacement_cannot_be_made(tmp_path: Path):
@@ -561,7 +568,7 @@ def test_rollback_keeps_the_replaced_link_when_python_cannot_start(tmp_path: Pat
                             env={"HOME": str(home), "PATH": f"{fake}:{os.environ['PATH']}"}, capture_output=True, text=True)
     assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "kept at" in rolled.stdout, rolled.stdout
-    kept = list(slot.parent.glob(".aec-aside.*/entry"))
+    kept = _aside_entries(slot)
     assert len(kept) == 1 and os.readlink(kept[0]) == str(tmp_path / "now") and str(kept[0]) in rolled.stdout.replace("\\", "")
     assert not os.path.lexists(slot)
 
