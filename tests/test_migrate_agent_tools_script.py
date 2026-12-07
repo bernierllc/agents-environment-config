@@ -246,3 +246,72 @@ def test_rollback_runs_through_a_symlink_in_another_directory(tmp_path: Path):
     result = subprocess.run(["bash", str(link)], input="", env=env, capture_output=True, text=True)
     assert result.returncode == 1
     assert "Usage:" in result.stdout, result.stdout + result.stderr
+
+
+def _cursor_home(tmp_path: Path) -> tuple:
+    home = _home(tmp_path)
+    old_rules = tmp_path / "old-rules"
+    old_rules.mkdir()
+    rules = home / ".cursor" / "rules" / "agents-environment-config"
+    rules.parent.mkdir(parents=True)
+    (home / ".cursor" / "commands").mkdir(parents=True)
+    rules.symlink_to(old_rules)
+    return home, rules, old_rules
+
+
+def test_rollback_keeps_a_rules_link_whose_target_ends_in_a_newline(tmp_path: Path):
+    """Codex r15: a target equal to migration's link plus a newline is not migration's link."""
+    home, rules, _ = _cursor_home(tmp_path)
+    assert _run(home).returncode == 0
+    target = str(REPO / ".cursor" / "rules") + "\n"
+    rules.unlink()
+    rules.symlink_to(target)
+
+    rolled = _migrate_then_rollback(home)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert os.readlink(rules) == target
+
+
+def test_rollback_keeps_a_rules_link_a_later_setup_wrote_from_another_checkout(tmp_path: Path):
+    """Codex r15: the backup's own record, not today's marker, says what migration wrote."""
+    home, rules, _ = _cursor_home(tmp_path)
+    assert _run(home).returncode == 0
+    other = tmp_path / "checkout-b"
+    (other / ".cursor" / "rules").mkdir(parents=True)
+    marker = home / ".agent-tools" / ".aec-managed"
+    marker.write_text(marker.read_text().replace(str(REPO), str(other)))
+    rules.unlink()
+    rules.symlink_to(other / ".cursor" / "rules")
+
+    rolled = _migrate_then_rollback(home)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert os.readlink(rules) == str(other / ".cursor" / "rules")
+
+
+def test_rollback_restores_the_rules_link_migration_wrote(tmp_path: Path):
+    home, rules, old_rules = _cursor_home(tmp_path)
+    assert _run(home).returncode == 0
+    backup = next(home.glob(".agent-tools-backup-*"))
+    assert f"{rules} -> {REPO / '.cursor' / 'rules'}" in (backup / "created.txt").read_text()
+
+    rolled = _migrate_then_rollback(home)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert os.readlink(rules) == str(old_rules)
+
+
+@pytest.mark.parametrize("kind", ["agents", "skills"])
+def test_rollback_of_an_older_backup_restores_the_claude_link_that_migration_wrote(tmp_path: Path, kind: str):
+    """Codex r15: older migrations relinked the Claude slots through ~/.agent-tools and wrote no created.txt."""
+    home = _home(tmp_path)
+    original = tmp_path / "original"
+    original.mkdir()
+    slot = home / ".claude" / kind / "agents-environment-config"
+    slot.symlink_to(home / ".agent-tools" / kind / "agents-environment-config")
+    backup = home / ".agent-tools-backup-20250101_000000"
+    backup.mkdir()
+    (backup / "symlinks.txt").write_text(f"{slot} -> {original}\n")
+
+    env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\n", env=env, capture_output=True, text=True)
+    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert os.readlink(slot) == str(original)

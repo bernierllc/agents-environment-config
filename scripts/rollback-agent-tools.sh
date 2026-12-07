@@ -13,6 +13,7 @@ NC='\033[0m' # No Color
 
 # Target directories
 AGENT_TOOLS_DIR="$HOME/.agent-tools"
+CLAUDE_DIR="$HOME/.claude"
 CURSOR_DIR="$HOME/.cursor"
 
 # Check for backup directory argument
@@ -86,23 +87,34 @@ fi
 # --- Restore old symlinks ---
 echo -e "\n${BLUE}Restoring old symlinks...${NC}\n"
 
-# raw_target <path>: the link text byte for byte (-n: no delimiter on GNU or BSD; the sentinel keeps trailing newlines)
+# raw_target <path>: sets RAW to the link text byte for byte. -n: no delimiter on GNU or BSD; the
+# sentinel keeps trailing newlines, and RAW is a variable because $(...) around it would strip them again.
 raw_target() {
-    local raw
-    raw="$(readlink -n "$1"; printf x)"
-    printf '%s' "${raw%x}"
+    RAW="$(readlink -n "$1"; printf x)"
+    RAW="${RAW%x}"
 }
 
-# The exact link migrate-to-agent-tools.sh writes into a slot it replaces, or nothing.
-# The rules link names the checkout, which the migration marker records.
+# migration_link_for <slot>: sets MIGRATED to the exact link the migration that made this backup left
+# in that slot, or empty when it left the slot empty. This version writes created.txt beside symlinks.txt.
+# An older backup has none; older migrations always wrote these links, and the Cursor rules link named
+# the checkout, which only the marker records (it may name a later setup's checkout, whose link is AEC's too).
 MIGRATED_REPO_ROOT=""
 if [ -f "$AGENT_TOOLS_DIR/.aec-managed" ]; then
     MIGRATED_REPO_ROOT="$(sed -n 's/^# Source: //p' "$AGENT_TOOLS_DIR/.aec-managed" | head -1)"
 fi
 migration_link_for() {
+    MIGRATED=""
+    if [ -f "$BACKUP_DIR/created.txt" ]; then
+        while IFS= read -r entry; do
+            case "$entry" in "$1 -> "*) MIGRATED="${entry#"$1 -> "}"; return 0 ;; esac
+        done < "$BACKUP_DIR/created.txt"
+        return 0
+    fi
     case "$1" in
-        "$CURSOR_DIR/commands/agents-environment-config") printf '%s' "$AGENT_TOOLS_DIR/commands/agents-environment-config" ;;
-        "$CURSOR_DIR/rules/agents-environment-config") [ -n "$MIGRATED_REPO_ROOT" ] && printf '%s' "$MIGRATED_REPO_ROOT/.cursor/rules" ;;
+        "$CLAUDE_DIR/agents/agents-environment-config") MIGRATED="$AGENT_TOOLS_DIR/agents/agents-environment-config" ;;
+        "$CLAUDE_DIR/skills/agents-environment-config") MIGRATED="$AGENT_TOOLS_DIR/skills/agents-environment-config" ;;
+        "$CURSOR_DIR/commands/agents-environment-config") MIGRATED="$AGENT_TOOLS_DIR/commands/agents-environment-config" ;;
+        "$CURSOR_DIR/rules/agents-environment-config") [ -n "$MIGRATED_REPO_ROOT" ] && MIGRATED="$MIGRATED_REPO_ROOT/.cursor/rules" ;;
     esac
     return 0
 }
@@ -114,8 +126,10 @@ while IFS= read -r line; do
 
     if [ -n "$symlink_path" ] && [ -n "$symlink_target" ]; then
         if [ -L "$symlink_path" ]; then
-            current="$(raw_target "$symlink_path")"
-            migrated="$(migration_link_for "$symlink_path")"
+            raw_target "$symlink_path"
+            current="$RAW"
+            migration_link_for "$symlink_path"
+            migrated="$MIGRATED"
             if [ "$current" = "$symlink_target" ]; then
                 echo -e "  ${GREEN}✓${NC} Already in place: $symlink_path → $symlink_target"
                 continue

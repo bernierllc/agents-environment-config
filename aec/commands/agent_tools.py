@@ -242,6 +242,15 @@ def migrate(dry_run: bool = False) -> None:
         CURSOR_DIR / "commands" / "agents-environment-config",
     ]
 
+    # setup no longer relinks the Claude agents slot, so only AEC's exact link leaves it; any other
+    # link there (an alias, a private catalog) may carry per-agent links and is left alone, as in the shell script.
+    from .install import is_aec_agents_catalog_link
+
+    claude_agents_link = CLAUDE_DIR / "agents" / "agents-environment-config"
+    if is_symlink(claude_agents_link) and not is_aec_agents_catalog_link(claude_agents_link, AGENT_TOOLS_DIR):
+        symlinks_to_backup.remove(claude_agents_link)
+        Console.notice(f"Left alone: {claude_agents_link} -> {get_symlink_target(claude_agents_link)} is not AEC's catalog link")
+
     backup_content = []
     for symlink in symlinks_to_backup:
         if is_symlink(symlink):

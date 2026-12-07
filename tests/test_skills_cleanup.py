@@ -254,6 +254,45 @@ class TestAgentsCatalogLinkCleanup:
         agent_tools.setup(dry_run=False)
         assert not os.path.lexists(claude / "agents" / "agents-environment-config")
 
+    def test_migrate_keeps_an_alias_that_carries_per_agent_links(self, temp_dir: Path, monkeypatch):
+        """Codex r15: setup no longer relinks the slot, so an alias of the catalog stays and its per-agent links resolve."""
+        from aec.commands import agent_tools
+        from aec.lib import get_repo_root
+
+        claude = temp_dir / ".claude"
+        (claude / "agents").mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(temp_dir))
+        monkeypatch.setattr(agent_tools, "CLAUDE_DIR", claude)
+        monkeypatch.setattr(agent_tools, "CURSOR_DIR", temp_dir / ".cursor")
+        monkeypatch.setattr(agent_tools, "AGENT_TOOLS_DIR", temp_dir / ".agent-tools")
+        alias = temp_dir / "catalog-alias"
+        alias.symlink_to(get_repo_root() / ".claude" / "agents")
+        slot = claude / "agents" / "agents-environment-config"
+        slot.symlink_to(alias)
+        name = next((get_repo_root() / ".claude" / "agents").glob("*.md")).name
+        mine = claude / "agents" / "my-agent.md"
+        mine.symlink_to(f"agents-environment-config/{name}")
+
+        agent_tools.migrate(dry_run=False)
+        assert os.readlink(slot) == str(alias)
+        assert mine.exists(), "per-agent link must still resolve"
+
+    def test_migrate_removes_aecs_exact_agents_link(self, temp_dir: Path, monkeypatch):
+        from aec.commands import agent_tools
+        from aec.lib import get_repo_root
+
+        claude = temp_dir / ".claude"
+        (claude / "agents").mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(temp_dir))
+        monkeypatch.setattr(agent_tools, "CLAUDE_DIR", claude)
+        monkeypatch.setattr(agent_tools, "CURSOR_DIR", temp_dir / ".cursor")
+        monkeypatch.setattr(agent_tools, "AGENT_TOOLS_DIR", temp_dir / ".agent-tools")
+        slot = claude / "agents" / "agents-environment-config"
+        slot.symlink_to(get_repo_root() / ".claude" / "agents")
+
+        agent_tools.migrate(dry_run=False)
+        assert not os.path.lexists(slot)
+
 
 class TestParseSelection:
     """Test range/selection parsing for skill install prompt."""
