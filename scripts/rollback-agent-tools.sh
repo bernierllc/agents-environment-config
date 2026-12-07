@@ -145,7 +145,9 @@ raw_target() {
 # Rollback cannot tell who made a link that is in a slot now, so it never decides: the person does.
 # symlinks.txt is read on fd 3 so the answers come from stdin.
 # shortcut: one "path -> target" per line cannot hold a newline in a path or target; O4's manifest fixes that.
+failed=0
 while IFS= read -r line <&3; do
+    previous=""  # the link this run removed from the slot, put back if the backed-up one cannot be made
     symlink_path="${line%% -> *}"
     symlink_target="${line#* -> }"
     [ "$symlink_path" != "$line" ] || continue
@@ -171,7 +173,7 @@ while IFS= read -r line <&3; do
             rc=0
             remove_aec_link "$symlink_path" "$current" || rc=$?
             case $rc in
-                0) ;;
+                0) previous="$current" ;;
                 2) printf "  ${YELLOW}!${NC} Left alone: %q changed while waiting; it is kept at %q; not restored\n" "$symlink_path" "$KEPT"
                    continue ;;
                 3) printf "  ${YELLOW}!${NC} Left alone: %q; no directory could be made beside it to replace it safely; not restored\n" "$symlink_path"
@@ -192,13 +194,28 @@ while IFS= read -r line <&3; do
         esac
         # symlink(2) makes the link at exactly this path or fails if anything is there, even a directory;
         # ln would put it inside a directory. The target is an argument, so one spelled like an option (-f) is literal.
-        # A failure prints the OS error (e.g. File exists when the slot was taken again), not a guess.
-        if ! err="$(python3 -c 'import os, sys
+        # A failure prints the OS error (e.g. File exists when the slot was taken again), not a guess, and
+        # puts back the link this run removed, the same way, so nothing that took the slot is replaced.
+        rc=0
+        err="$(python3 -c 'import os, sys
+target, slot, previous = sys.argv[1:4]
 try:
-    os.symlink(sys.argv[1], sys.argv[2])
+    os.symlink(target, slot)
 except OSError as e:
-    sys.exit(e.strerror or str(e))' "$symlink_target" "$symlink_path" 2>&1)"; then
+    print(e.strerror or e, end="")
+    if not previous:
+        sys.exit(1)
+    try:
+        os.symlink(previous, slot)
+    except OSError as e2:
+        print(f"; the link that was there could not be put back ({e2.strerror or e2})", end="")
+        sys.exit(2)
+    print("; the link that was there is back", end="")
+    sys.exit(1)' "$symlink_target" "$symlink_path" "$previous" 2>&1)" || rc=$?
+        if [ "$rc" -ne 0 ]; then
             printf "  ${YELLOW}!${NC} Not restored: %q: %s\n" "$symlink_path" "$err"
+            [ "$rc" -ne 2 ] || printf "      it was → %q\n" "$previous"
+            failed=1
             continue
         fi
         if [ -e "$resolved" ]; then
@@ -227,3 +244,7 @@ echo ""
 echo -e "${BLUE}To re-run the migration:${NC}"
 echo "  ./scripts/migrate-to-agent-tools.sh"
 echo ""
+if [ "$failed" -ne 0 ]; then
+    echo -e "${RED}Some links were not restored; see the Not restored lines above${NC}" >&2
+    exit 1
+fi

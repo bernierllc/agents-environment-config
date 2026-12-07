@@ -120,7 +120,8 @@ def remove_symlink(path: Path) -> bool:
     """
     path = Path(path)
 
-    if not path.exists() and not is_symlink(path):
+    # lstat only: path.exists() follows the link and raises when its target is unreadable
+    if not is_symlink(path):
         return False
 
     if IS_WINDOWS:
@@ -174,10 +175,10 @@ def remove_link_if(slot: Path, accepts: Callable[[str], bool]) -> Tuple[str, Opt
     try:
         os.rename(slot, aside)
     except FileNotFoundError:
-        aside_dir.rmdir()
+        _drop_aside_dir(aside_dir)
         return "absent", None
     except OSError as error:
-        aside_dir.rmdir()
+        _drop_aside_dir(aside_dir)
         return "failed", error
     try:
         moved = os.readlink(aside)
@@ -188,6 +189,14 @@ def remove_link_if(slot: Path, accepts: Callable[[str], bool]) -> Tuple[str, Opt
     aside_dir.rmdir()
     _forget_symlink(slot)
     return "removed", None
+
+
+def _drop_aside_dir(aside_dir: Path) -> None:
+    """Remove the empty aside directory after a rename that did not happen."""
+    try:
+        aside_dir.rmdir()
+    except OSError:  # an empty directory beside the slot is harmless; the caller reports the rename's outcome
+        pass
 
 
 def _forget_symlink(path: Path) -> None:

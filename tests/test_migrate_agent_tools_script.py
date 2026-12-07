@@ -375,7 +375,7 @@ def test_rollback_never_restores_into_something_that_took_the_slot(tmp_path: Pat
     (shim / "rm").chmod(0o755)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
-    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert rolled.returncode == 1  # Codex r21: a link not restored fails the run, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "✓ Restored" not in rolled.stdout, rolled.stdout
     assert not any(other.iterdir())
     if taken_by == "directory":
@@ -409,9 +409,23 @@ def test_rollback_names_the_error_when_a_link_cannot_be_made(tmp_path: Path):
     (shim / "rm").chmod(0o755)
     env = {"HOME": str(home), "PATH": f"{shim}:{os.environ['PATH']}"}
     rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env=env, capture_output=True, text=True)
-    assert rolled.returncode == 0, rolled.stdout + rolled.stderr
+    assert rolled.returncode == 1, rolled.stdout + rolled.stderr
     assert "Not restored" in rolled.stdout and "File exists" in rolled.stdout, rolled.stdout
+    assert "could not be put back" in rolled.stdout and str(tmp_path / "now") in rolled.stdout
     assert slot.read_text() == "mine\n"
+
+
+def test_rollback_puts_the_link_back_when_the_backup_cannot_be_made(tmp_path: Path):
+    """Codex r21: a backed-up target the OS refuses (too long) leaves the replaced link in place and exits 1."""
+    home = _home(tmp_path)
+    slot = home / ".claude" / "agents" / "agents-environment-config"
+    slot.symlink_to(tmp_path / "now")
+    backup = _backup_for(home, slot, "/" + "a" * 8192)
+    rolled = subprocess.run(["bash", str(ROLLBACK), str(backup)], input="y\ny\n", env={"HOME": str(home), "PATH": os.environ["PATH"]},
+                            capture_output=True, text=True)
+    assert rolled.returncode == 1, rolled.stdout + rolled.stderr
+    assert "Not restored" in rolled.stdout and "the link that was there is back" in rolled.stdout, rolled.stdout
+    assert os.readlink(slot) == str(tmp_path / "now")
 
 
 def test_migrate_removes_only_the_link_text_it_recorded(tmp_path: Path):

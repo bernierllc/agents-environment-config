@@ -369,6 +369,44 @@ class TestRemoveLinkIfFailures:
         assert outcome == "failed" and error.errno == 16
         assert os.readlink(slot) == "/aec/target" and not list(temp_dir.glob(".aec-aside.*"))
 
+    def test_rename_and_cleanup_fail(self, temp_dir: Path, monkeypatch):
+        """Codex r21: a cleanup failure never hides the rename error or raises."""
+        from pathlib import Path as P
+
+        from aec.lib import remove_link_if
+
+        slot = temp_dir / "slot"
+        slot.symlink_to("/aec/target")
+
+        def busy(*a, **k):
+            raise OSError(16, "Device or resource busy")
+
+        def denied(self):
+            raise PermissionError(13, "Permission denied")
+
+        monkeypatch.setattr(os, "rename", busy)
+        monkeypatch.setattr(P, "rmdir", denied)
+        outcome, error = remove_link_if(slot, lambda raw: True)
+        assert outcome == "failed" and error.errno == 16
+        assert os.readlink(slot) == "/aec/target"
+
+    @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX permissions, not root")
+    def test_unreadable_target_does_not_abort_cleanup(self, temp_dir: Path):
+        """Codex r21: removing the exact AEC link never follows it, so an unreadable ~/.agent-tools cannot strand it aside."""
+        from aec.commands.install import _cleanup_agents_catalog_link
+
+        agents, tools = temp_dir / ".claude" / "agents", temp_dir / ".agent-tools"
+        agents.mkdir(parents=True)
+        (tools / "agents").mkdir(parents=True)
+        slot = agents / "agents-environment-config"
+        slot.symlink_to(tools / "agents" / "agents-environment-config")
+        tools.chmod(0o000)
+        try:
+            _cleanup_agents_catalog_link(agents, tools)
+        finally:
+            tools.chmod(0o755)
+        assert not os.path.lexists(slot) and not list(agents.glob(".aec-aside.*"))
+
 
 class TestParseSelection:
     """Test range/selection parsing for skill install prompt."""
