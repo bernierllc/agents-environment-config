@@ -28,7 +28,7 @@ permissions: {}
 jobs:
   refresh:
     name: Review Gate Refresh
-    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04 # holds GATE_REFRESH_APP_* secrets: GitHub-hosted only, never the CI_RUNNER variable (5.2.3)
     timeout-minutes: 15
     env:
       # a secret cannot be tested in a step `if`; "true" only when both are set in this repo

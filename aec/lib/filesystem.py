@@ -3,9 +3,11 @@
 import os
 import platform
 import shutil
+import stat
 import subprocess
+import tempfile
 from pathlib import Path
-from typing import Optional, Union
+from typing import Callable, Optional, Tuple, Union
 
 from .config import IS_WINDOWS
 
@@ -118,23 +120,21 @@ def remove_symlink(path: Path) -> bool:
     """
     path = Path(path)
 
-    if not path.exists() and not is_symlink(path):
+    # lstat only: path.exists() follows the link and raises when its target is unreadable
+    if not is_symlink(path):
         return False
 
     if IS_WINDOWS:
         # On Windows, junctions are removed differently
         if _is_junction(path):
+            # os.rmdir (RemoveDirectoryW) removes the junction itself, never its target, and
+            # takes the path as one argument: `cmd /c rmdir` split paths containing & or ^.
             try:
-                # Use rmdir for junctions
-                result = subprocess.run(
-                    ["cmd", "/c", "rmdir", str(path)],
-                    capture_output=True,
-                )
-                if result.returncode == 0:
-                    _forget_symlink(path)
-                    return True
-            except Exception:
-                pass
+                path.rmdir()
+            except OSError:
+                return False
+            _forget_symlink(path)
+            return True
 
     # Standard removal
     try:
@@ -145,6 +145,58 @@ def remove_symlink(path: Path) -> bool:
         return False
     except Exception:
         return False
+
+
+def remove_link_if(slot: Path, accepts: Callable[[str], bool]) -> Tuple[str, Optional[Union[Path, OSError]]]:
+    """Remove the link at `slot` only if `accepts` its raw link text, checking the entry that is deleted.
+
+    The link text is read once. The entry is then renamed into a fresh directory beside the slot (the
+    same directory, so the rename never crosses volumes) and read again there, so an entry swapped in
+    after the first read is never deleted: it is kept, and its new path is returned.
+
+    Returns ("removed", None); ("absent", None) when nothing is at the slot; ("refused", None) when
+    what is there is not a link `accepts` (left in place); ("kept", path) when the entry changed during
+    the move or could not be removed (it is now at `path`); ("failed", error) when the entry could not be
+    moved aside, e.g. in a read-only directory (left in place; `error` is the OSError, for the caller to report).
+    """
+    try:
+        raw = os.readlink(slot)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:  # not a link
+        return "refused", None
+    if not accepts(raw):
+        return "refused", None
+    try:
+        aside_dir = Path(tempfile.mkdtemp(prefix=".aec-aside.", dir=slot.parent))
+    except OSError as error:  # nothing changed yet
+        return "failed", error
+    aside = aside_dir / slot.name
+    try:
+        os.rename(slot, aside)
+    except FileNotFoundError:
+        _drop_aside_dir(aside_dir)
+        return "absent", None
+    except OSError as error:
+        _drop_aside_dir(aside_dir)
+        return "failed", error
+    try:
+        moved = os.readlink(aside)
+    except OSError:  # something other than a link was swapped in
+        return "kept", aside
+    if not accepts(moved) or not remove_symlink(aside):
+        return "kept", aside
+    _drop_aside_dir(aside_dir)
+    _forget_symlink(slot)
+    return "removed", None
+
+
+def _drop_aside_dir(aside_dir: Path) -> None:
+    """Remove the empty aside directory; the outcome the caller reports is the rename's or the removal's."""
+    try:
+        aside_dir.rmdir()
+    except OSError:  # an empty directory beside the slot is harmless and never changes what happened to the link
+        pass
 
 
 def _forget_symlink(path: Path) -> None:
@@ -166,7 +218,7 @@ def is_symlink(path: Path) -> bool:
 
 
 def _is_junction(path: Path) -> bool:
-    """True for a Windows reparse point (junction), even one whose target is gone.
+    """True for a Windows junction, even one whose target is gone.
 
     lstat doesn't follow the link, so a junction left dangling by a moved
     checkout is still detected -- path.is_dir() would follow it and say no.
@@ -174,10 +226,21 @@ def _is_junction(path: Path) -> bool:
     if not IS_WINDOWS:
         return False
     try:
-        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+        st = os.lstat(path)
     except OSError:
         return False
-    return bool(attrs & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+    return _is_mount_point(st)
+
+
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # stat only defines the tag constants on Windows
+
+
+def _is_mount_point(st: os.stat_result) -> bool:
+    """A junction is a reparse point tagged MOUNT_POINT; symlinks carry the same attribute
+    with tag SYMLINK, and must go through unlink, not rmdir."""
+    return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT) and (
+        getattr(st, "st_reparse_tag", 0) == IO_REPARSE_TAG_MOUNT_POINT
+    )
 
 
 def is_our_symlink(path: Path) -> bool:

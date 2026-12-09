@@ -191,6 +191,7 @@ Plugin publishers: ship a `plugin.json` loadout alongside your plugin. See [docs
 - [Catalog: installing skills, rules, agents](docs/users/catalog.md)
 - [Discovery](docs/users/discovery.md)
 - [Lint hooks](docs/users/lint-hooks.md)
+- [Installing a user-scope hook by hand](docs/users/hand-installed-user-hooks.md)
 - [Port registry](docs/users/ports.md)
 - [Test runner & scheduler](docs/users/test-runner.md)
 - [Git essentials phase](docs/users/git-essentials.md)

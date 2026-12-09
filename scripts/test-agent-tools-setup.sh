@@ -121,7 +121,7 @@ assert_dir_exists() {
 assert_not_exists() {
     local path="$1"
     local description="$2"
-    if [ ! -e "$path" ]; then
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then  # -L: a dangling symlink fails -e but still exists
         pass "$description does not exist (expected)"
     else
         fail "$description should not exist"
@@ -187,9 +187,9 @@ test_old_structure() {
     assert_symlink_exists "$TEST_HOME/.agent-tools/rules/agents-environment-config" "~/.agent-tools/rules/agents-environment-config"
     assert_symlink_target "$TEST_HOME/.agent-tools/rules/agents-environment-config" ".agent-rules" "rules symlink"
 
-    # Check agent-specific symlinks point through ~/.agent-tools/
-    assert_symlink_target "$TEST_HOME/.claude/agents/agents-environment-config" ".agent-tools" "Claude agents symlink"
-    assert_symlink_target "$TEST_HOME/.claude/skills/agents-environment-config" ".agent-tools" "Claude skills symlink"
+    # The old whole-catalog Claude links are removed and not recreated
+    assert_not_exists "$TEST_HOME/.claude/agents/agents-environment-config" "Claude agents catalog link"
+    assert_not_exists "$TEST_HOME/.claude/skills/agents-environment-config" "Claude skills catalog link"
 
     cleanup_test_env
 }
@@ -277,15 +277,15 @@ test_rollback() {
     fi
 
     echo -e "\n${BLUE}Backup created at: $BACKUP_DIR${NC}\n"
-    assert_file_exists "$BACKUP_DIR/symlinks.txt" "symlinks.txt backup"
+    assert_file_exists "$BACKUP_DIR/links/claude-skills" "links/claude-skills backup"
 
     echo "Running rollback..."
     echo "y" | run_script "$SCRIPT_DIR/rollback-agent-tools.sh" "$BACKUP_DIR" 2>&1 | head -50
 
     echo -e "\n${BLUE}Verifying rollback results...${NC}\n"
 
-    # ~/.agent-tools/ should be removed
-    assert_not_exists "$TEST_HOME/.agent-tools" "~/.agent-tools/ (should be removed)"
+    # Rollback deletes nothing: ~/.agent-tools/ stays so links through it still resolve
+    assert_dir_exists "$TEST_HOME/.agent-tools" "~/.agent-tools/ (kept)"
 
     # Old symlinks should be restored (pointing to repo, not ~/.agent-tools/)
     assert_symlink_exists "$TEST_HOME/.claude/agents/agents-environment-config" "Restored Claude agents symlink"
