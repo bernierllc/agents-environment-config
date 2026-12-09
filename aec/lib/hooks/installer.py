@@ -301,16 +301,13 @@ def _merge_entries(config: dict, entries: List[dict]) -> dict:
     for entry in entries:
         arr = hooks.setdefault(entry["event_key"], [])
         new_payload = entry["payload"]
-        fp_new = fingerprint_hook(new_payload)
-        if any(fingerprint_hook(existing) == fp_new for existing in arr):
-            continue
         ident = _hook_identity(new_payload)
-        same = [i for i, existing in enumerate(arr) if ident[1] and _hook_identity(existing) == ident]
-        if same:
+        same = [i for i, existing in enumerate(arr) if _hook_identity(existing) == ident] if ident[1] else []
+        if same:  # also collapses duplicates already present, even when one matches exactly
             arr[same[0]] = new_payload
             for i in reversed(same[1:]):
                 del arr[i]
-        else:
+        elif not any(fingerprint_hook(existing) == fingerprint_hook(new_payload) for existing in arr):
             arr.append(new_payload)
     return merged
 

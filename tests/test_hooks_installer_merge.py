@@ -91,3 +91,12 @@ class TestMergeReplacesChangedSettings:
         b = {"matcher": "Edit", "hooks": [{"command": "guard"}]}
         result = _merge_entries({"hooks": {"PreToolUse": [a]}}, [{"event_key": "PreToolUse", "payload": b}])
         assert result["hooks"]["PreToolUse"] == [a, b]
+
+    def test_existing_duplicates_collapse_even_when_one_matches_exactly(self):
+        """A checkout already holding the old and the new entry (the pr-guard doubling)
+        ends with the new one only when the item's hooks are installed again."""
+        from aec.lib.hooks.installer import _merge_entries
+        old = {"hooks": [{"type": "command", "command": "guard", "timeout": 20}]}
+        new = {"hooks": [{"type": "command", "command": "guard", "timeout": 45}]}
+        result = _merge_entries({"hooks": {"PreToolUse": [old, new]}}, [{"event_key": "PreToolUse", "payload": new}])
+        assert result["hooks"]["PreToolUse"] == [new]
