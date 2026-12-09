@@ -185,14 +185,15 @@ idle_hours() {
 # live outside this checkout); clean including untracked files; no stash; and HEAD plus every ref other than
 # refs/remotes/* (branches, tags, notes) reachable from a branch tip its remotes advertise right now (`ls-remote`, the
 # same proof as the worktree's own "pushed": local refs/remotes/* go stale when a squash-merged branch is deleted).
-# Only a network remote proves a push: a URL scheme other than file://, or scp-style host:path, read from the config
-# as written (before insteadOf). A local path can name the submodule repo itself in more ways (a gitfile, ~,
-# %-encoding, an outside repo whose .git points back) than any check here sees, so a submodule whose only remotes are
-# local paths is kept (shortcut: an insteadOf rule that maps a network URL onto a local path is trusted as
-# written; a user who maps one onto the submodule repo itself defeats this). The advertised heads are fetched (objects only, no refs written) before the ancestry check, so
-# a remote that moved on since the last fetch is not mistaken for one missing the commit.
-# Every module repo under modules/ (a dir holding config, HEAD and objects/) must be one of the checked checkouts: `submodule deinit` and `git rm` leave the
-# repo (and its local branches) there with no checkout. Commits reachable only from refs/remotes/* or a reflog are
+# Only a network remote proves a push: every one of its URLs (git reads the first; a remote can hold several) has a
+# scheme other than file://, or is scp-style host:path, as written in the config (before insteadOf). A local path can
+# name the submodule repo itself in more ways (a gitfile, ~, %-encoding, an outside repo whose .git points back) than
+# any check here sees, so a submodule whose only remotes are local paths is kept. shortcut: an insteadOf rule or a
+# host (localhost:/path) that leads back to the submodule repo itself is trusted as written; neither is a normal setup.
+# The advertised heads are fetched (objects only, no refs written) before the ancestry check, so a remote that moved
+# on since the last fetch is not mistaken for one missing the commit.
+# Every module repo under modules/ (a dir holding config, HEAD and objects/) must be one of the checked checkouts:
+# `submodule deinit` and `git rm` leave the repo (and its local branches) there with no checkout. Commits reachable only from refs/remotes/* or a reflog are
 # dropped with it (a remote branch deleted unmerged, a `reset --hard`), the same as for the worktree's own branch.
 # Ignored files inside a submodule are dropped with it, the same policy as the worktree itself; .env* data anywhere
 # in the tree was already kept by env_data_reason. Keeping every submodule worktree forever kept every worktree of a
@@ -236,9 +237,13 @@ nested_checkout_reason() { # path
     tips=""
     while IFS= read -r remote; do
       [ -n "$remote" ] || continue
-      url="$(git -C "$d" config --get "remote.$remote.url" 2>/dev/null)" || continue
-      # a local path proves nothing (it may be the submodule repo itself); only a network remote counts
-      case "$url" in file://*) continue ;; *://*) ;; *) case "${url%%/*}" in *:*) ;; *) continue ;; esac ;; esac
+      out="$(git -C "$d" config --get-all "remote.$remote.url" 2>/dev/null)" || continue
+      # a local path proves nothing (it may be the submodule repo itself); only a remote whose every URL is network counts
+      url=net
+      while IFS= read -r c; do
+        case "$c" in file://*) url="" ;; *://*) ;; *) case "${c%%/*}" in *:*) ;; *) url="" ;; esac ;; esac
+      done <<<"$out"
+      [ -n "$url" ] || continue
       out="$(GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git -C "$d" ls-remote --heads -- "$remote" </dev/null 2>/dev/null)" \
         || { NESTED_WHY="could not read live refs of submodule $rel's remote $remote"; return 0; }
       out="$(cut -f1 <<<"$out" | tr '\n' ' ')"
@@ -266,13 +271,14 @@ nested_checkout_reason() { # path
     while IFS= read -r -d '' m; do
       [ -n "$m" ] || { NESTED_WHY="its submodule repos could not be fully listed"; return 0; }
       # a file named config under refs/ or logs/ (a branch called config) is not a repo
-      [ -f "${m%/config}/HEAD" ] && [ -d "${m%/config}/objects" ] || continue
+      # -L too: a symlinked HEAD, even a dangling one, still marks a repo (fails closed)
+      { [ -e "${m%/config}/HEAD" ] || [ -L "${m%/config}/HEAD" ]; } && [ -d "${m%/config}/objects" ] || continue
       rel="${m#"$mods"}"; rel="${rel%/config}"
       m="$(physical "${m%/config}")"
       if [ -z "$m" ] || ! grep -qxF -- "$m" <<<"$seen"; then
         NESTED_WHY="holds submodule repo $rel with no checked checkout (deinit or removed; its branches would be lost)"; return 0
       fi
-    done < <(find "$mods" -type f -name config -print0 2>/dev/null || printf '\0')
+    done < <(find "$mods" \( -type f -o -type l \) -name config -print0 2>/dev/null || printf '\0')
     found=1
   fi
   [ "$found" = 1 ] && NESTED_FORCE=--force

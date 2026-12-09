@@ -409,6 +409,28 @@ def test_a_submodule_commit_pushed_elsewhere_and_built_on_is_removed_without_a_p
     assert not wt.exists(), out
 
 
+@pytest.mark.parametrize("setup", ["first_url_is_self", "set_url_add"])
+def test_a_remote_with_a_local_url_among_several_proves_nothing(env, tmp_path, setup):
+    """git reads a remote's first URL; `config --get` returns the last. Any local URL disqualifies the remote."""
+    name = "submulti" + setup.replace("_", "")
+    wt, sub = with_submodule(env, tmp_path, name)
+    gd = git(sub, "rev-parse", "--absolute-git-dir")
+    if setup == "first_url_is_self":
+        git(sub, "config", "--unset-all", "remote.origin.url")
+        git(sub, "config", "--add", "remote.origin.url", gd)
+        git(sub, "config", "--add", "remote.origin.url", NET + "lib.git")
+    else:  # created on a local path, then a network URL added: a usual push-to-several setup
+        git(sub, "remote", "add", "backup", gd)
+        git(sub, "remote", "set-url", "--add", "backup", NET + "lib.git")
+        git(sub, "remote", "remove", "origin")
+    git(sub, "commit", "-q", "--allow-empty", "-m", "recorded but never pushed")
+    record_submodule(env, wt, name)
+    age(wt)
+    out = run(env)
+    assert wt.exists() and (sub / ".git").exists(), out
+    assert "submodule lib has a commit no live remote branch contains" in out, out
+
+
 def test_a_submodule_branch_named_config_is_not_taken_for_a_module_repo(env, tmp_path):
     wt, sub = with_submodule(env, tmp_path, "subcfg")
     git(sub, "branch", "config")  # refs/heads/config: a file named config inside modules/lib
