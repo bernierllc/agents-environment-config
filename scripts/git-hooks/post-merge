@@ -8,7 +8,7 @@ YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
 # Get the repository root
-REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+REPO_ROOT="$PWD"  # git runs hooks from the top of the worktree; $0 is the shared .git/hooks, i.e. the primary checkout
 SYNC_SCRIPT="$REPO_ROOT/scripts/sync-agents-skills.py"
 
 echo -e "${GREEN}=== Agent & Skill Sync (post-merge) ===${NC}"

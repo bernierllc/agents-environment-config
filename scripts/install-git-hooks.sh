@@ -11,7 +11,8 @@ NC='\033[0m' # No Color
 # Get the repository root
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HOOKS_SOURCE_DIR="$REPO_ROOT/scripts/git-hooks"
-HOOKS_TARGET_DIR="$REPO_ROOT/.git/hooks"
+# The common dir: in a linked worktree .git is a file, and hooks are shared.
+HOOKS_TARGET_DIR="$(git -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/hooks"
 
 echo -e "${BLUE}=== Installing Git Hooks for Agent/Skill Sync ===${NC}\n"
 
@@ -19,8 +20,8 @@ echo -e "${BLUE}=== Installing Git Hooks for Agent/Skill Sync ===${NC}\n"
 ERRORS=0
 WARNINGS=0
 
-# Check if .git directory exists
-if [ ! -d "$REPO_ROOT/.git" ]; then
+# Check this is a git checkout (primary or linked worktree)
+if ! git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
     echo -e "${RED}✗ Error: .git directory not found${NC}"
     echo "  This script must be run from a git repository"
     exit 1
