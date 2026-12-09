@@ -306,6 +306,9 @@ def record_submodule(env, wt: Path, name: str) -> None:
     ("local_branch", "submodule lib has a commit no live remote branch contains"),
     ("stale_remote_ref", "submodule lib has a commit no live remote branch contains"),
     ("foreign_clone", "lib is a separate clone or worktree"),
+    ("tag", "submodule lib has a commit no live remote branch contains"),
+    ("linked_worktree", "submodule lib has other worktrees"),
+    ("self_remote", "submodule lib has a commit no live remote branch contains"),
 ])
 def test_worktree_with_an_unsafe_submodule_is_kept(env, tmp_path, state, reason):
     name = f"sub{state.replace('_', '')}"
@@ -340,6 +343,19 @@ def test_worktree_with_an_unsafe_submodule_is_kept(env, tmp_path, state, reason)
         shutil.rmtree(sub)
         subprocess.run(["git", "clone", "-q", str(lib_remote), str(sub)], check=True)
         git(sub, "checkout", "-q", head)
+    elif state == "tag":  # an annotated tag is the only ref left on an unpushed commit
+        git(sub, "commit", "-q", "--allow-empty", "-m", "tagged only")
+        git(sub, "tag", "-a", "v9", "-m", "v9")
+        git(sub, "reset", "-q", "--hard", "HEAD~1")
+    elif state == "linked_worktree":  # its HEAD lives in modules/lib/worktrees/, invisible to the submodule checkout
+        git(sub, "worktree", "add", "-q", "--detach", str(tmp_path / "elsewhere"))
+        git(tmp_path / "elsewhere", "commit", "-q", "--allow-empty", "-m", "elsewhere only")
+    elif state == "self_remote":  # a remote pointing at the submodule repo itself advertises its own unpushed branch
+        git(sub, "remote", "add", "self", git(sub, "rev-parse", "--absolute-git-dir"))
+        git(sub, "branch", "side")
+        git(sub, "checkout", "-q", "side")
+        git(sub, "commit", "-q", "--allow-empty", "-m", "side only")
+        git(sub, "checkout", "-q", "-")
     age(wt)
     out = run(env)
     assert wt.exists() and (sub / ".git").exists(), out
