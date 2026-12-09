@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import aec.commands.org as org_cmd
 from aec.lib.manifest_v2 import load_manifest
@@ -204,20 +205,59 @@ def test_item_without_valid_hooks_is_not_vendored(tmp_path, monkeypatch):
     assert not (repo / ".claude" / "skills" / "my-skill").exists()
 
 
-def test_repo_copy_aec_did_not_install_is_left_to_the_repo(tmp_path, monkeypatch):
-    """A repo that holds its own copy (e.g. the custom source's checkout of the item)
-    must not have it overwritten by the published copy: that would delete local edits."""
+def test_the_items_source_repo_is_left_alone_even_with_a_record(tmp_path, monkeypatch):
+    """The repo the item comes from holds the source itself: vendoring the published
+    copy over it would delete in-progress edits, whatever the manifest says."""
     repo = _seed_hook_skill(tmp_path, monkeypatch)
+    _apply(tmp_path, repo)  # recorded there before the repo was recognised as the source
     own = repo / ".claude" / "skills" / "my-skill"
-    own.mkdir(parents=True)
-    (own / "SKILL.md").write_text("local edit in progress", encoding="utf-8")
+    (own / "SKILL.md").write_text("---\nname: my-skill\nversion: 1.0.0\n---\nlocal edit", encoding="utf-8")
+    monkeypatch.setattr("aec.lib.scope.is_catalog_repo", lambda p: p.resolve() == repo.resolve())
+    (tmp_path / "aec-repo" / ".claude" / "skills" / "my-skill" / "scripts" / "guard.py").write_text("print('v2')\n")
 
     outcome = _apply(tmp_path, repo)
 
-    assert outcome.applied_items == 1 and not outcome.item_errors  # global copy only
-    assert (own / "SKILL.md").read_text(encoding="utf-8") == "local edit in progress"
+    assert not outcome.item_errors
+    assert "local edit" in (own / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_unrecorded_repo_copy_is_adopted_and_updated(tmp_path, monkeypatch):
+    """A fresh clone (or second checkout) of a repo that commits the vendored skill, or a
+    crash after the copy, leaves files with no install record: apply adopts and updates them."""
+    repo = _seed_hook_skill(tmp_path, monkeypatch)
+    stale = repo / ".claude" / "skills" / "my-skill"
+    (stale / "scripts").mkdir(parents=True)
+    (stale / "SKILL.md").write_text("---\nname: my-skill\nversion: 0.9.0\n---\nold", encoding="utf-8")
+    (stale / "scripts" / "guard.py").write_text("print('old')\n")
+
+    outcome = _apply(tmp_path, repo)
+
+    assert not outcome.item_errors
+    assert (stale / "scripts" / "guard.py").read_text() == "print('ok')\n"
+    assert "my-skill" in (repo / ".claude" / "settings.json").read_text()
     m = load_manifest(tmp_path / ".agents-environment-config" / "installed-manifest.json")
-    assert not m["repos"]
+    assert "my-skill" in m["repos"][str(repo.resolve())]["skills"]
+
+
+def test_custom_source_checkout_is_recognised_by_remote_url(tmp_path):
+    import subprocess
+
+    from aec.lib.apply_core import DesiredItem
+    from aec.lib.org_config.apply import _normalize_git_url, _repo_is_item_source
+    from aec.lib.org_config.schema import CustomSource
+
+    assert _normalize_git_url("git@github.com:Acme/Cat.git") == _normalize_git_url("https://github.com/acme/cat/")
+    repo = tmp_path / "cat"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", "git@github.com:acme/cat.git"], check=True)
+    item = DesiredItem("skill", "my-skill", "global", source_id="acme/cat")
+
+    def policy(url):
+        return SimpleNamespace(custom_sources=[CustomSource("cat", url, None, ("skills",))])
+
+    assert _repo_is_item_source(repo, item, policy("https://github.com/acme/cat.git"))
+    assert not _repo_is_item_source(repo, item, policy("https://github.com/acme/other.git"))
 
 
 def test_blocking_an_item_later_removes_its_repo_copy_and_hooks(tmp_path, monkeypatch):
@@ -241,6 +281,27 @@ def test_blocking_an_item_later_removes_its_repo_copy_and_hooks(tmp_path, monkey
     assert "my-skill" not in (repo / ".claude" / "settings.json").read_text()
     m = load_manifest(tmp_path / ".agents-environment-config" / "installed-manifest.json")
     assert "my-skill" not in m["repos"].get(str(repo.resolve()), {}).get("skills", {})
+
+
+def test_blocking_keeps_an_edited_repo_copy_but_unwires_it(tmp_path, monkeypatch):
+    """A repo copy that no longer hashes to what aec installed holds someone's edits:
+    the block removes its hooks and reports it, but does not delete the files."""
+    repo = _seed_hook_skill(tmp_path, monkeypatch)
+    _apply(tmp_path, repo)
+    edited = repo / ".claude" / "skills" / "my-skill" / "SKILL.md"
+    edited.write_text(edited.read_text(encoding="utf-8") + "\nlocal note", encoding="utf-8")
+    src = tmp_path / "acme.yaml"
+    src.write_text(
+        CONFIG.replace('config_version: "1.0.0"', 'config_version: "1.1.0"').replace("stance: required", "stance: blocked"),
+        encoding="utf-8",
+    )
+    org_cmd.perform_enroll(str(src), allow_unsigned=True)
+
+    outcome = _apply(tmp_path, None)
+
+    assert edited.read_text(encoding="utf-8").endswith("local note")
+    assert "my-skill" not in (repo / ".claude" / "settings.json").read_text()
+    assert any("files kept" in str(e) for e in outcome.item_errors)
 
 
 def test_apply_target_repo_never_targets_the_catalog(tmp_path, monkeypatch):

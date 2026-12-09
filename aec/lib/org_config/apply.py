@@ -181,16 +181,16 @@ def plan_items(
     With ``repo_path``, every item whose source ships a hooks.json is also planned
     at that repo's scope: hooks are repo-scoped, so a global copy alone leaves
     them dormant, and the repo-scope install is what wires them. An item the repo
-    already holds as a symlink (e.g. into a skills submodule), or as files aec has
-    no install record for there (e.g. the custom source's own checkout of the item),
-    is the repo's own and is left alone: replacing it would break that repo's wiring
-    or overwrite its source."""
+    already holds as a symlink (e.g. into a skills submodule) is left alone, and so is
+    a repo that is the item's own source (the aec catalog, or a checkout of the org's
+    custom source by git remote URL): replacing either would break that repo's wiring
+    or overwrite the source. Any other repo copy, recorded or not, is vendored."""
     import dataclasses
 
     from ..apply_core import TYPE_TO_PLURAL, _scope_from_key, _source_key, plan_apply
     from ..console import Console
     from ..hooks.dormant import count_item_hooks
-    from ..manifest_v2 import get_installed, load_manifest
+    from ..manifest_v2 import load_manifest
 
     commits = source_commits or {}
     desired = [
@@ -213,14 +213,68 @@ def plan_items(
             if target is not None and target.is_symlink():
                 Console.warning(f"{plural}/{i.name} is a symlink in {repo_key}: the repo manages it; not vendored.")
                 continue
-            if target is not None and target.exists() and i.name not in get_installed(manifest, repo_key, plural):
-                Console.warning(
-                    f"{plural}/{i.name} exists in {repo_key} but aec did not install it there: "
-                    "the repo manages it (or is its source); not vendored."
-                )
+            if _repo_is_item_source(Path(repo_key), i, policy):
+                Console.warning(f"{repo_key} is the source of {plural}/{i.name}: its files are the source; not vendored.")
                 continue
+            # A copy without a record (a fresh clone of a repo that commits it, or a crash
+            # after the copy) is adopted: plan_apply/the installer compare hashes before replacing.
             desired.append(dataclasses.replace(i, scope=repo_key))
     return plan_apply(desired, manifest=manifest, available_by_type=available_by_type)
+
+
+def _normalize_git_url(url: str) -> str:
+    """``host/owner/repo`` (lowercase, no scheme, user or ``.git``) for comparing remotes."""
+    from urllib.parse import urlsplit
+
+    u = url.strip()
+    if "://" in u:
+        parts = urlsplit(u)
+        host, path = parts.hostname or "", parts.path
+    else:  # scp-like: git@host:owner/repo
+        host, _, path = u.rpartition("@")[2].partition(":")
+    path = path.strip("/").removesuffix(".git")
+    return f"{host.lower()}/{path.lower()}"
+
+
+def _repo_remote_urls(repo: Path) -> set[str]:
+    import subprocess
+
+    r = subprocess.run(
+        ["git", "-C", str(repo), "config", "--get-regexp", r"^remote\..*\.url$"],
+        capture_output=True, text=True, check=False,
+    )
+    # exit 1 = no remotes configured; anything else is a real failure
+    if r.returncode not in (0, 1):
+        raise OrgConfigError(f"cannot read git remotes of {repo}: {r.stderr.strip()}")
+    return {_normalize_git_url(line.split(None, 1)[1]) for line in r.stdout.splitlines() if " " in line}
+
+
+def _repo_is_item_source(repo: Path, item, policy: EffectivePolicy) -> bool:
+    """True when ``repo`` is where ``item`` comes from: the aec catalog for a reserved
+    source, else a checkout of the org custom source (matched by git remote URL)."""
+    from ..scope import is_catalog_repo
+
+    if not item.source_id:
+        return is_catalog_repo(repo)
+    cs_id = item.source_id.partition("/")[2]
+    urls = [cs.url for cs in policy.custom_sources if cs.id == cs_id]
+    return bool(urls) and bool({_normalize_git_url(u) for u in urls} & _repo_remote_urls(repo))
+
+
+def _repo_copy_was_edited(manifest: dict, where: str, item_type: str, name: str) -> bool:
+    """True when the repo copy no longer hashes to what aec recorded installing."""
+    from ..apply_core import TYPE_TO_PLURAL, _scope_from_key
+    from ..filesystem import resolve_installed_path
+    from ..manifest_v2 import get_installed
+    from ..skills_manifest import hash_skill_directory
+
+    plural = TYPE_TO_PLURAL[item_type]
+    recorded = get_installed(manifest, where, plural).get(name, {}).get("contentHash", "")
+    target_dir = getattr(_scope_from_key(where), f"{plural}_dir", None)
+    if not recorded or target_dir is None:
+        return False
+    path = resolve_installed_path(target_dir, name)
+    return path.is_dir() and hash_skill_directory(path) != recorded
 
 
 def _failure(exc: BaseException) -> str:
@@ -234,7 +288,9 @@ def remove_blocked_items(
     from ``scope`` and from every repo the manifest records them in (files, wired hooks,
     manifest entry). Org apply vendors into repos, so a block must reach all of them,
     also from the unattended refresh, which runs in no repo. A recorded repo that no
-    longer exists on disk is skipped with a warning.
+    longer exists on disk is skipped with a warning. A repo copy that no longer hashes
+    to the recorded install holds someone's edits: its hooks are removed, its files and
+    record kept, and an error reported on every apply until a person settles it.
 
     Returns ``(removed_keys, errors)``. ``removed_keys`` holds each item once, however
     many scopes it left; ``errors`` holds ``(subject, message)`` per failed scope and the
@@ -258,6 +314,16 @@ def remove_blocked_items(
             try:
                 if where == "global":
                     _uninstall_blocked(item_type, name, where)
+                elif _repo_copy_was_edited(load_manifest(manifest_path), where, item_type, name):
+                    from ..catalog_hooks import unwire
+
+                    unwire(Path(where), item_type, name)
+                    errors.append((
+                        f"{item_type}s/{name}",
+                        (f"in {where}: blocked, but its files differ from what aec installed; "
+                         "hooks removed, files kept for you to delete or commit"),
+                    ))
+                    continue
                 else:
                     from ...commands.uninstall import uninstall_from_repo
 
