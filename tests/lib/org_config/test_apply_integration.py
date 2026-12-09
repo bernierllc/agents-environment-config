@@ -204,7 +204,25 @@ def test_item_without_valid_hooks_is_not_vendored(tmp_path, monkeypatch):
     assert not (repo / ".claude" / "skills" / "my-skill").exists()
 
 
+def test_repo_copy_aec_did_not_install_is_left_to_the_repo(tmp_path, monkeypatch):
+    """A repo that holds its own copy (e.g. the custom source's checkout of the item)
+    must not have it overwritten by the published copy: that would delete local edits."""
+    repo = _seed_hook_skill(tmp_path, monkeypatch)
+    own = repo / ".claude" / "skills" / "my-skill"
+    own.mkdir(parents=True)
+    (own / "SKILL.md").write_text("local edit in progress", encoding="utf-8")
+
+    outcome = _apply(tmp_path, repo)
+
+    assert outcome.applied_items == 1 and not outcome.item_errors  # global copy only
+    assert (own / "SKILL.md").read_text(encoding="utf-8") == "local edit in progress"
+    m = load_manifest(tmp_path / ".agents-environment-config" / "installed-manifest.json")
+    assert not m["repos"]
+
+
 def test_blocking_an_item_later_removes_its_repo_copy_and_hooks(tmp_path, monkeypatch):
+    """The block reaches every repo the item was vendored into, also from an apply that
+    runs in no repo (the unattended `aec update` refresh)."""
     repo = _seed_hook_skill(tmp_path, monkeypatch)
     _apply(tmp_path, repo)
     src = tmp_path / "acme.yaml"
@@ -214,10 +232,11 @@ def test_blocking_an_item_later_removes_its_repo_copy_and_hooks(tmp_path, monkey
     )
     org_cmd.perform_enroll(str(src), allow_unsigned=True)
 
-    outcome = _apply(tmp_path, repo)
+    outcome = _apply(tmp_path, None)
 
     assert not outcome.item_errors
-    assert outcome.removed_items == 2  # global copy + repo copy
+    assert outcome.removed_items == 1  # one item, gone from global and the repo
+    assert not (tmp_path / ".claude" / "skills" / "my-skill").exists()
     assert not (repo / ".claude" / "skills" / "my-skill").exists()
     assert "my-skill" not in (repo / ".claude" / "settings.json").read_text()
     m = load_manifest(tmp_path / ".agents-environment-config" / "installed-manifest.json")

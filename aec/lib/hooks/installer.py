@@ -288,7 +288,8 @@ def _hook_identity(payload) -> tuple:
                 walk(v)
 
     walk(payload)
-    matcher = payload.get("matcher") if isinstance(payload, dict) else None
+    # a missing matcher and "" both match everything, so they are one identity
+    matcher = (payload.get("matcher") or None) if isinstance(payload, dict) else None
     return (json.dumps(matcher, sort_keys=True), tuple(commands))
 
 

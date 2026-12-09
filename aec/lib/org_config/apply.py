@@ -181,20 +181,23 @@ def plan_items(
     With ``repo_path``, every item whose source ships a hooks.json is also planned
     at that repo's scope: hooks are repo-scoped, so a global copy alone leaves
     them dormant, and the repo-scope install is what wires them. An item the repo
-    already holds as a symlink (e.g. into a skills submodule) is the repo's own
-    and is left alone: replacing it with a copy would break that repo's wiring."""
+    already holds as a symlink (e.g. into a skills submodule), or as files aec has
+    no install record for there (e.g. the custom source's own checkout of the item),
+    is the repo's own and is left alone: replacing it would break that repo's wiring
+    or overwrite its source."""
     import dataclasses
 
     from ..apply_core import TYPE_TO_PLURAL, _scope_from_key, _source_key, plan_apply
     from ..console import Console
     from ..hooks.dormant import count_item_hooks
-    from ..manifest_v2 import load_manifest
+    from ..manifest_v2 import get_installed, load_manifest
 
     commits = source_commits or {}
     desired = [
         dataclasses.replace(i, source_commit=commits.get(i.source_id, ""))
         for i in compile_desired_items(policy, scope)
     ]
+    manifest = load_manifest(manifest_path)
     if repo_path is not None:
         repo_key = str(Path(repo_path).resolve())
         repo_scope = _scope_from_key(repo_key)
@@ -206,11 +209,18 @@ def plan_items(
             if not (info and src_dir and count_item_hooks(Path(src_dir) / info.get("path", i.name)) > 0):
                 continue
             target_dir = getattr(repo_scope, f"{plural}_dir", None)
-            if target_dir is not None and (target_dir / i.name).is_symlink():
+            target = target_dir / i.name if target_dir is not None else None
+            if target is not None and target.is_symlink():
                 Console.warning(f"{plural}/{i.name} is a symlink in {repo_key}: the repo manages it; not vendored.")
                 continue
+            if target is not None and target.exists() and i.name not in get_installed(manifest, repo_key, plural):
+                Console.warning(
+                    f"{plural}/{i.name} exists in {repo_key} but aec did not install it there: "
+                    "the repo manages it (or is its source); not vendored."
+                )
+                continue
             desired.append(dataclasses.replace(i, scope=repo_key))
-    return plan_apply(desired, manifest=load_manifest(manifest_path), available_by_type=available_by_type)
+    return plan_apply(desired, manifest=manifest, available_by_type=available_by_type)
 
 
 def _failure(exc: BaseException) -> str:
@@ -218,36 +228,48 @@ def _failure(exc: BaseException) -> str:
 
 
 def remove_blocked_items(
-    policy: EffectivePolicy, scope: str, *, manifest_path, repo_path: Optional[Path] = None
+    policy: EffectivePolicy, scope: str, *, manifest_path
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """Uninstall blocked items still in the manifest (so a retry skips finished ones).
-    With ``repo_path``, a blocked item is also removed from that repo (files, wired hooks,
-    manifest entry), as it is from global: org apply vendors into repos, so a block must reach them.
+    """Uninstall blocked items still in the manifest (so a retry skips finished ones),
+    from ``scope`` and from every repo the manifest records them in (files, wired hooks,
+    manifest entry). Org apply vendors into repos, so a block must reach all of them,
+    also from the unattended refresh, which runs in no repo. A recorded repo that no
+    longer exists on disk is skipped with a warning.
 
-    Returns ``(removed_keys, errors)``; ``errors`` holds ``(subject, message)`` per
-    failed item and the loop continues past one. ``SystemExit`` is caught because
-    the uninstall command exits on some failures; it is reported, not swallowed.
+    Returns ``(removed_keys, errors)``. ``removed_keys`` holds each item once, however
+    many scopes it left; ``errors`` holds ``(subject, message)`` per failed scope and the
+    loop continues past one. ``SystemExit`` is caught because the uninstall command exits
+    on some failures; it is reported, not swallowed.
     """
-    from ..manifest_v2 import get_installed, load_manifest
+    from ..console import Console
+    from ..manifest_v2 import get_all_repo_scopes, get_installed, load_manifest
 
     removed: list[tuple[str, str]] = []
     errors: list[tuple[str, str]] = []
-    repo_key = str(Path(repo_path).resolve()) if repo_path is not None else None
     for item_type, name in blocked_item_keys(policy):
-        for where in (scope, repo_key):
-            if where is None or name not in get_installed(load_manifest(manifest_path), where, item_type + "s"):
+        scopes = [scope] + [r for r in get_all_repo_scopes(load_manifest(manifest_path)) if r != scope]
+        hit = False
+        for where in scopes:
+            if name not in get_installed(load_manifest(manifest_path), where, item_type + "s"):
+                continue
+            if where != "global" and not Path(where).is_dir():
+                Console.warning(f"{item_type}s/{name} is blocked; recorded in {where}, which no longer exists: skipped.")
                 continue
             try:
-                if where == repo_key:
+                if where == "global":
+                    _uninstall_blocked(item_type, name, where)
+                else:
                     from ...commands.uninstall import uninstall_from_repo
 
-                    uninstall_from_repo(item_type, name, Path(repo_key))
-                else:
-                    _uninstall_blocked(item_type, name, scope)
+                    uninstall_from_repo(item_type, name, Path(where))
             except (Exception, SystemExit) as exc:
-                errors.append((f"{item_type}s/{name}", _failure(exc)))
+                # the subject is the retry key (pending apply_failed items): the scope goes in the message
+                msg = _failure(exc) if where == "global" else f"in {where}: {_failure(exc)}"
+                errors.append((f"{item_type}s/{name}", msg))
             else:
-                removed.append((item_type, name))
+                hit = True
+        if hit:
+            removed.append((item_type, name))
     return removed, errors
 
 
@@ -575,6 +597,8 @@ def apply_org_policy(
         or (e.action == "skip-missing" and _mandatory(policy, e.item))
     ]
     if unsatisfiable:
+        # an item's repo-scope copy fails for the same reason as its global one: report it once
+        unsatisfiable = list({(e.item.item_type, e.item.name): e for e in unsatisfiable}.values())
         for entry in unsatisfiable:
             Console.error(f"org-config apply: {entry.item.item_type} '{entry.item.name}' failed: {entry.reason}")
         Console.error("org-config apply failed; source commits and pending reviews were not approved.")
@@ -628,7 +652,7 @@ def _apply_committed(
         manifest_path=manifest_path,
     )
     errors += [(f"{e.item.item_type}s/{e.item.name}", msg) for e, msg in result.errors]
-    removed, remove_errors = remove_blocked_items(policy, scope, manifest_path=manifest_path, repo_path=repo_path)
+    removed, remove_errors = remove_blocked_items(policy, scope, manifest_path=manifest_path)
     plugins_in, plugins_out, plugin_errors = apply_plugins(
         policy, scope, source_dirs=source_dirs, manifest_path=manifest_path
     )
