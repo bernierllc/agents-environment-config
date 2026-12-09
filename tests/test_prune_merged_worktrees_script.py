@@ -1324,3 +1324,70 @@ def test_an_idle_worktree_whose_name_has_a_newline_is_stripped_without_hanging(e
     env["open"].write_text(f"oldfrag {git(wt, 'rev-parse', 'HEAD')}\n")  # an open PR keeps the worktree, so only the strip pass touches it
     out = run(env)  # a regression hangs here until run_raw's 60s timeout raises
     assert wt.exists() and not (wt / "node_modules").exists(), out
+
+
+# --- defects found in the 2026-12-09 thread sweep ---------------------------------------------------------------
+
+
+def run_args(env: dict, *args: str, **extra: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", str(SCRIPT), *args], env={**env["env"], **extra}, capture_output=True, text=True, timeout=60)
+
+
+def test_help_prints_usage_and_cleans_nothing(env):
+    wt = add_worktree(env["repo"], "done", push=True)
+    env["merged"].write_text(f"done {git(wt, 'rev-parse', 'HEAD')}\n")
+    r = run_args(env, "--help", DRY_RUN="0")
+    assert r.returncode == 0 and "Usage:" in r.stdout
+    assert wt.exists(), "--help must not run a cleanup"
+
+
+def test_unknown_argument_is_refused_before_any_cleanup(env):
+    wt = add_worktree(env["repo"], "done", push=True)
+    env["merged"].write_text(f"done {git(wt, 'rev-parse', 'HEAD')}\n")
+    r = run_args(env, "--bogus")
+    assert r.returncode == 2 and "unknown argument" in r.stderr
+    assert wt.exists()
+
+
+def test_projects_root_that_is_not_a_directory_fails_loudly(env, tmp_path):
+    r = run_args(env, PROJECTS_ROOT=str(tmp_path / "missing"))
+    assert r.returncode == 2 and "not a directory" in r.stderr
+
+
+def test_projects_root_without_repositories_fails_loudly(env, tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    r = run_args(env, PROJECTS_ROOT=str(empty))
+    assert r.returncode == 2 and "no repository found" in r.stderr
+
+
+def test_every_kept_worktree_says_why(env):
+    dirty = add_worktree(env["repo"], "dirty", push=True)
+    (dirty / "dirty.txt").write_text("edited")
+    unmerged = add_worktree(env["repo"], "unmerged", push=False)
+    for wt in (dirty, unmerged):
+        age(wt)
+    out = run(env)
+    assert f"keep    {dirty}" in out and "uncommitted" in out
+    assert f"keep    {unmerged}" in out and "no merged PR" in out
+
+
+def test_branch_is_reported_removed_only_when_it_is_gone(env, tmp_path):
+    repo = env["repo"]
+    wt = add_worktree(repo, "done", push=True)
+    tip = git(wt, "rev-parse", "HEAD")
+    env["merged"].write_text(f"done {tip}\n")
+    # a second worktree on the same commit (detached) does not hold the branch; make git refuse the delete instead
+    # by pointing the branch's ref file at a read-only path is brittle, so use a wrapper that makes `branch -D` fail
+    real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "git").write_text(
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = "-D" ] && exit 1; done\nexec {real_git} "$@"\n'
+    )
+    (shim / "git").chmod(0o755)
+    out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
+    assert not wt.exists(), out
+    assert "removed branch done" not in out, out
+    assert "keep    branch done" in out and "git refused" in out
+    assert git(repo, "branch", "--list", "done")

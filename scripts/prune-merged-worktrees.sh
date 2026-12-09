@@ -31,7 +31,26 @@
 # names the line. A worktree whose path contains a newline cannot be written as an entry; hold it by branch name.
 # DRY_RUN=1 only prints. Idempotent; schedule it hourly with launchd or cron.
 set -uo pipefail
+# No positional arguments: configuration is by environment variable. Anything else must stop before any cleanup runs
+# (a `--help` that fell through used to run a real cleanup).
+usage() {
+  cat <<'USAGE'
+Usage: prune-merged-worktrees.sh [-h|--help]
+Takes no other arguments; configure with environment variables:
+  PROJECTS_ROOT (default ~/projects)  DRY_RUN=1 (print only)  PRUNE_HOLD_FILE  PRUNE_IDLE_HOURS  STRIP_IDLE_DAYS
+  LOW_DISK_GB  LOW_DISK_CLEANUP  PRUNE_REMOTE_TIMEOUT
+See the header of this script for what is removed, kept and reported.
+USAGE
+}
+case "${1-}" in
+  '') ;;
+  -h|--help) usage; exit 0 ;;
+  *) echo "prune-merged-worktrees.sh: unknown argument '$1' (nothing was changed)" >&2; usage >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || { echo "prune-merged-worktrees.sh: too many arguments (nothing was changed)" >&2; usage >&2; exit 2; }
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
+# A root that is not a directory would make every glob below match nothing and the run end after the header as a quiet success.
+[ -d "$ROOT" ] || { echo "PROJECTS_ROOT '$ROOT' is not a directory: nothing was scanned" >&2; exit 2; }
 DRY_RUN="${DRY_RUN:-0}"
 PRUNE_IDLE_HOURS="${PRUNE_IDLE_HOURS:-24}"
 STRIP_IDLE_DAYS="${STRIP_IDLE_DAYS:-3}"
@@ -349,8 +368,15 @@ remove_worktree() { # repo path branch reason [--force: only after nested_checko
   # --force also skips git's own dirty check, so re-prove the tree clean at the last moment
   if [ -n "${5:-}" ] && ! tree_clean "$2"; then echo "keep    $2  ($3: changed while it was being checked)"; return; fi
   if git -C "$1" worktree remove ${5:+"$5"} "$2"; then
-    [ -n "$3" ] && git -C "$1" branch -D "$3" >/dev/null 2>&1
     echo "removed $2  ($3, $4, ${mb}M)"
+    if [ -n "$3" ]; then
+      # report the branch only as gone when git says it is: `branch -D` can refuse (another worktree holds it)
+      if git -C "$1" branch -D "$3" >/dev/null 2>&1 && ! git -C "$1" rev-parse --verify -q "refs/heads/$3" >/dev/null; then
+        echo "removed branch $3  ($1)"
+      else
+        echo "keep    branch $3  (still exists after its worktree was removed: git refused to delete it)"
+      fi
+    fi
   else
     echo "FAILED  $2  ($3)"
   fi
@@ -447,17 +473,29 @@ scan_repo() { # main checkout of a repo or submodule
         if is_busy "$path"; then echo "keep    $path  ($label: a process is running inside it)"; continue; fi
         idle="$(idle_hours "$path")"
         removed=0
-        if [ "$can_remove" = 1 ] && tree_clean "$path"; then
+        # every path below that leaves the worktree in place says why (keepwhy), so no worktree is skipped silently
+        keepwhy=""
+        if [ "$can_remove" != 1 ]; then
+          keepwhy="no PR state (gh missing or gh pr list failed for this repo)"
+        elif ! tree_clean "$path"; then
+          keepwhy="uncommitted changes or untracked files (or git status failed)"
+        else
           head="$(git -C "$path" rev-parse HEAD)"
           sha=""; [ -n "$branch" ] && sha="$(awk -v b="$branch" '$1==b{print $2; exit}' <<<"$merged")"
           has_open=0; [ -n "$branch" ] && awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$open" && has_open=1
           reason=""
           if [ "$has_open" = 1 ]; then
-            :
+            keepwhy="an open PR uses the branch name"
           elif [ -n "$sha" ] && [ "$head" = "$sha" ]; then
             reason="merged"
           elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && grep -qxF -- "$head" <<<"$live_heads"; then
             reason="pushed, idle ${idle}h"
+          elif [ -n "$sha" ]; then
+            keepwhy="HEAD is not the commit GitHub merged (may hold unpushed commits)"
+          elif grep -qxF -- "$head" <<<"$live_heads"; then
+            keepwhy="pushed but idle only ${idle}h (threshold ${PRUNE_IDLE_HOURS}h)"
+          else
+            keepwhy="no merged PR and HEAD is not the tip of a live remote branch"
           fi
           if [ -n "$reason" ]; then
             if why="$(env_data_reason "$path" "$repo")"; then
@@ -470,6 +508,7 @@ scan_repo() { # main checkout of a repo or submodule
           fi
         fi
         [ "$removed" = 1 ] && continue
+        [ -z "$keepwhy" ] || echo "keep    $path  ($label: $keepwhy)"
         if [ "$idle" -ge $(( STRIP_IDLE_DAYS * 24 )) ]; then
           strip_node_modules "$path" "$label, idle ${idle}h"
         fi
@@ -509,7 +548,7 @@ scan_repo() { # main checkout of a repo or submodule
         if [ "$(git -C "$repo" rev-parse --verify -q "refs/heads/$branch")" != "$tip" ]; then
           echo "keep    branch $branch  (tip changed since it was checked)"; continue
         fi
-        if git -C "$repo" branch -D "$branch" >/dev/null 2>&1; then
+        if git -C "$repo" branch -D "$branch" >/dev/null 2>&1 && ! git -C "$repo" rev-parse --verify -q "refs/heads/$branch" >/dev/null; then
           echo "removed branch $branch  ($repo)"
         else
           echo "keep    branch $branch  (git refused to delete it, e.g. a worktree holds it)"
@@ -537,10 +576,14 @@ scan_submodules() {
                   if (rest != "") print flag "\t" rest }' <<<"$status")
 }
 
+REPOS=0
 for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   [ -e "$gitdir" ] || continue
+  REPOS=$((REPOS + 1))
   scan_repo "${gitdir%/.git}"
 done
+echo "scanned $REPOS repositories under $ROOT"
+[ "$REPOS" -gt 0 ] || { echo "no repository found under $ROOT (looked one and two levels deep): nothing was scanned" >&2; exit 2; }
 
 rc=0
 if [ "$LOW" = 1 ] && [ "$DRY_RUN" != 1 ]; then
