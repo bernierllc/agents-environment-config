@@ -260,6 +260,57 @@ def test_worktree_holding_a_nested_checkout_is_kept(env):
     assert "nested worktree" in out
 
 
+def with_submodule(env, tmp_path: Path, name: str) -> tuple[Path, Path]:
+    """A worktree whose branch carries a pushed submodule `lib`, initialised: (worktree, its lib checkout)."""
+    lib_remote, lib = tmp_path / "lib.git", tmp_path / "lib-src"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(lib_remote)], check=True)
+    lib.mkdir()
+    git(lib, "init", "-q", "-b", "main")
+    git(lib, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "lib")
+    git(lib, "push", "-q", str(lib_remote), "main")
+    wt = add_worktree(env["repo"], name, push=False, commit=False)
+    git(wt, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib_remote), "lib")
+    git(wt, "commit", "-qm", "add lib")
+    git(wt, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
+    git(env["repo"], "fetch", "-q", "origin")
+    sub = wt / "lib"
+    git(sub, "config", "user.email", "t@example.com")
+    git(sub, "config", "user.name", "t")
+    return wt, sub
+
+
+def test_worktree_whose_submodules_are_clean_and_pushed_is_removed(env, tmp_path):
+    wt, _ = with_submodule(env, tmp_path, "subclean")
+    age(wt)
+    out = run(env)
+    assert not wt.exists(), out
+    assert "removed" in out
+
+
+# untracked and moved are already caught by the outer worktree's own status (it reports a dirty or moved submodule);
+# the submodule check repeats them for a submodule configured `ignore = all`. unpushed is caught only by it.
+@pytest.mark.parametrize("state, reason", [
+    ("untracked", ""),
+    ("moved", ""),
+    ("unpushed", "submodule lib's commit is on no remote branch"),
+])
+def test_worktree_with_an_unsafe_submodule_is_kept(env, tmp_path, state, reason):
+    wt, sub = with_submodule(env, tmp_path, f"sub{state}")
+    if state == "untracked":
+        (sub / "wip.txt").write_text("uncommitted")
+    else:
+        git(sub, "commit", "-q", "--allow-empty", "-m", "local only")
+    if state == "unpushed":  # the superproject records (and pushes) a submodule commit that exists only here
+        git(wt, "add", "lib")
+        git(wt, "commit", "-qm", "bump lib")
+        git(wt, "push", "-q", "origin", f"HEAD:refs/heads/sub{state}")
+        git(env["repo"], "fetch", "-q", "origin")
+    age(wt)
+    out = run(env)
+    assert wt.exists() and (sub / ".git").exists(), out
+    assert reason in out
+
+
 def test_main_checkout_is_never_stripped_through_a_symlinked_root(env, tmp_path):
     (env["repo"] / "node_modules" / "pkg").mkdir(parents=True)
     wt = add_worktree(env["repo"], "linked", push=False)

@@ -43,8 +43,11 @@ export GIT_OPTIONAL_LOCKS=0
 HAVE_GH=1
 command -v gh >/dev/null || { HAVE_GH=0; echo "gh not found in PATH=$PATH: no worktree is removed, idle node_modules are still stripped"; }
 
-free_gb() { df -Pk "$HOME" | awk 'NR==2 {print int($4/1048576)}'; }
-FREE_BEFORE="$(free_gb)"
+# ROOT (where the worktrees are) and $HOME can be different volumes: low on either counts, the lower is reported.
+free_gb() { # [path...] -> lowest free GiB among them
+  df -Pk "${@:-$ROOT}" | awk 'NR>1 {g=int($4/1048576); if (m=="" || g<m) m=g} END {print m}'
+}
+FREE_BEFORE="$(free_gb "$ROOT" "$HOME")"
 LOW=0
 if [ "$FREE_BEFORE" -lt "$LOW_DISK_GB" ]; then
   LOW=1; PRUNE_IDLE_HOURS=2; STRIP_IDLE_DAYS=1
@@ -173,10 +176,36 @@ idle_hours() {
 }
 
 # Another worktree, clone or submodule inside this one: `git worktree remove` deletes ignored
-# content, which would take that nested checkout and its uncommitted work with it.
-holds_nested_checkout() {
+# content, which would take that nested checkout and its uncommitted work with it. The one exception is the
+# worktree's own submodules when every one is provably safe to drop: registered, checked out at the commit the
+# worktree records (`git submodule status` prefix ' '), clean (no changes or untracked files), and that commit is
+# on a remote branch. Those live in this worktree's private git dir and go with it, and nothing unpushed is lost;
+# keeping them forever kept every worktree of a repo with submodules (AEC, nevar.io, nevar-plan).
+# Returns 0 with the reason in NESTED_WHY when the worktree is kept, or 1 when it may be removed; NESTED_FORCE is then
+# --force when it holds submodules (git refuses to remove a worktree that contains submodules without it).
+nested_checkout_reason() { # path
+  local p="$1" subs g d rel line st
+  NESTED_WHY="" NESTED_FORCE=""
   # node_modules is searched too: a git dependency or linked checkout there can hold uncommitted work
-  find "$1" -mindepth 2 -name .git -print -quit 2>/dev/null | grep -q .
+  [ -n "$(find "$p" -mindepth 2 -name .git -print -quit 2>/dev/null)" ] || return 1
+  subs="$(git -C "$p" submodule status --recursive 2>/dev/null)" \
+    || { NESTED_WHY="holds a nested checkout and its submodules could not be listed"; return 0; }
+  while IFS= read -r -d '' g; do
+    d="${g%/.git}"; rel="${d#"$p"/}"
+    # shortcut: a submodule path with spaces never matches here, so its worktree is kept (fails closed)
+    line="$(awk -v r="$rel" '$2 == r' <<<"$subs")"
+    case "$line" in
+      " "*) ;;
+      "") NESTED_WHY="holds a nested worktree, clone or submodule ($rel)"; return 0 ;;
+      *) NESTED_WHY="submodule $rel is not at the recorded commit, uninitialised or conflicted"; return 0 ;;
+    esac
+    st="$(git -C "$d" status --porcelain 2>/dev/null)" || { NESTED_WHY="could not read submodule $rel's status"; return 0; }
+    [ -z "$st" ] || { NESTED_WHY="submodule $rel has uncommitted changes or untracked files"; return 0; }
+    [ -n "$(git -C "$d" branch -r --contains HEAD 2>/dev/null)" ] \
+      || { NESTED_WHY="submodule $rel's commit is on no remote branch (may be unpushed)"; return 0; }
+    NESTED_FORCE=--force
+  done < <(find "$p" -mindepth 2 -name .git -print0 2>/dev/null)
+  return 1
 }
 
 independent_copy() { # worktree primary relpath -> 0 only when the primary holds its own byte-identical regular file
@@ -237,10 +266,10 @@ tree_clean() { # fails closed: a failing git status (corrupt index, dubious owne
   [ -z "$out" ]
 }
 
-remove_worktree() { # repo path branch reason
+remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules]
   local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
   if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
-  if git -C "$1" worktree remove "$2"; then
+  if git -C "$1" worktree remove ${5:+"$5"} "$2"; then
     [ -n "$3" ] && git -C "$1" branch -D "$3" >/dev/null 2>&1
     echo "removed $2  ($3, $4, ${mb}M)"
   else
@@ -354,10 +383,10 @@ scan_repo() { # main checkout of a repo or submodule
           if [ -n "$reason" ]; then
             if why="$(env_data_reason "$path" "$repo")"; then
               echo "keep    $path  ($label: $why)"
-            elif holds_nested_checkout "$path"; then
-              echo "keep    $path  ($label: holds a nested worktree, clone or submodule)"
+            elif nested_checkout_reason "$path"; then
+              echo "keep    $path  ($label: $NESTED_WHY)"
             else
-              remove_worktree "$repo" "$path" "$branch" "$reason"; removed=1
+              remove_worktree "$repo" "$path" "$branch" "$reason" "$NESTED_FORCE"; removed=1
             fi
           fi
         fi
@@ -442,9 +471,9 @@ if [ "$LOW" = 1 ] && [ "$DRY_RUN" != 1 ]; then
   if [ "$LOW_DISK_CLEANUP" = 1 ] && [ -z "${AEC_RECLAIM_ACTIVE:-}" ] && [ -x "$cleanup" ]; then
     echo "== low disk: running $cleanup"; AEC_RECLAIM_ACTIVE=1 "$cleanup" || { rc=$?; echo "cleanup failed (exit $rc)"; }
   fi
-  msg="Free space was ${FREE_BEFORE}G (< ${LOW_DISK_GB}G); now $(free_gb)G after pruning worktrees"
+  msg="Free space was ${FREE_BEFORE}G (< ${LOW_DISK_GB}G); now $(free_gb "$ROOT" "$HOME")G after pruning worktrees"
   command -v osascript >/dev/null && osascript -e "display notification \"$msg\" with title \"Low disk space\"" 2>/dev/null
   echo "$msg"
 fi
-df -h "$HOME" | tail -1
+df -h "$ROOT" "$HOME" | tail -n +2
 exit "$rc"
