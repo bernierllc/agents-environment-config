@@ -170,14 +170,20 @@ def plan_items(
     available_by_type: dict,
     manifest_path,
     source_commits: Optional[dict] = None,
+    source_dirs: Optional[dict] = None,
+    repo_path: Optional[Path] = None,
 ) -> list:
     """Plan the install-intent items (pure; ``execute_apply`` runs the plan).
     Blocked removals are not planned: they run after the commit point
     (``remove_blocked_items``). ``source_commits`` maps a custom source key
-    (``"<org_id>/<id>"``) to the commit being applied."""
+    (``"<org_id>/<id>"``) to the commit being applied.
+
+    With ``repo_path``, every item whose source ships a hooks.json is also planned
+    at that repo's scope: hooks are repo-scoped, so a global copy alone leaves
+    them dormant, and the repo-scope install is what wires them."""
     import dataclasses
 
-    from ..apply_core import plan_apply
+    from ..apply_core import TYPE_TO_PLURAL, _source_key, plan_apply
     from ..manifest_v2 import load_manifest
 
     commits = source_commits or {}
@@ -185,6 +191,14 @@ def plan_items(
         dataclasses.replace(i, source_commit=commits.get(i.source_id, ""))
         for i in compile_desired_items(policy, scope)
     ]
+    if repo_path is not None:
+        repo_key = str(Path(repo_path).resolve())
+        for i in list(desired):
+            key = _source_key(i, TYPE_TO_PLURAL[i.item_type])
+            info = available_by_type.get(key, {}).get(i.name)
+            src_dir = (source_dirs or {}).get(key)
+            if info and src_dir and (Path(src_dir) / info.get("path", i.name) / "hooks.json").exists():
+                desired.append(dataclasses.replace(i, scope=repo_key))
     return plan_apply(desired, manifest=load_manifest(manifest_path), available_by_type=available_by_type)
 
 
@@ -474,8 +488,12 @@ def apply_org_policy(
     now: Optional[str] = None,
     pubkey_fetcher=None,
     on_commit: Optional[Callable[[], None]] = None,
+    repo_path: Optional[Path] = None,
 ) -> ApplyOutcome:
     """Apply effective org policy to the environment.
+
+    ``repo_path`` also installs the hook-bearing items into that repo and wires
+    their hooks (see ``plan_items``).
 
     ``on_commit`` runs once, right after publish + stamp: the caller releases its
     undo state (a snapshot left on disk by a killed process is rolled back by the
@@ -521,6 +539,8 @@ def apply_org_policy(
         available_by_type=available_by_type,
         manifest_path=manifest_path,
         source_commits={s.key: s.commit for s in synced},
+        source_dirs=source_dirs,
+        repo_path=repo_path,
     )
     # A required or pinned item the source cannot provide (unsatisfiable, or missing from
     # the catalog) must never be approved; only a merely recommended one may be skipped.

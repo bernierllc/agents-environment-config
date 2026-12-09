@@ -1030,10 +1030,20 @@ def apply_cmd(
 ):
     """Apply enrolled org policy to this environment (preferences, prompts, items).
 
+    Run inside a tracked repo, items that ship hooks are also installed into that
+    repo and their hooks wired, since a global copy leaves hooks dormant.
+
     A change ``aec update`` staged for review is part of what this applies;
     ``--decline <commit>`` discards it instead.
     """
+    from ..lib.scope import find_tracked_repo, is_catalog_repo
+
     paths = _paths()
+    repo = find_tracked_repo()
+    if repo is not None and is_catalog_repo(repo):
+        repo = None  # the catalog is the install source, never a target
+    if repo is None:
+        typer.echo("Not in a tracked repo: items that ship hooks install globally, hooks dormant.")
     if decline is not None:
         _decline_review(paths, decline)
         return
@@ -1063,6 +1073,7 @@ def apply_cmd(
             dry_run=dry_run,
             confirm=(lambda _policy: True) if yes else None,
             on_commit=release_backups,
+            repo_path=repo,
         )
     except OrgApplyCommittedError as exc:
         typer.echo(f"error: {exc}", err=True)
