@@ -271,42 +271,48 @@ def _resolve_script_commands(
     return resolved
 
 
-def _merge_claude_entries(config: dict, entries: List[dict]) -> dict:
-    settings = dict(config) if config else {}
-    hooks = settings.setdefault("hooks", {})
+def _hook_identity(payload) -> tuple:
+    """What a hook runs: its matcher and command strings, ignoring timeout and other
+    settings, so a re-install that only changed those replaces the old entry."""
+    commands: List[str] = []
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == "command" and isinstance(v, str):
+                    commands.append(v)
+                else:
+                    walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(payload)
+    matcher = payload.get("matcher") if isinstance(payload, dict) else None
+    return (json.dumps(matcher, sort_keys=True), tuple(commands))
+
+
+def _merge_entries(config: dict, entries: List[dict]) -> dict:
+    """Add each entry once. An existing entry with the same identity but other
+    settings (e.g. a timeout from an older item version whose install record is
+    not in this checkout) is replaced in place rather than duplicated."""
+    merged = dict(config) if config else {}
+    hooks = merged.setdefault("hooks", {})
     for entry in entries:
         arr = hooks.setdefault(entry["event_key"], [])
         new_payload = entry["payload"]
         fp_new = fingerprint_hook(new_payload)
         if any(fingerprint_hook(existing) == fp_new for existing in arr):
             continue
-        arr.append(new_payload)
-    return settings
-
-
-def _merge_gemini_entries(config: dict, entries: List[dict]) -> dict:
-    settings = dict(config) if config else {}
-    hooks = settings.setdefault("hooks", {})
-    for entry in entries:
-        arr = hooks.setdefault(entry["event_key"], [])
-        new_payload = entry["payload"]
-        fp_new = fingerprint_hook(new_payload)
-        if any(fingerprint_hook(existing) == fp_new for existing in arr):
-            continue
-        arr.append(new_payload)
-    return settings
-
-
-def _merge_cursor_entries(config: dict, entries: List[dict]) -> dict:
-    cfg = dict(config) if config else {}
-    hooks = cfg.setdefault("hooks", {})
-    for entry in entries:
-        arr = hooks.setdefault(entry["event_key"], [])
-        fp_new = fingerprint_hook(entry["payload"])
-        if any(fingerprint_hook(existing) == fp_new for existing in arr):
-            continue
-        arr.append(entry["payload"])
-    return cfg
+        ident = _hook_identity(new_payload)
+        same = [i for i, existing in enumerate(arr) if ident[1] and _hook_identity(existing) == ident]
+        if same:
+            arr[same[0]] = new_payload
+            for i in reversed(same[1:]):
+                del arr[i]
+        else:
+            arr.append(new_payload)
+    return merged
 
 
 def _remove_from_claude(
@@ -650,7 +656,7 @@ def _install_claude(
     existing = (
         json.loads(settings_path.read_text()) if settings_path.exists() else {}
     )
-    updated = _merge_claude_entries(existing, entries)
+    updated = _merge_entries(existing, entries)
     atomic_write_json(settings_path, updated)
     _record_entries(st, entries, updated, agent="claude", item_version=item_version)
 
@@ -662,7 +668,7 @@ def _install_gemini(
     existing = (
         json.loads(settings_path.read_text()) if settings_path.exists() else {}
     )
-    updated = _merge_gemini_entries(existing, entries)
+    updated = _merge_entries(existing, entries)
     atomic_write_json(settings_path, updated)
     _record_entries(st, entries, updated, agent="gemini", item_version=item_version)
 
@@ -674,7 +680,7 @@ def _install_cursor(
     existing = (
         json.loads(settings_path.read_text()) if settings_path.exists() else {}
     )
-    updated = _merge_cursor_entries(existing, entries)
+    updated = _merge_entries(existing, entries)
     atomic_write_json(settings_path, updated)
     _record_entries(st, entries, updated, agent="cursor", item_version=item_version)
 

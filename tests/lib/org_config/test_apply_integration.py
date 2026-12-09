@@ -87,9 +87,8 @@ def test_required_item_is_installed_end_to_end(tmp_path, monkeypatch):
     assert "my-skill" in m["global"]["skills"]
 
 
-def test_hook_bearing_item_is_vendored_into_repo_and_wired(tmp_path, monkeypatch):
-    """A global copy leaves hooks dormant, so with a repo the hook-bearing item is
-    also installed there and its hooks land in the repo's .claude/settings.json."""
+def _seed_hook_skill(tmp_path, monkeypatch, **extra_hook):
+    """Enroll an org requiring my-skill, which ships one hook; return the repo path."""
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     aec_home = tmp_path / ".agents-environment-config"
     aec_home.mkdir()
@@ -107,6 +106,7 @@ def test_hook_bearing_item_is_vendored_into_repo_and_wired(tmp_path, monkeypatch
             "id": "my-guard", "event": "pre_tool_use",
             "command": "aec run-script skill:my-skill guard.py",
             "description": "test guard", "blocking": True, "timeout_ms": 1000,
+            **extra_hook,
         }],
     }))
     (tmp_path / ".claude" / "skills").mkdir(parents=True)
@@ -118,6 +118,15 @@ def test_hook_bearing_item_is_vendored_into_repo_and_wired(tmp_path, monkeypatch
     src.write_text(CONFIG, encoding="utf-8")
     org_cmd.perform_enroll(str(src), allow_unsigned=True)
 
+    return repo
+
+
+def test_hook_bearing_item_is_vendored_into_repo_and_wired(tmp_path, monkeypatch):
+    """A global copy leaves hooks dormant, so with a repo the hook-bearing item is
+    also installed there and its hooks land in the repo's .claude/settings.json."""
+    repo = _seed_hook_skill(tmp_path, monkeypatch)
+    aec_home = tmp_path / ".agents-environment-config"
+
     outcome = apply_org_policy(OrgPaths(home_dir=tmp_path), now="2026-05-24T00:00:00Z", repo_path=repo)
 
     assert outcome.skipped_reason is None and not outcome.item_errors
@@ -126,3 +135,98 @@ def test_hook_bearing_item_is_vendored_into_repo_and_wired(tmp_path, monkeypatch
     assert "my-skill" in (repo / ".claude" / "settings.json").read_text()
     m = load_manifest(aec_home / "installed-manifest.json")
     assert "my-skill" in m["repos"][str(repo.resolve())]["skills"]
+
+
+def test_org_apply_refuses_custom_check_shell_without_consent(tmp_path, monkeypatch):
+    """An apply shows no hook contents, so a when.custom_check (arbitrary shell) must
+    fail the repo item instead of running and wiring it."""
+    marker = tmp_path / "custom-check-ran"
+    repo = _seed_hook_skill(tmp_path, monkeypatch, when={"custom_check": f"touch {marker}"})
+
+    outcome = apply_org_policy(OrgPaths(home_dir=tmp_path), now="2026-05-24T00:00:00Z", repo_path=repo)
+
+    assert not marker.exists()
+    assert any("custom_check" in msg for _, msg in outcome.item_errors)
+    settings = repo / ".claude" / "settings.json"
+    assert not settings.exists() or "my-skill" not in settings.read_text()
+
+
+def test_repo_symlinked_item_is_left_to_the_repo(tmp_path, monkeypatch):
+    """A repo that links a skill into a submodule manages it; org apply must not
+    replace the link with a copy (it would break that repo's own wiring)."""
+    repo = _seed_hook_skill(tmp_path, monkeypatch)
+    linked = tmp_path / "submodule-skill"
+    linked.mkdir()
+    (repo / ".claude" / "skills").mkdir(parents=True)
+    (repo / ".claude" / "skills" / "my-skill").symlink_to(linked)
+
+    outcome = apply_org_policy(OrgPaths(home_dir=tmp_path), now="2026-05-24T00:00:00Z", repo_path=repo)
+
+    assert outcome.skipped_reason is None and not outcome.item_errors
+    assert outcome.applied_items == 1  # global copy only
+    assert (repo / ".claude" / "skills" / "my-skill").is_symlink()
+
+
+def _apply(tmp_path, repo):
+    return apply_org_policy(OrgPaths(home_dir=tmp_path), now="2026-05-24T00:00:00Z", repo_path=repo)
+
+
+def test_second_apply_is_a_no_op(tmp_path, monkeypatch):
+    repo = _seed_hook_skill(tmp_path, monkeypatch)
+    _apply(tmp_path, repo)
+    settings = (repo / ".claude" / "settings.json").read_bytes()
+
+    outcome = _apply(tmp_path, repo)
+
+    assert outcome.applied_items == 0 and not outcome.item_errors
+    assert (repo / ".claude" / "settings.json").read_bytes() == settings
+
+
+def test_without_repo_the_item_stays_global_only(tmp_path, monkeypatch):
+    repo = _seed_hook_skill(tmp_path, monkeypatch)
+
+    outcome = _apply(tmp_path, None)
+
+    assert outcome.applied_items == 1 and not outcome.item_errors
+    assert not (repo / ".claude" / "skills" / "my-skill").exists()
+    m = load_manifest(tmp_path / ".agents-environment-config" / "installed-manifest.json")
+    assert not m["repos"]
+
+
+def test_item_without_valid_hooks_is_not_vendored(tmp_path, monkeypatch):
+    """A malformed hooks.json declares no hooks, so there is nothing to wire in the repo."""
+    repo = _seed_hook_skill(tmp_path, monkeypatch)
+    (tmp_path / "aec-repo" / ".claude" / "skills" / "my-skill" / "hooks.json").write_text("not json")
+
+    outcome = _apply(tmp_path, repo)
+
+    assert outcome.applied_items == 1 and not outcome.item_errors
+    assert not (repo / ".claude" / "skills" / "my-skill").exists()
+
+
+def test_blocking_an_item_later_removes_its_repo_copy_and_hooks(tmp_path, monkeypatch):
+    repo = _seed_hook_skill(tmp_path, monkeypatch)
+    _apply(tmp_path, repo)
+    src = tmp_path / "acme.yaml"
+    src.write_text(
+        CONFIG.replace('config_version: "1.0.0"', 'config_version: "1.1.0"').replace("stance: required", "stance: blocked"),
+        encoding="utf-8",
+    )
+    org_cmd.perform_enroll(str(src), allow_unsigned=True)
+
+    outcome = _apply(tmp_path, repo)
+
+    assert not outcome.item_errors
+    assert outcome.removed_items == 2  # global copy + repo copy
+    assert not (repo / ".claude" / "skills" / "my-skill").exists()
+    assert "my-skill" not in (repo / ".claude" / "settings.json").read_text()
+    m = load_manifest(tmp_path / ".agents-environment-config" / "installed-manifest.json")
+    assert "my-skill" not in m["repos"].get(str(repo.resolve()), {}).get("skills", {})
+
+
+def test_apply_target_repo_never_targets_the_catalog(tmp_path, monkeypatch):
+    monkeypatch.setattr("aec.lib.scope.find_tracked_repo", lambda: tmp_path)
+    monkeypatch.setattr("aec.lib.scope.is_catalog_repo", lambda p: True)
+    assert org_cmd.apply_target_repo() is None
+    monkeypatch.setattr("aec.lib.scope.is_catalog_repo", lambda p: False)
+    assert org_cmd.apply_target_repo() == tmp_path

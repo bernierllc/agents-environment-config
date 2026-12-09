@@ -180,10 +180,14 @@ def plan_items(
 
     With ``repo_path``, every item whose source ships a hooks.json is also planned
     at that repo's scope: hooks are repo-scoped, so a global copy alone leaves
-    them dormant, and the repo-scope install is what wires them."""
+    them dormant, and the repo-scope install is what wires them. An item the repo
+    already holds as a symlink (e.g. into a skills submodule) is the repo's own
+    and is left alone: replacing it with a copy would break that repo's wiring."""
     import dataclasses
 
-    from ..apply_core import TYPE_TO_PLURAL, _source_key, plan_apply
+    from ..apply_core import TYPE_TO_PLURAL, _scope_from_key, _source_key, plan_apply
+    from ..console import Console
+    from ..hooks.dormant import count_item_hooks
     from ..manifest_v2 import load_manifest
 
     commits = source_commits or {}
@@ -193,12 +197,19 @@ def plan_items(
     ]
     if repo_path is not None:
         repo_key = str(Path(repo_path).resolve())
+        repo_scope = _scope_from_key(repo_key)
         for i in list(desired):
-            key = _source_key(i, TYPE_TO_PLURAL[i.item_type])
+            plural = TYPE_TO_PLURAL[i.item_type]
+            key = _source_key(i, plural)
             info = available_by_type.get(key, {}).get(i.name)
             src_dir = (source_dirs or {}).get(key)
-            if info and src_dir and (Path(src_dir) / info.get("path", i.name) / "hooks.json").exists():
-                desired.append(dataclasses.replace(i, scope=repo_key))
+            if not (info and src_dir and count_item_hooks(Path(src_dir) / info.get("path", i.name)) > 0):
+                continue
+            target_dir = getattr(repo_scope, f"{plural}_dir", None)
+            if target_dir is not None and (target_dir / i.name).is_symlink():
+                Console.warning(f"{plural}/{i.name} is a symlink in {repo_key}: the repo manages it; not vendored.")
+                continue
+            desired.append(dataclasses.replace(i, scope=repo_key))
     return plan_apply(desired, manifest=load_manifest(manifest_path), available_by_type=available_by_type)
 
 
@@ -207,9 +218,11 @@ def _failure(exc: BaseException) -> str:
 
 
 def remove_blocked_items(
-    policy: EffectivePolicy, scope: str, *, manifest_path
+    policy: EffectivePolicy, scope: str, *, manifest_path, repo_path: Optional[Path] = None
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """Uninstall blocked items still in the manifest (so a retry skips finished ones).
+    With ``repo_path``, a blocked item is also removed from that repo (files, wired hooks,
+    manifest entry), as it is from global: org apply vendors into repos, so a block must reach them.
 
     Returns ``(removed_keys, errors)``; ``errors`` holds ``(subject, message)`` per
     failed item and the loop continues past one. ``SystemExit`` is caught because
@@ -219,15 +232,22 @@ def remove_blocked_items(
 
     removed: list[tuple[str, str]] = []
     errors: list[tuple[str, str]] = []
+    repo_key = str(Path(repo_path).resolve()) if repo_path is not None else None
     for item_type, name in blocked_item_keys(policy):
-        if name not in get_installed(load_manifest(manifest_path), scope, item_type + "s"):
-            continue
-        try:
-            _uninstall_blocked(item_type, name, scope)
-        except (Exception, SystemExit) as exc:
-            errors.append((f"{item_type}s/{name}", _failure(exc)))
-        else:
-            removed.append((item_type, name))
+        for where in (scope, repo_key):
+            if where is None or name not in get_installed(load_manifest(manifest_path), where, item_type + "s"):
+                continue
+            try:
+                if where == repo_key:
+                    from ...commands.uninstall import uninstall_from_repo
+
+                    uninstall_from_repo(item_type, name, Path(repo_key))
+                else:
+                    _uninstall_blocked(item_type, name, scope)
+            except (Exception, SystemExit) as exc:
+                errors.append((f"{item_type}s/{name}", _failure(exc)))
+            else:
+                removed.append((item_type, name))
     return removed, errors
 
 
@@ -516,6 +536,11 @@ def apply_org_policy(
     policy = effective_policy(paths)
     mode = mode_override or policy.install_mode or "guided"
 
+    if repo_path is not None:
+        Console.info(
+            f"Items that ship hooks are also installed into {repo_path} and their hooks wired there "
+            "(.claude/settings.json, .cursor/hooks.json, .gemini/settings.json, git hooks)."
+        )
     if dry_run:
         _print_policy_plan(policy)
         return ApplyOutcome(0, 0, policy.held, [], skipped_reason="dry-run")
@@ -572,7 +597,7 @@ def apply_org_policy(
     try:
         if on_commit is not None:
             on_commit()  # the caller's undo is void from here; a kill must not trigger it either
-        return _apply_committed(paths, policy, scope, plan, synced)
+        return _apply_committed(paths, policy, scope, plan, synced, repo_path)
     except BaseException as exc:  # incl. Ctrl-C/SystemExit: the commit stands either way
         raise OrgApplyCommittedError(
             f"org-config apply was committed but did not finish ({type(exc).__name__}: {exc}); "
@@ -580,7 +605,9 @@ def apply_org_policy(
         ) from exc
 
 
-def _apply_committed(paths, policy: EffectivePolicy, scope: str, plan, synced: list[SyncedSource]) -> ApplyOutcome:
+def _apply_committed(
+    paths, policy: EffectivePolicy, scope: str, plan, synced: list[SyncedSource], repo_path: Optional[Path] = None
+) -> ApplyOutcome:
     """Everything after the commit point. Every failure is reported and recorded per
     item; the next apply recomputes the plan and retries what is still missing."""
     from ..apply_core import execute_apply
@@ -601,7 +628,7 @@ def _apply_committed(paths, policy: EffectivePolicy, scope: str, plan, synced: l
         manifest_path=manifest_path,
     )
     errors += [(f"{e.item.item_type}s/{e.item.name}", msg) for e, msg in result.errors]
-    removed, remove_errors = remove_blocked_items(policy, scope, manifest_path=manifest_path)
+    removed, remove_errors = remove_blocked_items(policy, scope, manifest_path=manifest_path, repo_path=repo_path)
     plugins_in, plugins_out, plugin_errors = apply_plugins(
         policy, scope, source_dirs=source_dirs, manifest_path=manifest_path
     )

@@ -1014,6 +1014,16 @@ def resolve_cmd(
         _resolve_one(paths, oc)
 
 
+def apply_target_repo():
+    """The tracked repo an interactive org apply also installs into: the cwd's, never the
+    aec catalog (it is the install source). The unattended refresh in ``aec update`` passes
+    none: it runs from an arbitrary cwd and must not write into whatever repo that is."""
+    from ..lib.scope import find_tracked_repo, is_catalog_repo
+
+    repo = find_tracked_repo()
+    return None if repo is None or is_catalog_repo(repo) else repo
+
+
 @app.command("apply")
 def apply_cmd(
     enroll: Optional[str] = typer.Option(
@@ -1036,17 +1046,17 @@ def apply_cmd(
     A change ``aec update`` staged for review is part of what this applies;
     ``--decline <commit>`` discards it instead.
     """
-    from ..lib.scope import find_tracked_repo, is_catalog_repo
-
     paths = _paths()
-    repo = find_tracked_repo()
-    if repo is not None and is_catalog_repo(repo):
-        repo = None  # the catalog is the install source, never a target
-    if repo is None:
-        typer.echo("Not in a tracked repo: items that ship hooks install globally, hooks dormant.")
+    repo = apply_target_repo()
     if decline is not None:
         _decline_review(paths, decline)
         return
+    if repo is None:
+        # Not an error: a global apply is valid from anywhere. Hooks only run from a repo's settings.
+        typer.echo(
+            "Not in a tracked repo (or in the aec catalog): items that ship hooks install globally "
+            "and their hooks stay dormant. Run `aec org apply` inside each tracked repo to wire them."
+        )
     if enroll:
         perform_enroll(enroll, allow_unsigned=allow_unsigned, yes=yes)
 
