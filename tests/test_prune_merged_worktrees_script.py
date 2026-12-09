@@ -5,6 +5,7 @@ which stay, and when node_modules is stripped. `gh` is the only fake (third part
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -287,28 +288,74 @@ def test_worktree_whose_submodules_are_clean_and_pushed_is_removed(env, tmp_path
     assert "removed" in out
 
 
-# untracked and moved are already caught by the outer worktree's own status (it reports a dirty or moved submodule);
-# the submodule check repeats them for a submodule configured `ignore = all`. unpushed is caught only by it.
+def record_submodule(env, wt: Path, name: str) -> None:
+    """The superproject records (and pushes) the submodule's current commit, so the outer worktree is clean again."""
+    git(wt, "add", "lib")
+    git(wt, "commit", "-qm", "bump lib")
+    git(wt, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
+    git(env["repo"], "fetch", "-q", "origin")
+
+
+# Each state is invisible to the outer worktree's own status (or made so), so only the submodule check can keep it:
+# a linked worktree's submodule repo lives in that worktree's git dir and `worktree remove --force` deletes all of it.
 @pytest.mark.parametrize("state, reason", [
-    ("untracked", ""),
-    ("moved", ""),
-    ("unpushed", "submodule lib's commit is on no remote branch"),
+    ("moved", "submodule lib is not at the recorded commit"),
+    ("unpushed", "submodule lib has a commit no live remote branch contains"),
+    ("hidden_untracked", "submodule lib has uncommitted changes or untracked files"),
+    ("stash", "submodule lib has a stash"),
+    ("local_branch", "submodule lib has a commit no live remote branch contains"),
+    ("stale_remote_ref", "submodule lib has a commit no live remote branch contains"),
+    ("foreign_clone", "lib is a separate clone or worktree"),
 ])
 def test_worktree_with_an_unsafe_submodule_is_kept(env, tmp_path, state, reason):
-    wt, sub = with_submodule(env, tmp_path, f"sub{state}")
-    if state == "untracked":
-        (sub / "wip.txt").write_text("uncommitted")
-    else:
+    name = f"sub{state.replace('_', '')}"
+    wt, sub = with_submodule(env, tmp_path, name)
+    lib_remote = tmp_path / "lib.git"
+    if state == "moved":  # ignore=all hides the moved gitlink from the outer status
+        git(wt, "config", "submodule.lib.ignore", "all")
         git(sub, "commit", "-q", "--allow-empty", "-m", "local only")
-    if state == "unpushed":  # the superproject records (and pushes) a submodule commit that exists only here
-        git(wt, "add", "lib")
-        git(wt, "commit", "-qm", "bump lib")
-        git(wt, "push", "-q", "origin", f"HEAD:refs/heads/sub{state}")
-        git(env["repo"], "fetch", "-q", "origin")
+    elif state == "unpushed":
+        git(sub, "commit", "-q", "--allow-empty", "-m", "local only")
+        record_submodule(env, wt, name)
+    elif state == "hidden_untracked":  # ignore=all hides it from the outer status, showUntrackedFiles=no from a plain one
+        git(wt, "config", "submodule.lib.ignore", "all")
+        git(sub, "config", "status.showUntrackedFiles", "no")
+        (sub / "notes.txt").write_text("uncommitted")
+    elif state == "stash":
+        (sub / "f.txt").write_text("work")
+        git(sub, "add", "f.txt")
+        git(sub, "stash", "-q")
+    elif state == "local_branch":
+        git(sub, "checkout", "-qb", "side")
+        git(sub, "commit", "-q", "--allow-empty", "-m", "side only")
+        git(sub, "checkout", "-q", "-")
+    elif state == "stale_remote_ref":  # pushed, recorded, then the branch is deleted remotely (a squash-merge cleanup)
+        git(sub, "commit", "-q", "--allow-empty", "-m", "feat")
+        git(sub, "push", "-q", "origin", "HEAD:refs/heads/feat")
+        record_submodule(env, wt, name)
+        subprocess.run(["git", "-C", str(lib_remote), "update-ref", "-d", "refs/heads/feat"], check=True)
+        assert git(sub, "branch", "-r", "--contains", "HEAD")  # the stale origin/feat still claims it
+    elif state == "foreign_clone":  # a plain clone at the submodule path, at the recorded commit
+        head = git(sub, "rev-parse", "HEAD")
+        shutil.rmtree(sub)
+        subprocess.run(["git", "clone", "-q", str(lib_remote), str(sub)], check=True)
+        git(sub, "checkout", "-q", head)
     age(wt)
     out = run(env)
     assert wt.exists() and (sub / ".git").exists(), out
-    assert reason in out
+    assert reason in out, out
+
+
+def test_a_submodule_branch_behind_a_live_tip_is_removed(env, tmp_path):
+    """The recorded commit need not be a tip: reachable from one the remote advertises is pushed."""
+    wt, sub = with_submodule(env, tmp_path, "subbehind")
+    lib = tmp_path / "lib-src"
+    git(lib, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "later")
+    git(lib, "push", "-q", str(tmp_path / "lib.git"), "main")
+    git(sub, "fetch", "-q", "origin")
+    age(wt)
+    out = run(env)
+    assert not wt.exists(), out
 
 
 def test_main_checkout_is_never_stripped_through_a_symlinked_root(env, tmp_path):
