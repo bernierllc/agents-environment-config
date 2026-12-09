@@ -309,6 +309,10 @@ def record_submodule(env, wt: Path, name: str) -> None:
     ("tag", "submodule lib has a commit no live remote branch contains"),
     ("linked_worktree", "submodule lib has other worktrees"),
     ("self_remote", "submodule lib has a commit no live remote branch contains"),
+    ("self_remote_gitfile", "submodule lib has a commit no live remote branch contains"),
+    ("self_remote_tilde", "submodule lib has a commit no live remote branch contains"),
+    ("self_remote_elsewhere", "submodule lib has a commit no live remote branch contains"),
+    ("deinit", "holds submodule repo old with no checked checkout"),
 ])
 def test_worktree_with_an_unsafe_submodule_is_kept(env, tmp_path, state, reason):
     name = f"sub{state.replace('_', '')}"
@@ -356,6 +360,31 @@ def test_worktree_with_an_unsafe_submodule_is_kept(env, tmp_path, state, reason)
         git(sub, "checkout", "-q", "side")
         git(sub, "commit", "-q", "--allow-empty", "-m", "side only")
         git(sub, "checkout", "-q", "-")
+    elif state.startswith("self_remote_"):  # the submodule repo named by a form only git resolves
+        url = {
+            "self_remote_gitfile": str(sub / ".git"),
+            "self_remote_tilde": "~/" + os.path.relpath(sub, Path.home()),
+        }.get(state)
+        if url is None:  # an outside folder whose gitfile points back at the submodule's git dir
+            (tmp_path / "elsewhere").mkdir()
+            (tmp_path / "elsewhere" / ".git").write_text("gitdir: " + git(sub, "rev-parse", "--absolute-git-dir") + "\n")
+            url = str(tmp_path / "elsewhere")
+        git(sub, "remote", "add", "self", url)
+        git(sub, "branch", "side")
+        git(sub, "checkout", "-q", "side")
+        git(sub, "commit", "-q", "--allow-empty", "-m", "side only")
+        git(sub, "checkout", "-q", "-")
+    elif state == "deinit":  # a second submodule with an unpushed branch, deinitialised: its repo stays in modules/
+        git(wt, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib_remote), "old")
+        git(wt / "old", "config", "user.email", "t@example.com")
+        git(wt / "old", "config", "user.name", "t")
+        git(wt / "old", "checkout", "-q", "-b", "mywork")
+        git(wt / "old", "commit", "-q", "--allow-empty", "-m", "unpushed")
+        git(wt, "add", "old")
+        git(wt, "commit", "-q", "-m", "add old")
+        git(wt, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
+        git(env["repo"], "fetch", "-q", "origin")
+        git(wt, "submodule", "deinit", "-q", "-f", "old")
     age(wt)
     out = run(env)
     assert wt.exists() and (sub / ".git").exists(), out
