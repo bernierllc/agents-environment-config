@@ -30,6 +30,10 @@ worktree) cannot tell its own older entries from a user's.
 4. **A fresh clone wires hooks whose scripts are gitignored.** Repos such as nevar-app gitignore most of
    `.claude/skills/*`. The committed `settings.json` then points at scripts a fresh clone lacks, and the hook fails open
    with an "OFF" `systemMessage` until `aec org apply` runs locally.
+5. **`match` globs are not rendered, and Cursor commands are unguarded.** `translator.py` drops `match` by decision
+   P1-D10, so a hook declared for `*.tsx|…` runs after every edit. #250 now re-checks `when` paths when a shell hook
+   runs (Claude, Gemini, git), but Cursor's command string is unguarded, so in nevar-fund `route-scanner.py` (whose
+   `repo_has_any` passes on `src/routes`, but which only scans `app/`/`src/app`) exits 1 after every Cursor edit.
 
 ## Correct fix
 
@@ -43,6 +47,8 @@ worktree) cannot tell its own older entries from a user's.
   the repo's hooks alone.
 - `aec doctor` (or verify) reports a wired hook whose script is missing in this checkout, naming
   `aec org apply` as the fix, instead of relying on the in-session notice.
+- Render `match` where the agent supports it (Claude Code's per-hook `if`, e.g. `Edit(*.tsx)`), and give Cursor the
+  same script and `when` guards once how Cursor spawns the command string is verified.
 
 ## Affected surfaces
 

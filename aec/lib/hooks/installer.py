@@ -172,6 +172,29 @@ def guard_script_command(rendered_path: str, command: str, missing: str = "") ->
     return f"{GUARD_PREFIX}{rendered_path} ]; then {command}{orelse}; fi"
 
 
+def guard_when_paths(when, repo_root: Path, agent: str, command: str) -> str:
+    """Re-check a hook's ``when`` path predicates when it runs, not only at install.
+
+    The settings file is tracked, so a clone, worktree or CI checkout gets the hook
+    without the install-time check ever running there (a ``docs/verification`` that
+    install created empty is not in git). ``custom_check`` stays install-time only:
+    it is consented shell, not something to re-run on every edit.
+    """
+    if when is None:
+        return command
+
+    def path(rel: str) -> str:
+        return _render_script_path(repo_root / rel, repo_root, agent)
+
+    tests = [f"[ -e {path(p)} ]" for p in when.repo_has]
+    tests += [f"[ ! -e {path(p)} ]" for p in when.repo_lacks]
+    if when.repo_has_any:
+        tests.append("{ " + " || ".join(f"[ -e {path(p)} ]" for p in when.repo_has_any) + "; }")
+    if not tests:
+        return command
+    return f"if {' && '.join(tests)}; then {command}; fi"
+
+
 def missing_script_notice(agent: str, item_ref: str, hook_id: str) -> str:
     """Shell command that warns a blocking hook is off because its item is absent.
 
@@ -267,6 +290,7 @@ def _resolve_script_commands(
                         notice = (f"{_MAIN_CHECKOUT_ASSIGN[agent]}; "
                                   + guard_script_command(main_path, main_cmd, notice))
                     cmd = guard_script_command(rendered, cmd, notice)
+                    cmd = guard_when_paths(h.when, repo_root, agent, cmd)
         resolved[h.id] = cmd
     return resolved
 
