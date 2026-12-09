@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "prune-merged-worktrees.sh"
+NET = "https://example.invalid/"
 OLD = time.time() - 10 * 86400  # 10 days ago: past both the remove and the strip thresholds
 
 
@@ -29,7 +30,12 @@ def age(worktree: Path) -> None:
 
 
 @pytest.fixture
-def env(tmp_path: Path):
+def env(tmp_path: Path, monkeypatch):
+    # https://example.invalid/<x> reaches <tmp_path>/<x>: submodule remotes look like network remotes (a local path
+    # never proves a push) while staying on disk. Set for the tests' own git calls and the script alike.
+    cfg = tmp_path / "gitconfig"
+    cfg.write_text(f'[url "file://{tmp_path}/"]\n\tinsteadOf = {NET}\n[protocol "file"]\n\tallow = always\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
     root = tmp_path / "projects"
     remote = tmp_path / "remote.git"
     repo = root / "app"
@@ -80,7 +86,8 @@ def add_worktree(repo: Path, name: str, *, push: bool, commit: bool = True, deta
 
 
 def run(env: dict, **extra: str) -> str:
-    r = subprocess.run(["bash", str(SCRIPT)], env={**env["env"], **extra}, capture_output=True, text=True, timeout=60)
+    # /bin/bash: the bash macOS ships (3.2) is the one the script must run under
+    r = subprocess.run(["/bin/bash", str(SCRIPT)], env={**env["env"], **extra}, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     return r.stdout
 
@@ -270,7 +277,7 @@ def with_submodule(env, tmp_path: Path, name: str) -> tuple[Path, Path]:
     git(lib, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "lib")
     git(lib, "push", "-q", str(lib_remote), "main")
     wt = add_worktree(env["repo"], name, push=False, commit=False)
-    git(wt, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib_remote), "lib")
+    git(wt, "submodule", "add", "-q", NET + "lib.git", "lib")
     git(wt, "commit", "-qm", "add lib")
     git(wt, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
     git(env["repo"], "fetch", "-q", "origin")
@@ -308,10 +315,7 @@ def record_submodule(env, wt: Path, name: str) -> None:
     ("foreign_clone", "lib is a separate clone or worktree"),
     ("tag", "submodule lib has a commit no live remote branch contains"),
     ("linked_worktree", "submodule lib has other worktrees"),
-    ("self_remote", "submodule lib has a commit no live remote branch contains"),
-    ("self_remote_gitfile", "submodule lib has a commit no live remote branch contains"),
-    ("self_remote_tilde", "submodule lib has a commit no live remote branch contains"),
-    ("self_remote_elsewhere", "submodule lib has a commit no live remote branch contains"),
+    ("local_remote", "submodule lib has a commit no live remote branch contains"),
     ("deinit", "holds submodule repo old with no checked checkout"),
 ])
 def test_worktree_with_an_unsafe_submodule_is_kept(env, tmp_path, state, reason):
@@ -354,28 +358,15 @@ def test_worktree_with_an_unsafe_submodule_is_kept(env, tmp_path, state, reason)
     elif state == "linked_worktree":  # its HEAD lives in modules/lib/worktrees/, invisible to the submodule checkout
         git(sub, "worktree", "add", "-q", "--detach", str(tmp_path / "elsewhere"))
         git(tmp_path / "elsewhere", "commit", "-q", "--allow-empty", "-m", "elsewhere only")
-    elif state == "self_remote":  # a remote pointing at the submodule repo itself advertises its own unpushed branch
-        git(sub, "remote", "add", "self", git(sub, "rev-parse", "--absolute-git-dir"))
-        git(sub, "branch", "side")
-        git(sub, "checkout", "-q", "side")
+    elif state == "local_remote":  # a local path remote proves nothing, even one that really holds the commit
+        subprocess.run(["git", "init", "-q", "--bare", str(tmp_path / "mirror.git")], check=True)
+        git(sub, "remote", "add", "mirror", str(tmp_path / "mirror.git"))
+        git(sub, "checkout", "-qb", "side")
         git(sub, "commit", "-q", "--allow-empty", "-m", "side only")
-        git(sub, "checkout", "-q", "-")
-    elif state.startswith("self_remote_"):  # the submodule repo named by a form only git resolves
-        url = {
-            "self_remote_gitfile": str(sub / ".git"),
-            "self_remote_tilde": "~/" + os.path.relpath(sub, Path.home()),
-        }.get(state)
-        if url is None:  # an outside folder whose gitfile points back at the submodule's git dir
-            (tmp_path / "elsewhere").mkdir()
-            (tmp_path / "elsewhere" / ".git").write_text("gitdir: " + git(sub, "rev-parse", "--absolute-git-dir") + "\n")
-            url = str(tmp_path / "elsewhere")
-        git(sub, "remote", "add", "self", url)
-        git(sub, "branch", "side")
-        git(sub, "checkout", "-q", "side")
-        git(sub, "commit", "-q", "--allow-empty", "-m", "side only")
+        git(sub, "push", "-q", "mirror", "side")
         git(sub, "checkout", "-q", "-")
     elif state == "deinit":  # a second submodule with an unpushed branch, deinitialised: its repo stays in modules/
-        git(wt, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib_remote), "old")
+        git(wt, "submodule", "add", "-q", NET + "lib.git", "old")
         git(wt / "old", "config", "user.email", "t@example.com")
         git(wt / "old", "config", "user.name", "t")
         git(wt / "old", "checkout", "-q", "-b", "mywork")
@@ -398,6 +389,29 @@ def test_a_submodule_branch_behind_a_live_tip_is_removed(env, tmp_path):
     git(lib, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "later")
     git(lib, "push", "-q", str(tmp_path / "lib.git"), "main")
     git(sub, "fetch", "-q", "origin")
+    age(wt)
+    out = run(env)
+    assert not wt.exists(), out
+
+
+def test_a_submodule_commit_pushed_elsewhere_and_built_on_is_removed_without_a_prior_fetch(env, tmp_path):
+    """The remote's tip is not in the submodule repo yet: the script fetches it before deciding."""
+    wt, sub = with_submodule(env, tmp_path, "submoved")
+    git(sub, "commit", "-q", "--allow-empty", "-m", "mine")
+    record_submodule(env, wt, "submoved")
+    lib = tmp_path / "lib-src"
+    git(lib, "fetch", "-q", str(sub), "HEAD")
+    git(lib, "merge", "-q", "--ff-only", "FETCH_HEAD")
+    git(lib, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "later")
+    git(lib, "push", "-q", str(tmp_path / "lib.git"), "main")
+    age(wt)
+    out = run(env)
+    assert not wt.exists(), out
+
+
+def test_a_submodule_branch_named_config_is_not_taken_for_a_module_repo(env, tmp_path):
+    wt, sub = with_submodule(env, tmp_path, "subcfg")
+    git(sub, "branch", "config")  # refs/heads/config: a file named config inside modules/lib
     age(wt)
     out = run(env)
     assert not wt.exists(), out
