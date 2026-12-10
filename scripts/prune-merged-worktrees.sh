@@ -43,8 +43,11 @@ export GIT_OPTIONAL_LOCKS=0
 HAVE_GH=1
 command -v gh >/dev/null || { HAVE_GH=0; echo "gh not found in PATH=$PATH: no worktree is removed, idle node_modules are still stripped"; }
 
-free_gb() { df -Pk "$HOME" | awk 'NR==2 {print int($4/1048576)}'; }
-FREE_BEFORE="$(free_gb)"
+# ROOT (where the worktrees are) and $HOME can be different volumes: low on either counts, the lower is reported.
+free_gb() { # [path...] -> lowest free GiB among them
+  df -Pk "${@:-$ROOT}" | awk 'NR>1 {g=int($4/1048576); if (m=="" || g<m) m=g} END {print m}'
+}
+FREE_BEFORE="$(free_gb "$ROOT" "$HOME")"
 LOW=0
 if [ "$FREE_BEFORE" -lt "$LOW_DISK_GB" ]; then
   LOW=1; PRUNE_IDLE_HOURS=2; STRIP_IDLE_DAYS=1
@@ -173,10 +176,113 @@ idle_hours() {
 }
 
 # Another worktree, clone or submodule inside this one: `git worktree remove` deletes ignored
-# content, which would take that nested checkout and its uncommitted work with it.
-holds_nested_checkout() {
+# content, which would take that nested checkout and its uncommitted work with it. The one exception is the
+# worktree's own submodules when every one is provably safe to drop. A linked worktree's submodule keeps its whole
+# repository in this worktree's private git dir (.git/worktrees/<wt>/modules/<name>), so `worktree remove --force`
+# deletes its stashes and local branches too, not only the checkout. Safe means: registered and checked out at the
+# commit the worktree records (`git submodule status` prefix ' '); its git dir is under this worktree's modules/
+# (not a clone or another repo's worktree sitting at that path); no linked worktree of its own (its HEAD and changes
+# live outside this checkout); clean including untracked files; no stash; and HEAD plus every ref other than
+# refs/remotes/* (branches, tags, notes) reachable from a branch tip its remotes advertise right now (`ls-remote`, the
+# same proof as the worktree's own "pushed": local refs/remotes/* go stale when a squash-merged branch is deleted).
+# Only a network remote proves a push: every one of its URLs (git reads the first; a remote can hold several) has a
+# scheme other than file://, or is scp-style host:path, as written in the config (before insteadOf). A local path can
+# name the submodule repo itself in more ways (a gitfile, ~, %-encoding, an outside repo whose .git points back) than
+# any check here sees, so a submodule whose only remotes are local paths is kept. shortcut: an insteadOf rule or a
+# host (localhost:/path) that leads back to the submodule repo itself is trusted as written; neither is a normal setup.
+# The advertised heads are fetched (objects only, no refs written) before the ancestry check, so a remote that moved
+# on since the last fetch is not mistaken for one missing the commit.
+# Every module repo under modules/ (a dir holding config, HEAD and objects/) must be one of the checked checkouts:
+# `submodule deinit` and `git rm` leave the repo (and its local branches) there with no checkout. Commits reachable only from refs/remotes/* or a reflog are
+# dropped with it (a remote branch deleted unmerged, a `reset --hard`), the same as for the worktree's own branch.
+# Ignored files inside a submodule are dropped with it, the same policy as the worktree itself; .env* data anywhere
+# in the tree was already kept by env_data_reason. Keeping every submodule worktree forever kept every worktree of a
+# repo with submodules (AEC, nevar.io, nevar-plan).
+# Returns 0 with the reason in NESTED_WHY when the worktree is kept, or 1 when it may be removed; NESTED_FORCE is then
+# --force when it holds submodules (git refuses to remove a worktree that contains submodules without it).
+nested_checkout_reason() { # path
+  local p="$1" subs g d rel line gd mods tips remote url out c ok tip m seen="" found=0
+  NESTED_WHY="" NESTED_FORCE=""
+  gd="$(git -C "$p" rev-parse --absolute-git-dir 2>/dev/null)"
   # node_modules is searched too: a git dependency or linked checkout there can hold uncommitted work
-  find "$1" -mindepth 2 -name .git -print -quit 2>/dev/null | grep -q .
+  [ -n "$(find "$p" -mindepth 2 -name .git -print -quit 2>/dev/null)" ] || [ -d "$gd/modules" ] || return 1
+  subs="$(git -C "$p" submodule status --recursive 2>/dev/null)" \
+    || { NESTED_WHY="holds a nested checkout and its submodules could not be listed"; return 0; }
+  [ -n "$gd" ] || { NESTED_WHY="holds a nested checkout and its git dir could not be read"; return 0; }
+  mods="$gd/modules/"
+  while IFS= read -r -d '' g; do
+    # a find that failed part-way ends the list with an empty record: keep the tree (fails closed, as env_data_reason)
+    [ -n "$g" ] || { NESTED_WHY="holds a nested checkout and the tree could not be fully searched"; return 0; }
+    found=1; d="${g%/.git}"; rel="${d#"$p"/}"
+    # shortcut: a submodule path with spaces never matches here, so its worktree is kept (fails closed)
+    # field 2 of each status line is the path; compared as a string (awk -v would unescape and compare numerically)
+    line="$(while IFS= read -r l; do read -r _ sp _ <<<"$l"; [ "$sp" = "$rel" ] && printf '%s\n' "$l"; done <<<"$subs")"
+    case "$line" in
+      " "*) ;;
+      "") NESTED_WHY="holds a nested worktree, clone or submodule ($rel)"; return 0 ;;
+      *) NESTED_WHY="submodule $rel is not at the recorded commit, uninitialised or conflicted"; return 0 ;;
+    esac
+    m="$(git -C "$d" rev-parse --absolute-git-dir 2>/dev/null)"
+    case "$m/" in
+      "$mods"?*) ;;
+      *) NESTED_WHY="$rel is a separate clone or worktree, not this worktree's submodule"; return 0 ;;
+    esac
+    m="$(physical "$m")" && [ -n "$m" ] || { NESTED_WHY="submodule $rel's git dir could not be resolved"; return 0; }
+    seen="$seen$m
+"
+    [ "$(git -C "$d" worktree list --porcelain 2>/dev/null | grep -c '^worktree ')" = 1 ] \
+      || { NESTED_WHY="submodule $rel has other worktrees (or they could not be listed)"; return 0; }
+    tree_clean "$d" || { NESTED_WHY="submodule $rel has uncommitted changes or untracked files"; return 0; }
+    ! git -C "$d" rev-parse -q --verify refs/stash >/dev/null 2>&1 || { NESTED_WHY="submodule $rel has a stash"; return 0; }
+    tips=""
+    while IFS= read -r remote; do
+      [ -n "$remote" ] || continue
+      out="$(git -C "$d" config --get-all "remote.$remote.url" 2>/dev/null)" || continue
+      # a local path proves nothing (it may be the submodule repo itself); only a remote whose every URL is network counts
+      url=net
+      while IFS= read -r c; do
+        case "$c" in file://*) url="" ;; *://*) ;; *) case "${c%%/*}" in *:*) ;; *) url="" ;; esac ;; esac
+      done <<<"$out"
+      [ -n "$url" ] || continue
+      out="$(GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git -C "$d" ls-remote --heads -- "$remote" </dev/null 2>/dev/null)" \
+        || { NESTED_WHY="could not read live refs of submodule $rel's remote $remote"; return 0; }
+      out="$(cut -f1 <<<"$out" | tr '\n' ' ')"
+      tips="$tips $out"
+      # an advertised tip this repo has not fetched yet must still be able to prove ancestry: fetch it by id (objects
+      # only, no ref written; a pattern refspec cannot be fetched without a destination ref)
+      out="$(for tip in $out; do git -C "$d" cat-file -e "$tip^{commit}" 2>/dev/null || printf '%s ' "$tip"; done)"
+      # shellcheck disable=SC2086 # one argument per missing tip id
+      [ -z "$out" ] || GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git -C "$d" fetch -q --no-write-fetch-head \
+        -- "$remote" $out </dev/null >/dev/null 2>&1 \
+        || { NESTED_WHY="could not fetch the live branches of submodule $rel's remote $remote"; return 0; }
+    done < <(git -C "$d" remote)
+    while IFS= read -r c; do
+      ok=0
+      for tip in $tips; do
+        # a tip whose object is not here cannot prove anything; another tip may
+        git -C "$d" merge-base --is-ancestor "$c" "$tip" 2>/dev/null && { ok=1; break; }
+      done
+      [ "$ok" = 1 ] || { NESTED_WHY="submodule $rel has a commit no live remote branch contains (may be unpushed)"; return 0; }
+    # a ref that is not a commit (a tag of a tree, a notes commit) is never an ancestor of a tip, so it keeps the tree
+    done < <(git -C "$d" rev-parse HEAD; git -C "$d" for-each-ref --format='%(refname) %(objectname)' | grep -v '^refs/remotes/' | cut -d' ' -f2)
+  done < <(find "$p" -mindepth 2 -name .git -print0 2>/dev/null || printf '\0')
+  if [ -d "$mods" ]; then
+    # every module repo (each has its own config file; a linked worktree's admin dir has none) must be a checked one
+    while IFS= read -r -d '' m; do
+      [ -n "$m" ] || { NESTED_WHY="its submodule repos could not be fully listed"; return 0; }
+      # a file named config under refs/ or logs/ (a branch called config) is not a repo
+      # -L too: a symlinked HEAD, even a dangling one, still marks a repo (fails closed)
+      { [ -e "${m%/config}/HEAD" ] || [ -L "${m%/config}/HEAD" ]; } && [ -d "${m%/config}/objects" ] || continue
+      rel="${m#"$mods"}"; rel="${rel%/config}"
+      m="$(physical "${m%/config}")"
+      if [ -z "$m" ] || ! grep -qxF -- "$m" <<<"$seen"; then
+        NESTED_WHY="holds submodule repo $rel with no checked checkout (deinit or removed; its branches would be lost)"; return 0
+      fi
+    done < <(find "$mods" \( -type f -o -type l \) -name config -print0 2>/dev/null || printf '\0')
+    found=1
+  fi
+  [ "$found" = 1 ] && NESTED_FORCE=--force
+  return 1
 }
 
 independent_copy() { # worktree primary relpath -> 0 only when the primary holds its own byte-identical regular file
@@ -237,10 +343,12 @@ tree_clean() { # fails closed: a failing git status (corrupt index, dubious owne
   [ -z "$out" ]
 }
 
-remove_worktree() { # repo path branch reason
+remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules]
   local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
   if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
-  if git -C "$1" worktree remove "$2"; then
+  # --force also skips git's own dirty check, so re-prove the tree clean at the last moment
+  if [ -n "${5:-}" ] && ! tree_clean "$2"; then echo "keep    $2  ($3: changed while it was being checked)"; return; fi
+  if git -C "$1" worktree remove ${5:+"$5"} "$2"; then
     [ -n "$3" ] && git -C "$1" branch -D "$3" >/dev/null 2>&1
     echo "removed $2  ($3, $4, ${mb}M)"
   else
@@ -354,10 +462,10 @@ scan_repo() { # main checkout of a repo or submodule
           if [ -n "$reason" ]; then
             if why="$(env_data_reason "$path" "$repo")"; then
               echo "keep    $path  ($label: $why)"
-            elif holds_nested_checkout "$path"; then
-              echo "keep    $path  ($label: holds a nested worktree, clone or submodule)"
+            elif nested_checkout_reason "$path"; then
+              echo "keep    $path  ($label: $NESTED_WHY)"
             else
-              remove_worktree "$repo" "$path" "$branch" "$reason"; removed=1
+              remove_worktree "$repo" "$path" "$branch" "$reason" "$NESTED_FORCE"; removed=1
             fi
           fi
         fi
@@ -442,9 +550,9 @@ if [ "$LOW" = 1 ] && [ "$DRY_RUN" != 1 ]; then
   if [ "$LOW_DISK_CLEANUP" = 1 ] && [ -z "${AEC_RECLAIM_ACTIVE:-}" ] && [ -x "$cleanup" ]; then
     echo "== low disk: running $cleanup"; AEC_RECLAIM_ACTIVE=1 "$cleanup" || { rc=$?; echo "cleanup failed (exit $rc)"; }
   fi
-  msg="Free space was ${FREE_BEFORE}G (< ${LOW_DISK_GB}G); now $(free_gb)G after pruning worktrees"
+  msg="Free space was ${FREE_BEFORE}G (< ${LOW_DISK_GB}G); now $(free_gb "$ROOT" "$HOME")G after pruning worktrees"
   command -v osascript >/dev/null && osascript -e "display notification \"$msg\" with title \"Low disk space\"" 2>/dev/null
   echo "$msg"
 fi
-df -h "$HOME" | tail -1
+df -h "$ROOT" "$HOME" | tail -n +2 | sort -u # one line when both are on the same volume
 exit "$rc"
