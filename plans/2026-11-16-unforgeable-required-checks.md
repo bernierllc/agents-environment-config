@@ -450,8 +450,8 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
      Team plan a queue is public-only: the
      private probe repo refused the `merge_queue` rule with HTTP 422. A queue-time gate also runs the workflow from
      the PR's merge commit, which is not base-trusted. And the App check here publishes on the PR head, not on the
-     queue SHA, so it needs extending before a queue can require it. Details, and the private-repo path (candidate 2, design due
-     2026-12-14): `2026-12-02-merge-atomic-gate.md`. No queue is deployed on this repo yet, so S2b's ruleset change
+     queue SHA, so it needs extending before a queue can require it. Details, and the private-repo path (candidate 2, a reduction
+     that needs owner acceptance or a plan upgrade): `2026-12-02-merge-atomic-gate.md`. No queue is deployed on this repo yet, so S2b's ruleset change
      stays blocked.
   Done when the script, the reconcile and the guard wiring are merged AND deployed to the path that actually
   merges: the claude-skills change reaches this repo's pinned skills and the merging cop's installed hook, a

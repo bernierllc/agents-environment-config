@@ -23,9 +23,9 @@ adopt the same pins. The cop merge path and a direct human merge are both expose
 1. A merge queue (`merge_group`): checks run on the queue's own temporary merge commit, so the SHA is unique per
    entry and no other PR can share it. Verify, on a probe repo, that it is available to this org and plan, that the
    guard and Review Gate run on `merge_group`, and that squash and `--merge` promotions both fit.
-2. If a queue is unavailable: a server-side check that is bound to the PR number rather than the SHA, for example
-   a required workflow in the ruleset whose conclusion is read for that PR's head by the App, so a second PR cannot
-   write over it.
+2. If a queue is unavailable: a server-side check bound to the PR number rather than the SHA. Superseded: review
+   showed no Actions or App-check design on a shared head is enforced per PR. See "Candidate 2 design" for the
+   reduction that replaced it and its pending probes.
 
 ## Candidate 1 probe results (2026-12-11)
 
@@ -83,8 +83,8 @@ all pinned to GitHub Actions. The CI jobs have no `merge_group` trigger, and an 
 Actions pin. A queue enabled now would leave required checks missing and block every promotion. The rollout
 therefore starts with a table of each required context, its queue-time publisher and its pin, plus the ruleset
 change that pin needs (that change is the owner's). It then verifies on the real branch that an allowed promotion
-merges through the queue and that probe (d) is refused. Private repos cannot use a queue on Team. They need candidate 2,
-design due 2026-12-14, or a plan upgrade, which is a spend decision for the owner.
+merges through the queue and that probe (d) is refused. Private repos cannot use a queue on Team. For them see
+"Candidate 2 design": a reduction plus owner acceptance, or a plan upgrade, which is a spend decision for the owner.
 
 ## Candidate 2 design (private repos)
 
@@ -134,9 +134,9 @@ Competitor discovery, failing closed on anything incomplete:
   a green result that the scan does not reach can survive on the shared SHA.
 - **Reruns.** A run created before cutover can rerun on its original workflow revision and publish through the old
   path. A failed-mint rerun of an older suite publishes no App check and leaves a newer green standing.
-- **CI.** CI runs on `push` and `pull_request` from the PR's own workflow files and cannot hold the App credential.
-  A `pull_request` job tests the synthetic merge commit, so one head can pass against one base and fail against
-  another. B's CI can displace A's failed CI on H, and that is a merge-integrity gap. Bot-created PRs can run
+- **CI.** CI runs on `pull_request`, from the PR's merge commit, which tests the synthetic merge with its base,
+  and on `push` to the protected branches, from the pushed revision. Neither job holds the App credential. One head
+  can pass against one base and fail against another. B's CI can displace A's failed CI on H, and that is a merge-integrity gap. Bot-created PRs can run
   workflows once approved, so a workflow-token PR is not inert.
 
 ### Rollout of the reduction
@@ -148,8 +148,9 @@ Competitor discovery, failing closed on anything incomplete:
 2. Add the competitor check to the guard job before it publishes. On a competitor it publishes failure with
    the remedy text Review Gate already uses: push a new commit, or close or split the other PR.
 3. At cutover, retire the old publishing path. Every holder of the App credential must use the guarded job. Pin
-   the guard's actions, including checkout, to full SHAs. The credential-bearing job runs from the base
-   repository's protected branch file and reads only API listings, never artifacts, caches or checkouts from the PR.
+   each action the guard uses, including `actions/checkout`, to a full commit SHA, and keep the checkout of the
+   trusted revision at `github.sha`. Under `pull_request_target` the job runs from the base repository's default
+   branch file. Competitor discovery reads only API listings, never artifacts, caches or checkouts from the PR.
 4. On the private probe repo, with both the App pin and the Actions liveness pin set, probe:
    - A first then B;
    - B first then A, with B paused between its last read and its publish;
@@ -160,14 +161,21 @@ Competitor discovery, failing closed on anything incomplete:
 
 ## Done when
 
-Probe (d) of S2b step 4 (a second PR acquires the target's head after the preflight and before the merge) is shown
-to be refused by GitHub's own merge check, on a probe PR, and the finding is recorded in
-`2026-11-16-unforgeable-required-checks.md` (done 2026-12-11 for candidate 1, public repos). Also, as S2b
-requires: a trusted gate is deployed on the path that actually merges and probe (d) is refused there, or the
-owner records in that file that the residual is accepted. A queue rollout also needs every required context mapped to a
-queue-time publisher matching its pin, and an allowed promotion shown merging through the queue.
+Public repos (candidate 1): probe (d) refused by GitHub's queue check on a probe PR, recorded in
+`2026-11-16-unforgeable-required-checks.md` (done 2026-12-11). Then a trusted queue-time gate is deployed on the
+path that actually merges, every required context is mapped to a queue-time publisher matching its pin, an
+allowed promotion merges through the queue, and probe (d) is refused there. Only then may a ruleset drop the guard's
+Actions liveness context.
+
+Private repos, option 1 (owner acceptance): the candidate 2 reduction is merged and deployed, its probes are
+recorded, and the owner records in `2026-11-16-unforgeable-required-checks.md` that the listed residual is accepted.
+That clears the shared-head blocker for the dual-pin rollout only: the App pin is added alongside the guard's
+Actions liveness pin, which stays required. App-only enforcement stays blocked.
+
+Private repos, option 2 (plan upgrade): the public-repo criteria above, met on the private repo.
 
 ## Until then
 
-The residual is a known limit of the cop path. Re-pinning ruleset 27339513 to the App alone stays blocked, and the
-guard's Actions job stays required as a liveness context.
+The residual is a known limit of the cop path. On every repo, re-pinning a ruleset to the App alone needs a
+deployed merge-atomic gate with probe (d) refused there (public repos, or option 2). Owner acceptance under option
+1 never lifts that block: the guard's Actions job stays required as a liveness context.
