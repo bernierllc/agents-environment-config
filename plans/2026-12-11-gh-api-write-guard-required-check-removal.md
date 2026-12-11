@@ -18,28 +18,34 @@ Two more facts found while reading it:
 
 ## Answer to the Program Cop's question 2
 
-Yes. After this plan the guard reads the payload and refuses an agent PUT or POST that removes a required status check context, so a removal is always Matt's by code, whatever ask marker is present.
+Yes. After this plan an agent can only create a ruleset, never replace one, and a create cannot weaken protection. A removal is a PUT, so it is always Matt's by code, whatever ask marker is present.
 
 ## Fix
 
-1. **Compare, do not trust.** For a PUT to `repos/<org>/<repo>/rulesets/<id>`, the guard reads the live ruleset with a GET (it already calls `_gh` for ask verification) and compares the set of `required_status_checks` contexts in `rules` with the payload's set. Refuse when any live context is missing from the payload, when the payload drops the `required_status_checks` rule entirely, when the payload turns the ruleset `enforcement` from `active` to anything else, or when the live ruleset cannot be read (fail closed).
-2. **POST** (a new ruleset) has nothing to remove and keeps the existing path.
-3. **A removal has no agent path.** Refusal text says a required-check removal is Matt's, names the context, and states there is no ask marker that passes it. The existing authority key is untouched; the new refusal sits before it, so no gate or marker can reach it.
-4. **A payload the guard cannot parse for contexts** (a `rules` entry of a type it does not know, a malformed `required_status_checks`) fails closed with a message naming the field.
-5. **Put the guard under version control.** Ship it as an AEC skill with its own vendored tests, one test file per rule, the same pattern as the `destructive-guard` skill and have the user-level Claude settings call the installed copy. The home copy stops being the source of truth.
+Round 1 review (Codex high, fc9dcb49) found the read-then-compare design unsound for existing rulesets: the write is whole-object replacement with no `If-Match`, so a compare can be stale by the time the PUT lands. The design therefore changes.
+
+1. **An agent may only create.** The agent path is a POST of a new ruleset to the repo's rulesets collection endpoint, nothing else. This is the create-only behaviour the Platform Ops writer already has (`apply_ruleset` in its GitHub client: it creates missing rulesets and reports differences on existing ones). The guard reuses that contract instead of adding a second comparison engine.
+2. **Every PUT to an existing ruleset is Matt's.** No marker, authority row or payload comparison opens it, because nothing can make the write atomic (no precondition header, and no exclusive control of every writer). Revisit only if GitHub adds a write precondition; that is a new plan.
+3. **A POST must not weaken what already protects.** Reject bypass actors on create (existing policy), `enforcement` other than `active`, and any payload whose `required_status_checks` rule sets `strict_required_status_checks_policy` to false, drops an `integration_id` the repo's current config has for that context, or whose `conditions` do not include the default branch. Rulesets layer, so a second ruleset cannot cancel the first; these rules keep the new one from being a quiet exemption.
+4. **Bind the validated request to the executed one.** The hook validates one set of bytes and one destination. A payload file is refused unless the bytes `gh` sends are the bytes the hook read (read once and hand over by stdin, or refuse when the file changed); `--hostname` and `GH_HOST` are refused, so the destination is always github.com. The plan's "never" is stated with the real boundary: shell checks stop accidental and agent-driven writes, and credential permissions are the access-control boundary (the hook's own header says so).
+5. **Bootstrap exception.** `repos-rulesets.md` allows a narrow disable-and-restore for a bootstrap PR. Under this plan a disable is a PUT and so is Matt's. The exception is retired in the same change, recovery is assigned to Matt, and `repos-rulesets.md` says so.
+6. **Put the guard under version control.** Ship it as an AEC skill with its own vendored tests, one test file per rule, the same pattern as the `destructive-guard` skill, and have the user-level Claude settings call the installed copy. The existing `test_gh_api_write_guard.py` cases are ported first and must pass before the home copy is replaced.
 
 ## Tests
 
-Fixture ruleset and payload files with a stub `gh` (no network, no token), one test per case:
+Fixture payloads and a stub `gh` (no network, no token), one test per case:
 
-- payload equal to live: allowed with the existing authority path
-- payload adds a context: allowed
-- payload removes one context: refused, with and without a verified ask marker
-- payload drops the whole `required_status_checks` rule: refused
-- payload sets enforcement to `disabled` or `evaluate`: refused
-- live ruleset unreadable (stub exits non-zero): refused
-- unknown rule type or malformed contexts: refused, names the field
-- the three real payloads from ANSWER 7595275201 (G, H, I): G still allowed only if it removes nothing; H and I still blocked
+- POST to the collection with a clean active payload: allowed by the existing authority path
+- POST with bypass actors, `enforcement` disabled or evaluate, strict policy off, a dropped `integration_id`, or conditions missing the default branch: refused
+- PUT to a numeric ruleset id: refused with and without a verified ask marker, including a payload identical to live and one that only adds a context
+- a context inserted between validation and write (race): refused, since PUT is never agent-allowed
+- PATCH, DELETE, classic branch-protection writes and GraphQL protection mutations: still refused (ported tests)
+- POST to anything but the collection path, or with a non-numeric id segment: refused
+- payload file changed after the hook read it: refused
+- `--hostname` or `GH_HOST` present: refused
+- overlapping POST (second ruleset on the same branch): allowed only when it passes the weakening rules above
+- malformed or oversized payloads, duplicate rule entries, unknown rule types: refused, naming the field
+- the three real payloads from ANSWER 7595275201 (G, H, I) are re-run against the new guard; the Program Cop posts the result
 
 ## Earlier findings to carry into the same change
 
@@ -61,4 +67,4 @@ Add to `platform-ops/repos-rulesets.md`, next to the URL-only rule: a required s
 
 ## Done when
 
-The nine test cases pass in CI, the guard is installed from the repo, the rule is in `repos-rulesets.md`, and the Program Cop has re-run the G, H, I dry run against the new guard and posted the result.
+The test cases above pass in CI, the guard is installed from the repo, the rule is in `repos-rulesets.md`, and the Program Cop has re-run the G, H, I dry run against the new guard and posted the result.
