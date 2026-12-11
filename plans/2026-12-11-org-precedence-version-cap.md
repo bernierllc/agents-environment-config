@@ -45,6 +45,11 @@ selects org A by org id, so its unversioned policy wins silently and org B's cap
    copy is never written by aec, whatever the resolver says: both dependency write paths in `upgrade.py` (and the install
    path) skip a discovered copy, including when it is below a parent's required minimum or listed in `version_conflicts`;
    that case is reported as a conflict for its owner to fix, not resolved by overwriting.
+   The dependency resolver (`aec/lib/skill_dependencies.py`) owns two rules the write guards cannot supply: (1) it resolves the
+   graph from the honored source, so a dependency present only in that source is found, not reported missing, and its
+   transitive dependencies are read from that source; (2) it records every minimum a discovered or installed copy must meet
+   across the whole graph and checks the highest, so a copy that satisfies the first minimum visited is still reported when a
+   later parent requires more.
 
 ## Steps
 
@@ -59,7 +64,9 @@ selects org A by org id, so its unversioned policy wins silently and org B's cap
    a dependency candidate past the cap, exit 13 for org apply, and the standalone install and upgrade exits.
 5. Upgrade discovers uninstalled vendored copies (behavior 5); test that upgrading a parent whose dependency is a vendored copy
    at a version above the cap, and one at a version below the parent's minimum (catalog candidate inside the range), each
-   report it and leave its bytes intact; a policy-refused candidate makes upgrade exit 1.
+   report it and leave its bytes intact; a policy-refused candidate makes upgrade exit 1. Resolver tests (step 4 and 5): a
+   dependency that exists only in the honored source is installed from it, and a vendored `1.5` with parents requiring
+   `>=1.0` and `>=2.0` is reported unmet whichever parent is visited first.
 
 ## Out of scope
 
