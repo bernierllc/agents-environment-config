@@ -1559,3 +1559,40 @@ def test_relative_root_named_dash_resolves_to_that_directory(tmp_path):
     r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, cwd=tmp_path,
                        env={**os.environ, "PROJECTS_ROOT": "-", "DRY_RUN": "1"})
     assert r.returncode == 0 and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def _commit_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "-c", "user.email=t@example.com", "-c", "user.name=t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+
+
+def test_hold_branch_seen_only_through_an_outside_alias_is_rejected(tmp_path):
+    (tmp_path / "root" / "app").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(tmp_path / "root" / "app")], check=True)
+    outside = tmp_path / "elsewhere" / "app"
+    _commit_repo(outside)
+    subprocess.run(["git", "-C", str(outside), "branch", "outside-only"], check=True)
+    (tmp_path / "root" / "alias").symlink_to(outside)
+    holds = tmp_path / "holds.txt"
+    holds.write_text("outside-only\n")
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1", PRUNE_HOLD_FILE=str(holds))
+    assert r.returncode == 2 and "scanned" not in r.stdout, (r.stdout, r.stderr)
+
+
+def test_root_ending_in_a_newline_still_scans_its_checkouts(tmp_path):
+    root = tmp_path / "root\n"
+    (root / "app").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(root / "app")], check=True)
+    r = _plain_run(root=root, DRY_RUN="1")
+    assert r.returncode == 0 and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_a_linked_checkout_alone_is_not_a_scanned_repository(tmp_path):
+    main = tmp_path / "elsewhere" / "main"
+    _commit_repo(main)
+    (tmp_path / "root").mkdir()
+    subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "wt", str(tmp_path / "root" / "wt")], check=True)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
+    assert "scanned 0 repositories" in r.stdout and r.returncode == 2, (r.stdout, r.stderr)

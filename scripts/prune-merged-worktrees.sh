@@ -84,12 +84,45 @@ echo "== $(date '+%F %T') prune-merged-worktrees (DRY_RUN=$DRY_RUN, ROOT=$ROOT, 
 
 physical() { (cd -P "$1" 2>/dev/null && pwd -P); }
 
+# validate the .git entry itself: `git -C` on a broken .git directory resolves to an enclosing checkout instead, and a
+# .git directory with core.worktree can point its checkout outside the scan root
+is_repo_root() {
+  local wt
+  if [ -d "$1/.git" ]; then
+    git --git-dir="$1/.git" rev-parse --git-dir >/dev/null 2>&1 || return 1
+    wt="$(git --git-dir="$1/.git" config --get core.worktree 2>/dev/null)" || return 0
+    # relative core.worktree is relative to the git dir; an unresolvable one is not this candidate's checkout
+    [ "$(cd -P "$1/.git" 2>/dev/null && cd -P "$wt" 2>/dev/null && pwd -P)" = "$(cd -P "$1" 2>/dev/null && pwd -P)" ]
+  else
+    # a .git file (separate git dir): core.worktree can still point outside, and git -C follows it
+    git -C "$1" rev-parse --git-dir >/dev/null 2>&1 || return 1
+    [ "$(git -C "$1" rev-parse --is-bare-repository 2>/dev/null)" = true ] && return 0
+    [ "$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" = "$(cd -P -- "$1" 2>/dev/null && pwd -P)" ]
+  fi
+}
+
+# One test for "is this .git entry a repository the scan visits", shared by the scan and the hold check so a hold can
+# only validate against a repo the cleanup really visits. Returns 0 when valid; otherwise 1 newline below the root,
+# 2 resolves outside the root, 3 unreadable, 4 not a valid repository, 5 a linked checkout (its main checkout is the
+# scanned one). The newline test covers only the part below the root: the root itself is resolved once and may hold one.
+valid_candidate() { # <path to a .git entry>
+  local gitdir="$1" repo cand_phys
+  repo="${gitdir%/.git}"
+  case "${gitdir#"$ROOT"/}" in *$'\n'*) return 1 ;; esac
+  cand_phys="$(cd -P -- "$repo" 2>/dev/null && pwd -P)" || return 3
+  case "$cand_phys/" in "$ROOT"/*) ;; *) return 2 ;; esac
+  is_repo_root "$repo" || return 4
+  [ "$(git -C "$repo" rev-parse --git-dir 2>/dev/null)" = "$(git -C "$repo" rev-parse --git-common-dir 2>/dev/null)" ] || return 5
+  return 0
+}
+
 # Local branch names of every repo the scan below will visit (checkouts under ROOT and their submodules). A failing
 # git here lists nothing, so a branch entry then fails validation: the hold is rejected, never ignored.
 known_branches() {
   local gitdir repo
   for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
     [ -e "$gitdir" ] || continue
+    valid_candidate "$gitdir" || continue
     repo="${gitdir%/.git}"
     git -C "$repo" for-each-ref --format='%(refname)' refs/heads 2>/dev/null
     git -C "$repo" submodule foreach --quiet --recursive "git for-each-ref --format='%(refname)' refs/heads" 2>/dev/null
@@ -381,22 +414,6 @@ report_branch_delete() {
     *) echo "keep    branch $2  (branch -D succeeded but the ref lookup failed, so its state is unverified)" ;;
   esac
 }
-# validate the .git entry itself: `git -C` on a broken .git directory resolves to an enclosing checkout instead, and a
-# .git directory with core.worktree can point its checkout outside the scan root
-is_repo_root() {
-  local wt
-  if [ -d "$1/.git" ]; then
-    git --git-dir="$1/.git" rev-parse --git-dir >/dev/null 2>&1 || return 1
-    wt="$(git --git-dir="$1/.git" config --get core.worktree 2>/dev/null)" || return 0
-    # relative core.worktree is relative to the git dir; an unresolvable one is not this candidate's checkout
-    [ "$(cd -P "$1/.git" 2>/dev/null && cd -P "$wt" 2>/dev/null && pwd -P)" = "$(cd -P "$1" 2>/dev/null && pwd -P)" ]
-  else
-    # a .git file (separate git dir): core.worktree can still point outside, and git -C follows it
-    git -C "$1" rev-parse --git-dir >/dev/null 2>&1 || return 1
-    [ "$(git -C "$1" rev-parse --is-bare-repository 2>/dev/null)" = true ] && return 0
-    [ "$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" = "$(cd -P -- "$1" 2>/dev/null && pwd -P)" ]
-  fi
-}
 
 remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules]
   local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
@@ -615,19 +632,23 @@ scan_submodules() {
 REPOS=0; SEEN=""
 for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   [ -e "$gitdir" ] || continue
-  # newlines in a path cannot survive command substitution, so two names could collide: refuse them
-  case "$gitdir" in *$'\n'*) echo "skip    $gitdir: path contains a newline"; continue ;; esac
-  # a symlinked child can lead outside the root: scan only what physically lives under it
-  cand_phys="$(cd -P -- "${gitdir%/.git}" 2>/dev/null && pwd -P)" || continue
-  case "$cand_phys/" in "$ROOT"/*) ;; *) echo "skip    $gitdir: resolves outside $ROOT"; continue ;; esac
-  # count each repository once: a symlink alias or a linked worktree under the root shares the common dir
-  if is_repo_root "${gitdir%/.git}"; then
-    common="$(cd -P -- "${gitdir%/.git}" && cd -P -- "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)"
-    if [ -z "$common" ] || ! printf '%s\n' "$SEEN" | grep -Fxq -- "$common"; then
-      REPOS=$((REPOS + 1)); SEEN="$SEEN"$'\n'"$common"
-    fi
+  repo="${gitdir%/.git}"
+  # newlines in a path cannot survive command substitution, so two names could collide; a symlinked child can lead
+  # outside the root: scan only what physically lives under it
+  rc=0; valid_candidate "$gitdir" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) echo "skip    $gitdir: path contains a newline"; continue ;;
+    2) echo "skip    $gitdir: resolves outside $ROOT"; continue ;;
+    4) echo "skip $repo: .git is not a valid repository"; continue ;;
+    *) continue ;;  # unreadable, or a linked checkout: its main checkout is scanned instead
+  esac
+  # count each repository once: a symlink alias under the root shares the common dir
+  common="$(cd -P -- "$repo" && cd -P -- "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)"
+  if [ -z "$common" ] || ! printf '%s\n' "$SEEN" | grep -Fxq -- "$common"; then
+    REPOS=$((REPOS + 1)); SEEN="$SEEN"$'\n'"$common"
   fi
-  scan_repo "${gitdir%/.git}"
+  scan_repo "$repo"
 done
 echo "scanned $REPOS repositories under $ROOT"
 [ "$REPOS" -gt 0 ] || { echo "no repository found under $ROOT (looked one and two levels deep): nothing was scanned" >&2; exit 2; }
