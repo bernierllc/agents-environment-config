@@ -16,6 +16,17 @@ Found by the Codex high review of PR 252 (head 3e172231). Each item predates tha
 3. **Self-referencing remote.** A remote whose URL is the repo's own path advertises the local tip, so the pushed-tip check
    passes for an unpushed branch.
 
+4. **Linked worktrees are acted on wherever they live.** The worktree loop checks only that the registered path is a
+   directory (`[ -d "$path" ] || continue`, unchanged from staging). That is deliberate for T3 worktrees kept outside
+   `$PROJECTS_ROOT` (`~/.t3/worktrees`, `.t3-worktrees`), but a registration that was moved and replaced by an unrelated
+   clone at the old path is not re-checked against its repo.
+5. **A `.git` symlink or `gitdir:` file in the root can point at an outside clone**, whose registrations are then followed.
+   Pre-existing: staging validated no `.git` entry at all.
+6. **Hold enumeration** (`PRUNE_HOLD_FILE` branch names) lists branches of a candidate before the candidate validation that
+   the cleanup pass applies, so an alias leading outside the root can satisfy a hold line.
+7. **A symlink to a sibling whose name ends in a newline** passes the containment check, because command substitution strips
+   the newline from the physical path.
+
 ## Correct fix
 
 1. `tree_clean` also fails on any path listed by `git ls-files -v` with a lowercase flag (assume-unchanged) or `S` (skip-worktree).
@@ -32,3 +43,7 @@ Found by the Codex high review of PR 252 (head 3e172231). Each item predates tha
 
 1. Fixture tests that fail on the current script (one per item).
 2. The three fixes above; rerun the prune tests.
+3. Items 4-7: after `git worktree list`, require that the worktree's own `.git` file names this repo's git dir
+   (`git -C <path> rev-parse --git-common-dir` equals the repo's), and make one `validate_candidate` function (physical path
+   under the root, `.git` belongs to the candidate, no newline) that the scan loop, the hold enumeration and the branch-only
+   pass all call. Read physical paths with `printf x` sentinels or NUL-delimited output.
