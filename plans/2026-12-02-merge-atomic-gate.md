@@ -1,7 +1,8 @@
 # Merge-atomic required checks on a shared head SHA
 
 Status: candidate 1 probed 2026-12-11 (results below): works on public repos, unavailable on private repos under the
-org's Team plan. Candidate 2 designed 2026-12-11 for private repos (below): the guard refuses a shared head in its own job; probe pending. Priority: follows S2b of
+org's Team plan. Candidate 2 designed 2026-12-11 for private repos (below): a reduction, not a fix; S2b stays blocked there
+until the owner accepts the residual or buys private-repo merge queues. Priority: follows S2b of
 `2026-11-16-unforgeable-required-checks.md`.
 
 ## Root cause
@@ -87,65 +88,75 @@ design due 2026-12-14, or a plan upgrade, which is a spend decision for the owne
 
 ## Candidate 2 design (private repos)
 
-Incumbent: `scripts/check-forged-review-gate.py` already makes Review Gate refuse a run that belongs to another PR
-on the same head (`foreign_run`, `run_provenance`, `branch_verdict`), and the S2b App already publishes the
-promotion guard from a trusted `pull_request_target` job. Candidate 2 extends that refusal to the guard instead of
-adding a new verdict.
+**Verdict (two review rounds, 2026-12-11): candidate 2 reduces the shared-head race; it does not close it.** No
+design built from Actions jobs and App check runs on the shared head is enforced by GitHub per pull request. A job
+reads the PR listing and later publishes. A PR that arrives in between, or a publish path that the job does not
+cover, leaves a reusable verdict on the SHA. S2b step 4 therefore stays blocked on private repos until one of these:
 
-A first draft added a separate App-published gate context, re-evaluated on `pull_request_target` and
-`workflow_run` events. Review rejected it, and the reasons shape this design:
+1. The owner records in `2026-11-16-unforgeable-required-checks.md` that the residual below is accepted, with
+   candidate 2 deployed as the reduction.
+2. A plan that offers merge queues on private repos is bought, and candidate 1 is rolled out there. That is a spend
+   decision for the owner.
 
-- An asynchronous evaluator is not atomic with the merge. An evaluation can list only A, then B opens and its
-  suites go green, then the evaluation reads those suites and publishes success. Concurrency groups serialize
-  writers, not reads against the merge.
-- `commits/{sha}/pulls` omits closed-unmerged PRs, so "once shared, failed for good" cannot be read from it.
-- Event coverage has gaps: PRs created with `GITHUB_TOKEN` fire no workflows, `workflow_run` uses the default
-  branch's file, and an external status can change without a listed workflow completing.
+### Rejected first draft
 
-### The rule
+A separate App-published gate context, re-evaluated on `pull_request_target` and `workflow_run`, was rejected:
 
-Every App-published required context refuses a shared head **inside its own job, before it publishes**. Displacement
-needs a newer success from B's run of the same context. If B's run checks for competitors first and finds A, it
-publishes failure, so a displacing success cannot exist while A exists. This ordering is sequential within one job
-and does not depend on event delivery.
+- An asynchronous evaluator can list only A, then read B's newer green suites, and publish success.
+- `commits/{sha}/pulls` omits closed-unmerged PRs.
+- PRs created by a workflow token, external statuses and the default-branch-only `workflow_run` file all leave event
+  gaps.
 
-Competitors are enumerated the way `branch_verdict` already does it: list the workflow runs whose `head_sha` is the
-target head; for each distinct `head_repository` and `head_branch` among them, list that branch's PRs in every
-state; any PR other than the target whose frozen head is this SHA, or that was open when the run was created, is a
-competitor. A run that cannot be attributed fails closed (exit 2). Enumerating from runs covers every branch whose
-runs could displace a check, without relying on `commits/{sha}/pulls`.
+### The reduction
 
-Read order inside the job: the PR listing happens after the job starts. B's run exists only after B was opened, so
-B's job always sees A if A is open or has this frozen head. A's later attempts see B the same way.
+The promotion guard refuses a shared head inside its own job, before it publishes its App check. This shares one
+provenance helper with Review Gate, whose detector (`foreign_run`, `run_provenance`, `branch_verdict` in
+`scripts/check-forged-review-gate.py`) already rejects foreign Actions jobs it sees.
 
-### What it covers and what it does not
+Competitor discovery, failing closed on anything incomplete:
 
-- Covered: the promotion guard (App-published, S2b) and Review Gate (already refuses foreign runs). After this
-  change, neither can be displaced by another PR on the same head.
-- A PR created with `GITHUB_TOKEN` runs no workflows, so it publishes nothing that could displace a check. A
-  competitor that never runs is harmless here.
-- Not covered: required contexts pinned to GitHub Actions whose jobs run from the PR's own workflow files (CI on
-  `pull_request`). They cannot hold the App credential, because the environment admits only protected refs, and a
-  PR controls its own copy of them. B's CI can still displace A's failed CI. That is a correctness residual,
-  not a guard bypass: the head is the same, though each base's merge result can differ. Closing it means moving CI verdicts to an App-pinned
-  publisher, which is out of scope here.
-- Missed freshness (an attempt that fails before minting its token) stays covered by the guard's Actions liveness
-  context and `check-guard-freshness.py`. The liveness pin stays required.
-- Trust: the competitor check runs in the credential-bearing job from the base branch's file. It reads only API
-  listings, never artifacts, caches or checkouts from the PR, and uses actions pinned to full SHAs.
+- List the base repository's open PRs, paginated, and compare each exact `head.sha` with the target head. This
+  catches a competitor from any branch or fork that has no run on the SHA yet.
+- For closed history, take the distinct `head_repository` and `head_branch` of the guard's own runs on the SHA,
+  and list each branch's PRs in every state. A closed PR whose frozen head is this SHA is a competitor. Validate
+  the target PR separately: a foreign branch's listing will not contain it, and `branch_verdict` as written would
+  reject a lone PR there.
+- Fail closed when a listing is truncated, for example at the 1,000-result cap of a filtered run search, or when
+  repository identity is incomplete.
+- The guard's read token needs `pull-requests: read`.
 
-### Rollout
+### Residual (what the owner accepts under option 1)
 
-1. Extract `run_provenance` and `branch_verdict` into a shared module that the guard job and Review Gate both load.
-   Extend the enumeration from one branch to every `head_branch` with a run on the SHA. Add tests over saved
-   listings: a lone PR; a second open PR from the same branch; a closed-unmerged PR with a frozen head; a second PR
-   from another branch on the same SHA; a merged PR; an unattributable run.
-2. Add the competitor check to the guard job before it publishes its App check; on a competitor, publish failure
-   with the remedy text Review Gate already uses (push a new commit, or close or split the other PR).
-3. On the private probe repo, rerun probe (d) with the guard pinned to the App: A denied, B opened on A's head. Done
-   when B's guard publishes failure, A stays blocked by GitHub, and an allowed lone PR merges.
-4. Record in S2b step 4 what remains: CI displacement under Actions pins. The owner accepts that residual or funds
-   moving CI to an App-pinned publisher. Ruleset changes stay the owner's.
+- **Arrival after the read.** B lists while alone on head H. A opens or moves onto H. B publishes green. A's own
+  guard run then publishes failure, but if A's attempt fails before minting its App check, B's green still
+  satisfies an App pin. The Actions liveness pin and `check-guard-freshness.py` narrow this; they do not close it.
+- **Review Gate is Actions-pinned**, not App-published. Its detector only rejects jobs that appear in its scan, so
+  a green result that the scan does not reach can survive on the shared SHA.
+- **Reruns.** A run created before cutover can rerun on its original workflow revision and publish through the old
+  path. A failed-mint rerun of an older suite publishes no App check and leaves a newer green standing.
+- **CI.** CI runs on `push` and `pull_request` from the PR's own workflow files and cannot hold the App credential.
+  A `pull_request` job tests the synthetic merge commit, so one head can pass against one base and fail against
+  another. B's CI can displace A's failed CI on H, and that is a merge-integrity gap. Bot-created PRs can run
+  workflows once approved, so a workflow-token PR is not inert.
+
+### Rollout of the reduction
+
+1. Extract the provenance helpers into a shared module loaded by the guard job and Review Gate. Add tests over
+   saved listings for: a lone PR; a second open PR from the same branch; a second open PR from another branch or
+   fork with no run; a closed-unmerged PR with a frozen head; a merged PR; a lone PR whose branch has other push
+   runs; and a truncated listing.
+2. Add the competitor check to the guard job before it publishes. On a competitor it publishes failure with
+   the remedy text Review Gate already uses: push a new commit, or close or split the other PR.
+3. At cutover, retire the old publishing path. Every holder of the App credential must use the guarded job. Pin
+   the guard's actions, including checkout, to full SHAs. The credential-bearing job runs from the base
+   repository's protected branch file and reads only API listings, never artifacts, caches or checkouts from the PR.
+4. On the private probe repo, with both the App pin and the Actions liveness pin set, probe:
+   - A first then B;
+   - B first then A, with B paused between its last read and its publish;
+   - a failed-mint rerun of an older suite.
+
+   Record which of these GitHub refuses. The results go to the owner as the evidence for option 1 or 2. Ruleset
+   changes stay the owner's.
 
 ## Done when
 
