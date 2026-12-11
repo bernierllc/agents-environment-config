@@ -365,8 +365,8 @@ tree_clean() { # fails closed: a failing git status (corrupt index, dubious owne
 
 # show-ref --exists: 2 = missing, 1 = lookup error. Only a missing ref proves the branch is gone.
 ref_gone() { git -C "$1" show-ref --exists "$2" >/dev/null 2>&1; [ "$?" -eq 2 ]; }
-# the candidate itself must be a repository root: git resolves a broken .git to an enclosing checkout
-is_repo_root() { [ "$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" = "$(cd "$1" 2>/dev/null && pwd -P)" ]; }
+# validate the .git entry itself: `git -C` on a broken .git directory resolves to an enclosing checkout instead
+is_repo_root() { if [ -d "$1/.git" ]; then git --git-dir="$1/.git" rev-parse --git-dir >/dev/null 2>&1; else git -C "$1" rev-parse --git-dir >/dev/null 2>&1; fi; }
 
 remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules]
   local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
@@ -377,10 +377,12 @@ remove_worktree() { # repo path branch reason [--force: only after nested_checko
     echo "removed $2  ($3, $4, ${mb}M)"
     if [ -n "$3" ]; then
       # report the branch only as gone when git says it is: `branch -D` can refuse (another worktree holds it)
-      if git -C "$1" branch -D "$3" >/dev/null 2>&1 && ref_gone "$1" "refs/heads/$3"; then
+      if ! git -C "$1" branch -D "$3" >/dev/null 2>&1; then
+        echo "keep    branch $3  (still exists after its worktree was removed: git refused to delete it)"
+      elif ref_gone "$1" "refs/heads/$3"; then
         echo "removed branch $3  ($1)"
       else
-        echo "keep    branch $3  (still exists after its worktree was removed: git refused to delete it)"
+        echo "keep    branch $3  (branch -D succeeded but the ref lookup failed, so its state is unverified)"
       fi
     fi
   else
@@ -554,10 +556,12 @@ scan_repo() { # main checkout of a repo or submodule
         if [ "$(git -C "$repo" rev-parse --verify -q "refs/heads/$branch")" != "$tip" ]; then
           echo "keep    branch $branch  (tip changed since it was checked)"; continue
         fi
-        if git -C "$repo" branch -D "$branch" >/dev/null 2>&1 && ref_gone "$repo" "refs/heads/$branch"; then
+        if ! git -C "$repo" branch -D "$branch" >/dev/null 2>&1; then
+          echo "keep    branch $branch  (git refused to delete it, e.g. a worktree holds it)"
+        elif ref_gone "$repo" "refs/heads/$branch"; then
           echo "removed branch $branch  ($repo)"
         else
-          echo "keep    branch $branch  (git refused to delete it, e.g. a worktree holds it)"
+          echo "keep    branch $branch  (branch -D succeeded but the ref lookup failed, so its state is unverified)"
         fi
       done
 }

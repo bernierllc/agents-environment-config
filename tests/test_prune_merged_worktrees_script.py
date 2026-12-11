@@ -1426,6 +1426,7 @@ def test_ref_lookup_error_is_not_reported_as_branch_removed(env, tmp_path):
     (shim / "git").chmod(0o755)
     out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
     assert "removed branch lookup" not in out, out
+    assert "git refused" not in out and "unverified" in out, out
 
 
 def test_dry_run_keeps_stale_worktree_registrations(env, tmp_path):
@@ -1435,3 +1436,18 @@ def test_dry_run_keeps_stale_worktree_registrations(env, tmp_path):
     wt.rename(tmp_path / "moved")
     run(env, DRY_RUN="1")
     assert admin.exists()
+
+
+def test_scan_root_through_symlinked_parent_and_bare_dot_git(tmp_path):
+    slot = tmp_path / "external" / "slot"
+    (tmp_path / "external" / "projects" / "app").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(tmp_path / "external" / "projects" / "app")], check=True)
+    slot.mkdir(parents=True)
+    (tmp_path / "jump").symlink_to(slot)
+    r = _plain_run(root=f"{tmp_path}/jump/../projects", DRY_RUN="1")
+    assert r.returncode == 0 and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+    bare = tmp_path / "root2" / "app" / ".git"
+    bare.parent.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    r = _plain_run(root=tmp_path / "root2", DRY_RUN="1")
+    assert r.returncode == 0 and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
