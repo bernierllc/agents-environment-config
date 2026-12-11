@@ -1451,3 +1451,42 @@ def test_scan_root_through_symlinked_parent_and_bare_dot_git(tmp_path):
     subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
     r = _plain_run(root=tmp_path / "root2", DRY_RUN="1")
     assert r.returncode == 0 and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_relative_root_with_cdpath_is_scanned_once_and_resolved_physically(tmp_path):
+    (tmp_path / "a" / "projects" / "app").mkdir(parents=True)
+    (tmp_path / "b" / "projects" / "app").mkdir(parents=True)
+    for d in ("a", "b"):
+        subprocess.run(["git", "init", "-q", str(tmp_path / d / "projects" / "app")], check=True)
+    r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, cwd=tmp_path / "a",
+                       env={**os.environ, "PROJECTS_ROOT": "projects", "CDPATH": f"{tmp_path / 'b'}:.", "DRY_RUN": "1"})
+    assert r.returncode == 0 and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+    assert f"under {(tmp_path / 'a' / 'projects').resolve()}" in r.stdout
+
+
+def test_core_worktree_pointing_outside_the_root_is_not_scanned(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    subprocess.run(["git", "init", "-q", str(outside)], check=True)
+    app = tmp_path / "root" / "app"
+    app.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(app)], check=True)
+    subprocess.run(["git", "-C", str(app), "config", "core.worktree", str(outside)], check=True)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
+    assert "scanned 0 repositories" in r.stdout and r.returncode == 2, (r.stdout, r.stderr)
+
+
+def test_recreated_branch_after_delete_is_reported_as_still_existing(env, tmp_path):
+    repo = env["repo"]
+    wt = add_worktree(repo, "again", push=True)
+    tip = git(wt, "rev-parse", "HEAD")
+    env["merged"].write_text(f"again {tip}\n")
+    real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    # status 0 from show-ref --exists: the ref is present again after branch -D
+    (shim / "git").write_text(
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = "--exists" ] && exit 0; done\nexec {real_git} "$@"\n')
+    (shim / "git").chmod(0o755)
+    out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
+    assert "removed branch again" not in out and "still exists after branch -D" in out, out

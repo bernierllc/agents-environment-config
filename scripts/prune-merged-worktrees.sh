@@ -49,9 +49,11 @@ if [ "$#" -eq 1 ]; then
     *) echo "prune-merged-worktrees.sh: unknown argument '$1' (nothing was changed)" >&2; usage >&2; exit 2 ;;
   esac
 fi
+unset CDPATH   # a set CDPATH makes `cd` print and resolve differently from git -C
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
 # A root that is not a directory would make every glob below match nothing and the run end after the header as a quiet success.
 [ -d "$ROOT" ] || { echo "PROJECTS_ROOT '$ROOT' is not a directory: nothing was scanned" >&2; exit 2; }
+ROOT="$(cd -P "$ROOT" && pwd -P)"   # one absolute physical path, so git -C and cd agree on every candidate
 DRY_RUN="${DRY_RUN:-0}"
 PRUNE_IDLE_HOURS="${PRUNE_IDLE_HOURS:-24}"
 STRIP_IDLE_DAYS="${STRIP_IDLE_DAYS:-3}"
@@ -363,10 +365,29 @@ tree_clean() { # fails closed: a failing git status (corrupt index, dubious owne
   [ -z "$out" ]
 }
 
-# show-ref --exists: 2 = missing, 1 = lookup error. Only a missing ref proves the branch is gone.
-ref_gone() { git -C "$1" show-ref --exists "$2" >/dev/null 2>&1; [ "$?" -eq 2 ]; }
-# validate the .git entry itself: `git -C` on a broken .git directory resolves to an enclosing checkout instead
-is_repo_root() { if [ -d "$1/.git" ]; then git --git-dir="$1/.git" rev-parse --git-dir >/dev/null 2>&1; else git -C "$1" rev-parse --git-dir >/dev/null 2>&1; fi; }
+# show-ref --exists: 0 = present, 2 = missing, 1 = lookup error. Only a missing ref proves the branch is gone.
+ref_rc() { git -C "$1" show-ref --exists "$2" >/dev/null 2>&1; echo "$?"; }
+# report_branch_delete <repo> <branch>: call after `branch -D` succeeded
+report_branch_delete() {
+  case "$(ref_rc "$1" "refs/heads/$2")" in
+    2) echo "removed branch $2  ($1)" ;;
+    0) echo "keep    branch $2  (still exists after branch -D: recreated or not deleted)" ;;
+    *) echo "keep    branch $2  (branch -D succeeded but the ref lookup failed, so its state is unverified)" ;;
+  esac
+}
+# validate the .git entry itself: `git -C` on a broken .git directory resolves to an enclosing checkout instead, and a
+# .git directory with core.worktree can point its checkout outside the scan root
+is_repo_root() {
+  local wt
+  if [ -d "$1/.git" ]; then
+    git --git-dir="$1/.git" rev-parse --git-dir >/dev/null 2>&1 || return 1
+    wt="$(git --git-dir="$1/.git" config --get core.worktree 2>/dev/null)" || return 0
+    # relative core.worktree is relative to the git dir; an unresolvable one is not this candidate's checkout
+    [ "$(cd -P "$1/.git" 2>/dev/null && cd -P "$wt" 2>/dev/null && pwd -P)" = "$(cd -P "$1" 2>/dev/null && pwd -P)" ]
+  else
+    git -C "$1" rev-parse --git-dir >/dev/null 2>&1
+  fi
+}
 
 remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules]
   local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
@@ -379,10 +400,8 @@ remove_worktree() { # repo path branch reason [--force: only after nested_checko
       # report the branch only as gone when git says it is: `branch -D` can refuse (another worktree holds it)
       if ! git -C "$1" branch -D "$3" >/dev/null 2>&1; then
         echo "keep    branch $3  (still exists after its worktree was removed: git refused to delete it)"
-      elif ref_gone "$1" "refs/heads/$3"; then
-        echo "removed branch $3  ($1)"
       else
-        echo "keep    branch $3  (branch -D succeeded but the ref lookup failed, so its state is unverified)"
+        report_branch_delete "$1" "$3"
       fi
     fi
   else
@@ -558,10 +577,8 @@ scan_repo() { # main checkout of a repo or submodule
         fi
         if ! git -C "$repo" branch -D "$branch" >/dev/null 2>&1; then
           echo "keep    branch $branch  (git refused to delete it, e.g. a worktree holds it)"
-        elif ref_gone "$repo" "refs/heads/$branch"; then
-          echo "removed branch $branch  ($repo)"
         else
-          echo "keep    branch $branch  (branch -D succeeded but the ref lookup failed, so its state is unverified)"
+          report_branch_delete "$repo" "$branch"
         fi
       done
 }
