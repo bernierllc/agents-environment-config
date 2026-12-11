@@ -77,7 +77,15 @@ reads its labels and fails on a `deny` label. Platform Ops applied the rulesets
 Verdict: the probe is complete. On public repos, a merge queue makes GitHub refuse probe (d) with a label-based
 gate. The residual is not closed until a trusted queue-time gate is deployed on the real merge path and probe (d)
 is refused there. For that, Review Gate needs a `merge_group` trigger and PR resolution from `head_ref`, a
-publisher meeting the trust point in 2, and the cop's enqueue path from 3. Private repos cannot use a queue on Team. They need candidate 2,
+publisher meeting the trust point in 2, and the cop's enqueue path from 3.
+
+Before a queue is enabled on a protected branch, every context the branch's ruleset requires needs a queue-time
+publisher matching its pin. On AEC that is ruleset 27339513: Review Gate, the promotion guard and both CI jobs,
+all pinned to GitHub Actions. The CI jobs have no `merge_group` trigger, and an App verdict cannot satisfy an
+Actions pin. A queue enabled now would leave required checks missing and block every promotion. The rollout
+therefore starts with a table of each required context, its queue-time publisher and its pin, plus the ruleset
+change that pin needs (that change is the owner's). It then verifies on the real branch that an allowed promotion
+merges through the queue and that probe (d) is refused. Private repos cannot use a queue on Team. They need candidate 2,
 design due 2026-12-14, or a plan upgrade, which is a spend decision for the owner.
 
 ## Done when
@@ -86,7 +94,8 @@ Probe (d) of S2b step 4 (a second PR acquires the target's head after the prefli
 to be refused by GitHub's own merge check, on a probe PR, and the finding is recorded in
 `2026-11-16-unforgeable-required-checks.md` (done 2026-12-11 for candidate 1, public repos). Also, as S2b
 requires: a trusted gate is deployed on the path that actually merges and probe (d) is refused there, or the
-owner records in that file that the residual is accepted.
+owner records in that file that the residual is accepted. A queue rollout also needs every required context mapped to a
+queue-time publisher matching its pin, and an allowed promotion shown merging through the queue.
 
 ## Until then
 
