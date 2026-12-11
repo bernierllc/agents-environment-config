@@ -36,13 +36,15 @@ selects org A by org id, so its unversioned policy wins silently and org B's cap
    install, so installing a parent never pulls in a skipped dependency, and it selects the candidate from the honored source
    (upgrade otherwise selects from the source recorded in the manifest). The candidate must come from that source and sit inside
    its range. Applies to a single org's cap as well as two orgs in conflict.
-   Outcomes: an org apply that rejects a candidate is an apply validation error (`EXIT_VALIDATION`, 13); standalone
-   `aec install` and `aec upgrade` use their own existing nonzero exit for a refused candidate (the one they use for a refused
-   install today, chosen in step 4 by reading `install_cmd.py` and `upgrade.py`), so 13 stays reserved for org apply. Every
-   message names the item, the candidate version and the orgs whose policy set the range.
+   Outcomes: an org apply that rejects a candidate is an apply validation error (`EXIT_VALIDATION`, 13). Standalone
+   `aec install` keeps its existing refusal exit (1). `aec upgrade` skips a refused dependency upgrade today and returns 0, so
+   it gets a new explicit rule: when any candidate is refused by org policy, upgrade finishes the other items and exits 1.
+   13 stays reserved for org apply. Every message names the item, the candidate version and the orgs whose policy set the range.
 5. **Vendored copies are reported, never changed.** `aec upgrade` discovers committed vendored copies that are not in the install
-   manifest before it resolves anything, reports a copy above the cap, and treats a discovered copy as installed so that
-   upgrading a parent never overwrites it as a dependency write. aec never downgrades it on its own.
+   manifest before it resolves anything and reports each one (above the cap, below a parent's minimum, or fine). A discovered
+   copy is never written by aec, whatever the resolver says: both dependency write paths in `upgrade.py` (and the install
+   path) skip a discovered copy, including when it is below a parent's required minimum or listed in `version_conflicts`;
+   that case is reported as a conflict for its owner to fix, not resolved by overwriting.
 
 ## Steps
 
@@ -56,7 +58,8 @@ selects org A by org id, so its unversioned policy wins silently and org B's cap
    two-org conflict, an honored decision (wrong source rejected), a skipped dependency of an installed parent (not installed),
    a dependency candidate past the cap, exit 13 for org apply, and the standalone install and upgrade exits.
 5. Upgrade discovers uninstalled vendored copies (behavior 5); test that upgrading a parent whose dependency is a vendored copy
-   at a version above the cap reports it and leaves its bytes intact.
+   at a version above the cap, and one at a version below the parent's minimum (catalog candidate inside the range), each
+   report it and leave its bytes intact; a policy-refused candidate makes upgrade exit 1.
 
 ## Out of scope
 
