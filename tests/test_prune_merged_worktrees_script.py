@@ -1524,3 +1524,38 @@ def test_symlink_alias_of_a_checkout_is_counted_once(tmp_path):
     (tmp_path / "root" / "alias").symlink_to(app)
     r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
     assert "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_child_symlink_leaving_the_root_is_skipped(tmp_path):
+    out_repo = tmp_path / "elsewhere" / "app"
+    out_repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(out_repo)], check=True)
+    (tmp_path / "root").mkdir()
+    (tmp_path / "root" / "alias").symlink_to(out_repo)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
+    assert "resolves outside" in r.stdout and "scanned 0 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_inherited_git_dir_does_not_redirect_the_scan(tmp_path):
+    for n in ("root/app", "other"):
+        (tmp_path / n).mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(tmp_path / n)], check=True)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1", GIT_DIR=str(tmp_path / "other" / ".git"),
+                   GIT_WORK_TREE=str(tmp_path / "other"))
+    assert "scanned 1 repositories" in r.stdout and "other" not in r.stdout.split("scanned")[0], (r.stdout, r.stderr)
+
+
+def test_checkout_path_with_trailing_newline_is_refused(tmp_path):
+    for n in ("root/app", "root/app\n"):
+        (tmp_path / n).mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(tmp_path / n)], check=True)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
+    assert "contains a newline" in r.stdout and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_relative_root_named_dash_resolves_to_that_directory(tmp_path):
+    (tmp_path / "-" / "app").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(tmp_path / "-" / "app")], check=True)
+    r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, cwd=tmp_path,
+                       env={**os.environ, "PROJECTS_ROOT": "-", "DRY_RUN": "1"})
+    assert r.returncode == 0 and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)

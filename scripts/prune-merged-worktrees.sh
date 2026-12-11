@@ -49,12 +49,15 @@ if [ "$#" -eq 1 ]; then
     *) echo "prune-merged-worktrees.sh: unknown argument '$1' (nothing was changed)" >&2; usage >&2; exit 2 ;;
   esac
 fi
+# repository-local overrides inherited from a calling git hook would redirect every git call below
+for v in $(git rev-parse --local-env-vars 2>/dev/null); do unset "$v"; done
 unset CDPATH   # a set CDPATH makes `cd` print and resolve differently from git -C
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
 # A root that is not a directory would make every glob below match nothing and the run end after the header as a quiet success.
 [ -d "$ROOT" ] || { echo "PROJECTS_ROOT '$ROOT' is not a directory: nothing was scanned" >&2; exit 2; }
 # one absolute physical path, so git -C and cd agree on every candidate. `--` keeps a root named `-` from meaning
 # OLDPWD, and the sentinel keeps a trailing newline in the name; a failed resolve must not leave ROOT empty.
+case "$ROOT" in /*) ;; *) ROOT="./$ROOT" ;; esac   # a relative root named `-` must not mean OLDPWD
 ROOT_PHYS="$(cd -P -- "$ROOT" 2>/dev/null && pwd -P && printf x)" || { echo "PROJECTS_ROOT '$ROOT' could not be resolved: nothing was scanned" >&2; exit 2; }
 ROOT="${ROOT_PHYS%x}"; ROOT="${ROOT%$'\n'}"
 DRY_RUN="${DRY_RUN:-0}"
@@ -612,6 +615,11 @@ scan_submodules() {
 REPOS=0; SEEN=""
 for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   [ -e "$gitdir" ] || continue
+  # newlines in a path cannot survive command substitution, so two names could collide: refuse them
+  case "$gitdir" in *$'\n'*) echo "skip    $gitdir: path contains a newline"; continue ;; esac
+  # a symlinked child can lead outside the root: scan only what physically lives under it
+  cand_phys="$(cd -P -- "${gitdir%/.git}" 2>/dev/null && pwd -P)" || continue
+  case "$cand_phys/" in "$ROOT"/*) ;; *) echo "skip    $gitdir: resolves outside $ROOT"; continue ;; esac
   # count each repository once: a symlink alias or a linked worktree under the root shares the common dir
   if is_repo_root "${gitdir%/.git}"; then
     common="$(cd -P -- "${gitdir%/.git}" && cd -P -- "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)"
