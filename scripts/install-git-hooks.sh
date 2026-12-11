@@ -11,7 +11,13 @@ NC='\033[0m' # No Color
 # Get the repository root
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HOOKS_SOURCE_DIR="$REPO_ROOT/scripts/git-hooks"
-HOOKS_TARGET_DIR="$REPO_ROOT/.git/hooks"
+# git's own hooks dir: shared by linked worktrees, honours core.hooksPath (relative to the repo root).
+# cd+pwd rather than --path-format=absolute, which needs git >= 2.31.
+HOOKS_TARGET_DIR="$(cd "$REPO_ROOT" && git rev-parse --git-path hooks 2>/dev/null)"
+if [ -z "$HOOKS_TARGET_DIR" ] || ! HOOKS_TARGET_DIR="$(cd "$REPO_ROOT" && mkdir -p "$HOOKS_TARGET_DIR" && cd "$HOOKS_TARGET_DIR" && pwd)"; then
+    echo "✗ Error: cannot resolve the git hooks directory for $REPO_ROOT" >&2
+    exit 1
+fi
 
 echo -e "${BLUE}=== Installing Git Hooks for Agent/Skill Sync ===${NC}\n"
 
@@ -19,8 +25,8 @@ echo -e "${BLUE}=== Installing Git Hooks for Agent/Skill Sync ===${NC}\n"
 ERRORS=0
 WARNINGS=0
 
-# Check if .git directory exists
-if [ ! -d "$REPO_ROOT/.git" ]; then
+# Check this is a git checkout (primary or linked worktree)
+if ! git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
     echo -e "${RED}✗ Error: .git directory not found${NC}"
     echo "  This script must be run from a git repository"
     exit 1
@@ -106,12 +112,12 @@ if [ $ERRORS -eq 0 ]; then
     echo -e "${BLUE}Installing git hooks...${NC}"
     
     # Ensure hooks directory exists
-    mkdir -p "$HOOKS_TARGET_DIR"
+    mkdir -p "$HOOKS_TARGET_DIR" || { echo -e "  ${RED}✗${NC} cannot create $HOOKS_TARGET_DIR"; exit 1; }
     
     # Install pre-commit hook
     if [ -f "$HOOKS_SOURCE_DIR/pre-commit" ]; then
-        cp "$HOOKS_SOURCE_DIR/pre-commit" "$HOOKS_TARGET_DIR/pre-commit"
-        chmod +x "$HOOKS_TARGET_DIR/pre-commit"
+        cp "$HOOKS_SOURCE_DIR/pre-commit" "$HOOKS_TARGET_DIR/pre-commit" && chmod +x "$HOOKS_TARGET_DIR/pre-commit" \
+            || { echo -e "  ${RED}✗${NC} failed to install pre-commit"; exit 1; }
         echo -e "  ${GREEN}✓${NC} Installed pre-commit hook (script parity, template checks)"
     else
         echo -e "  ${YELLOW}⚠${NC} pre-commit hook not found"
@@ -120,8 +126,8 @@ if [ $ERRORS -eq 0 ]; then
 
     # Install pre-push hook
     if [ -f "$HOOKS_SOURCE_DIR/pre-push" ]; then
-        cp "$HOOKS_SOURCE_DIR/pre-push" "$HOOKS_TARGET_DIR/pre-push"
-        chmod +x "$HOOKS_TARGET_DIR/pre-push"
+        cp "$HOOKS_SOURCE_DIR/pre-push" "$HOOKS_TARGET_DIR/pre-push" && chmod +x "$HOOKS_TARGET_DIR/pre-push" \
+            || { echo -e "  ${RED}✗${NC} failed to install pre-push"; exit 1; }
         echo -e "  ${GREEN}✓${NC} Installed pre-push hook (submodule push check)"
     else
         echo -e "  ${RED}✗${NC} pre-push hook not found"
@@ -130,8 +136,8 @@ if [ $ERRORS -eq 0 ]; then
 
     # Install post-merge hook
     if [ -f "$HOOKS_SOURCE_DIR/post-merge" ]; then
-        cp "$HOOKS_SOURCE_DIR/post-merge" "$HOOKS_TARGET_DIR/post-merge"
-        chmod +x "$HOOKS_TARGET_DIR/post-merge"
+        cp "$HOOKS_SOURCE_DIR/post-merge" "$HOOKS_TARGET_DIR/post-merge" && chmod +x "$HOOKS_TARGET_DIR/post-merge" \
+            || { echo -e "  ${RED}✗${NC} failed to install post-merge"; exit 1; }
         echo -e "  ${GREEN}✓${NC} Installed post-merge hook (agent/skill sync)"
     else
         echo -e "  ${RED}✗${NC} post-merge hook not found"

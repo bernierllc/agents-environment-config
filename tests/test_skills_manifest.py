@@ -107,6 +107,19 @@ class TestContentHashing:
         hash_after = hash_skill_directory(skill_dir)
         assert hash_before == hash_after
 
+    def test_hash_ignores_python_bytecode(self, temp_dir: Path):
+        """Running a vendored hook writes __pycache__; that must not read as an edit."""
+        skill_dir = temp_dir / "hashtest-pyc"
+        (skill_dir / "scripts").mkdir(parents=True)
+        (skill_dir / "scripts" / "guard.py").write_text("print(1)")
+        from aec.lib.skills_manifest import hash_skill_directory
+
+        hash_before = hash_skill_directory(skill_dir)
+        (skill_dir / "scripts" / "__pycache__").mkdir()
+        (skill_dir / "scripts" / "__pycache__" / "guard.cpython-315.pyc").write_bytes(b"\x00")
+        (skill_dir / "scripts" / "stray.pyc").write_bytes(b"\x00")
+        assert hash_skill_directory(skill_dir) == hash_before
+
     def test_hash_changes_on_content_change(self, temp_dir: Path):
         skill_dir = temp_dir / "hashtest3"
         skill_dir.mkdir()

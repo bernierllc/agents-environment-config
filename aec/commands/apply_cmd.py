@@ -217,6 +217,7 @@ def run_apply(file: str, dry_run: bool = False, latest: bool = False, yes: bool 
             source_dirs=source_dirs,
             available_by_type=available_by_type,
             manifest_path=_manifest_path(),
+            allow_custom_check=yes,  # like `aec install --yes`: --yes consents to custom_check hooks
         )
         items_failed = _print_result(result)
     # Plugins are independent of the item pass — apply them even if items failed,
