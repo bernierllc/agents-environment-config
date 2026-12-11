@@ -1393,15 +1393,45 @@ def test_branch_is_reported_removed_only_when_it_is_gone(env, tmp_path):
     assert git(repo, "branch", "--list", "done")
 
 
+def _plain_run(*args, root, **extra):
+    return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True,
+                          env={**os.environ, "PROJECTS_ROOT": str(root), **extra})
+
+
 def test_help_with_extra_argument_and_empty_argument_exit_2(tmp_path):
+    (tmp_path / "proj").mkdir()
+    subprocess.run(["git", "init", "-q", str(tmp_path / "proj")], check=True)  # a root that scans fine
     for args in (["--help", "--bogus"], [""]):
-        r = subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True,
-                           env={**os.environ, "PROJECTS_ROOT": str(tmp_path)})
+        r = _plain_run(*args, root=tmp_path, DRY_RUN="1")
         assert r.returncode == 2, (args, r.stdout, r.stderr)
 
 
-def test_invalid_git_dir_is_not_counted_as_scanned(tmp_path):
+def test_invalid_git_dir_inside_a_checkout_is_not_counted_as_scanned(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)  # git resolves broken/.git to this checkout
     (tmp_path / "broken" / ".git").mkdir(parents=True)
-    r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True,
-                       env={**os.environ, "PROJECTS_ROOT": str(tmp_path), "DRY_RUN": "1"})
+    r = _plain_run(root=tmp_path, DRY_RUN="1")
     assert "scanned 0 repositories" in r.stdout and r.returncode == 2, (r.stdout, r.stderr)
+
+
+def test_ref_lookup_error_is_not_reported_as_branch_removed(env, tmp_path):
+    repo = env["repo"]
+    wt = add_worktree(repo, "lookup", push=True)
+    env["merged"].write_text(f"lookup {git(wt, 'rev-parse', 'HEAD')}\n")
+    real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    # show-ref --exists exits 1 (lookup error), not 2 (missing)
+    (shim / "git").write_text(
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = "--exists" ] && exit 1; done\nexec {real_git} "$@"\n')
+    (shim / "git").chmod(0o755)
+    out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
+    assert "removed branch lookup" not in out, out
+
+
+def test_dry_run_keeps_stale_worktree_registrations(env, tmp_path):
+    repo = env["repo"]
+    wt = add_worktree(repo, "gone", push=True)
+    admin = Path(git(wt, "rev-parse", "--absolute-git-dir"))
+    wt.rename(tmp_path / "moved")
+    run(env, DRY_RUN="1")
+    assert admin.exists()

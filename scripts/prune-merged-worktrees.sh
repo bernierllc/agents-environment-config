@@ -363,6 +363,11 @@ tree_clean() { # fails closed: a failing git status (corrupt index, dubious owne
   [ -z "$out" ]
 }
 
+# show-ref --exists: 2 = missing, 1 = lookup error. Only a missing ref proves the branch is gone.
+ref_gone() { git -C "$1" show-ref --exists "$2" >/dev/null 2>&1; [ "$?" -eq 2 ]; }
+# the candidate itself must be a repository root: git resolves a broken .git to an enclosing checkout
+is_repo_root() { [ "$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" = "$(cd "$1" 2>/dev/null && pwd -P)" ]; }
+
 remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules]
   local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
   if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
@@ -372,7 +377,7 @@ remove_worktree() { # repo path branch reason [--force: only after nested_checko
     echo "removed $2  ($3, $4, ${mb}M)"
     if [ -n "$3" ]; then
       # report the branch only as gone when git says it is: `branch -D` can refuse (another worktree holds it)
-      if git -C "$1" branch -D "$3" >/dev/null 2>&1 && ! git -C "$1" show-ref --exists "refs/heads/$3"; then
+      if git -C "$1" branch -D "$3" >/dev/null 2>&1 && ref_gone "$1" "refs/heads/$3"; then
         echo "removed branch $3  ($1)"
       else
         echo "keep    branch $3  (still exists after its worktree was removed: git refused to delete it)"
@@ -423,7 +428,7 @@ scan_repo() { # main checkout of a repo or submodule
   phys="$(physical "$repo")"
   if [ -n "$phys" ] && grep -qxF -- "$phys" <<<"$SCANNED"; then return 0; fi
   SCANNED="$SCANNED"$'\n'"$phys"
-  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || { echo "skip $repo: .git is not a valid repository"; return 0; }
+  is_repo_root "$repo" || { echo "skip $repo: .git is not a valid repository"; return 0; }
   # only the main checkout: a linked worktree has its own git-dir but shares the common dir
   [ "$(git -C "$repo" rev-parse --git-dir)" = "$(git -C "$repo" rev-parse --git-common-dir)" ] || return 0
   scan_submodules "$repo"
@@ -549,7 +554,7 @@ scan_repo() { # main checkout of a repo or submodule
         if [ "$(git -C "$repo" rev-parse --verify -q "refs/heads/$branch")" != "$tip" ]; then
           echo "keep    branch $branch  (tip changed since it was checked)"; continue
         fi
-        if git -C "$repo" branch -D "$branch" >/dev/null 2>&1 && ! git -C "$repo" show-ref --exists "refs/heads/$branch"; then
+        if git -C "$repo" branch -D "$branch" >/dev/null 2>&1 && ref_gone "$repo" "refs/heads/$branch"; then
           echo "removed branch $branch  ($repo)"
         else
           echo "keep    branch $branch  (git refused to delete it, e.g. a worktree holds it)"
@@ -580,7 +585,7 @@ scan_submodules() {
 REPOS=0
 for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   [ -e "$gitdir" ] || continue
-  git -C "${gitdir%/.git}" rev-parse --git-dir >/dev/null 2>&1 && REPOS=$((REPOS + 1))
+  is_repo_root "${gitdir%/.git}" && REPOS=$((REPOS + 1))
   scan_repo "${gitdir%/.git}"
 done
 echo "scanned $REPOS repositories under $ROOT"
