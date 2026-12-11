@@ -1,5 +1,7 @@
 """Tests for cross-org conflict detection."""
 
+import pytest
+
 from aec.lib.org_config.conflicts import detect_conflicts
 from aec.lib.org_config.schema import ItemPolicy, OrgConfig, Stance
 
@@ -201,3 +203,14 @@ def test_conflict_id_is_stable_and_order_independent():
     id2 = detect_conflicts([b, a])[0].conflict_id
     assert id1 == id2
     assert id1.startswith("conf-")
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="plans/2026-12-11-org-precedence-version-cap.md: an unversioned installer is dropped from the version comparison",
+)
+def test_unversioned_installer_conflicts_with_ranged_installer():
+    a = _cfg("acme", items=_skill("foo", "required"))
+    b = _cfg("globex", items=_skill("foo", "required", version=">=1.6.5, <1.7.0"))
+    versions = [c for c in detect_conflicts([a, b]) if c.kind == "version"]
+    assert len(versions) == 1
