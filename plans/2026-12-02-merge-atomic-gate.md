@@ -42,7 +42,7 @@ reads its labels and fails on a `deny` label. An org owner applied the rulesets.
    `refs/heads/gh-readonly-queue/<base>/pr-<N>-<base_sha>`; `head_sha` is the queue's own merge commit.
    Each queue entry got its own run naming its own PR. With `grouping_strategy: ALLGREEN`, every entry has to pass,
    so a gate that reads only the PR in `head_ref` still evaluates every PR in a group.
-   Keep ALLGREEN or a build size of 1, never HEADGREEN. Two more findings:
+   A gate that checks one PR per queue run therefore requires ALLGREEN, never HEADGREEN. Two more findings:
    - Since 2026-12-02 GitHub blocks `pull_request_target` by default on affected public repos that have no
      allow policy (changelog 2026-12-02; Actions policy at gh.io/securely-using-pull_request_target). On the
      public probe repo it ended `startup_failure`, so the probe used `pull_request`. The probe does not show
