@@ -1391,3 +1391,17 @@ def test_branch_is_reported_removed_only_when_it_is_gone(env, tmp_path):
     assert "removed branch done" not in out, out
     assert "keep    branch done" in out and "git refused" in out
     assert git(repo, "branch", "--list", "done")
+
+
+def test_help_with_extra_argument_and_empty_argument_exit_2(tmp_path):
+    for args in (["--help", "--bogus"], [""]):
+        r = subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True,
+                           env={**os.environ, "PROJECTS_ROOT": str(tmp_path)})
+        assert r.returncode == 2, (args, r.stdout, r.stderr)
+
+
+def test_invalid_git_dir_is_not_counted_as_scanned(tmp_path):
+    (tmp_path / "broken" / ".git").mkdir(parents=True)
+    r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True,
+                       env={**os.environ, "PROJECTS_ROOT": str(tmp_path), "DRY_RUN": "1"})
+    assert "scanned 0 repositories" in r.stdout and r.returncode == 2, (r.stdout, r.stderr)

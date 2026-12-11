@@ -278,3 +278,6 @@ Legacy `plans/` files marked shipped or superseded in-place:
 - **`plans/` is gitignored.** Durable implementation and deferral plans are
   explicitly tracked with `git add -f` and linked here so worktree cleanup does
   not discard outstanding work.
+
+- [Prune script deletion guards](2026-12-11-prune-script-deletion-guards.md): three ways the prune script can delete work it
+  should keep (assume-unchanged edits, a branch-delete race, a remote pointing at the repo itself). Found by the PR 252 review. Not started.
