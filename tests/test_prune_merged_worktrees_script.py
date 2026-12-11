@@ -1596,3 +1596,17 @@ def test_a_linked_checkout_alone_is_not_a_scanned_repository(tmp_path):
     subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "wt", str(tmp_path / "root" / "wt")], check=True)
     r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
     assert "scanned 0 repositories" in r.stdout and r.returncode == 2, (r.stdout, r.stderr)
+
+
+def test_hold_branch_in_a_submodule_the_scan_rejects_stops_the_run(submodule_env, tmp_path):
+    env, sub = submodule_env, submodule_env["sub"]
+    git(sub, "branch", "sub-only")
+    holds = hold_file(tmp_path, "sub-only")
+    ok = run_raw(env, DRY_RUN="1", PRUNE_HOLD_FILE=str(holds))
+    assert ok.returncode == 0, (ok.stdout, ok.stderr)  # a visited submodule's branch is a valid hold
+    moved = tmp_path / "moved-checkout"
+    moved.mkdir()
+    gitdir = git(sub, "rev-parse", "--absolute-git-dir")
+    subprocess.run(["git", f"--git-dir={gitdir}", "config", "core.worktree", str(moved)], check=True)
+    r = run_raw(env, DRY_RUN="1", PRUNE_HOLD_FILE=str(holds))
+    assert r.returncode == 2, (r.stdout, r.stderr)  # the scan rejects it, so the hold must not validate against it

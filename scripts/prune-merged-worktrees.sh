@@ -116,6 +116,29 @@ valid_candidate() { # <path to a .git entry>
   return 0
 }
 
+# "<flag><TAB><path>" for each submodule of a checkout, from `git submodule status` (flag "-" = not initialised).
+# Prints git's own error and returns non-zero when the status call fails. Shared by the scan and the hold check.
+submodule_entries() { # <repo>
+  local status
+  status="$(git -C "$1" submodule status 2>&1)" || { printf '%s\n' "$status"; return 1; }
+  awk '{ flag = substr($0, 1, 1); rest = substr($0, 2); sub(/^[0-9a-f]+ /, "", rest); sub(/ \([^)]*\)$/, "", rest)
+         if (rest != "") print flag "\t" rest }' <<<"$status"
+}
+
+# Branches of the submodules the scan visits below <repo>: the same walk as scan_submodules (initialised, has a
+# checkout, passes is_repo_root, main checkout only), so a hold cannot validate against one the scan rejects.
+known_submodule_branches() { # <repo>
+  local repo="$1" flag sm entries
+  entries="$(submodule_entries "$repo")" || return 0
+  while IFS=$'\t' read -r flag sm; do
+    [ -n "$sm" ] && [ "$flag" != "-" ] && [ -e "$repo/$sm/.git" ] || continue
+    is_repo_root "$repo/$sm" || continue
+    [ "$(git -C "$repo/$sm" rev-parse --git-dir 2>/dev/null)" = "$(git -C "$repo/$sm" rev-parse --git-common-dir 2>/dev/null)" ] || continue
+    git -C "$repo/$sm" for-each-ref --format='%(refname)' refs/heads 2>/dev/null
+    known_submodule_branches "$repo/$sm"
+  done <<<"$entries"
+}
+
 # Local branch names of every repo the scan below will visit (checkouts under ROOT and their submodules). A failing
 # git here lists nothing, so a branch entry then fails validation: the hold is rejected, never ignored.
 known_branches() {
@@ -125,7 +148,7 @@ known_branches() {
     valid_candidate "$gitdir" || continue
     repo="${gitdir%/.git}"
     git -C "$repo" for-each-ref --format='%(refname)' refs/heads 2>/dev/null
-    git -C "$repo" submodule foreach --quiet --recursive "git for-each-ref --format='%(refname)' refs/heads" 2>/dev/null
+    known_submodule_branches "$repo"
   done | sed 's|^refs/heads/||'
 }
 
@@ -613,9 +636,9 @@ scan_repo() { # main checkout of a repo or submodule
 # same merged proof, clean-tree and hold checks. Only the main checkout is walked: a linked worktree's own
 # submodule checkouts are nested checkouts, which the worktree pass already keeps.
 scan_submodules() {
-  local repo="$1" status flag sm
-  status="$(git -C "$repo" submodule status 2>&1)" \
-    || { echo "skip    submodules of $repo: git submodule status failed: $status"; return 0; }
+  local repo="$1" flag sm entries
+  entries="$(submodule_entries "$repo")" \
+    || { echo "skip    submodules of $repo: git submodule status failed: $entries"; return 0; }
   while IFS=$'\t' read -r flag sm; do
     [ -n "$sm" ] || continue
     if [ "$flag" = "-" ]; then
@@ -625,8 +648,7 @@ scan_submodules() {
       echo "skip    $repo/$sm: submodule has no checkout, its worktrees cannot be scanned"; continue
     fi
     scan_repo "$repo/$sm"
-  done < <(awk '{ flag = substr($0, 1, 1); rest = substr($0, 2); sub(/^[0-9a-f]+ /, "", rest); sub(/ \([^)]*\)$/, "", rest)
-                  if (rest != "") print flag "\t" rest }' <<<"$status")
+  done <<<"$entries"
 }
 
 REPOS=0; SEEN=""
