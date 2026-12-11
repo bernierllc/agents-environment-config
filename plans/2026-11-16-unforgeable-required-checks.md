@@ -444,6 +444,14 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
      on the target's head after the cop's refusal check and before the merge request, and its successful suite is
      observed displacing the target's failed attempt. Probe (d) measures the residual and is the acceptance test of
      the merge-atomic gate plan; it is not expected to pass under this plan.
+     Recorded 2026-12-11 (EEA, merge-atomic gate candidate 1): on public probe repo `nevar-mq-probe-public`, the
+     displacement of probe (d) reproduced. PR #1 was denied on `2a86cfa0`, PR #4 passed on the same SHA, and PR #1
+     showed `CLEAN`. A merge queue then refused PR #1 with `failed_checks` (merge_group run 48820151826). So
+     GitHub's own check refuses probe (d) where a queue is available. On the Team plan a queue is public-only: the
+     private probe repo refused the `merge_queue` rule with HTTP 422. A queue-time gate also runs the workflow from
+     the PR's merge commit, which is not base-trusted. Details, and the private-repo path (candidate 2, design due
+     2026-12-14): `2026-12-02-merge-atomic-gate.md`. No queue is deployed on this repo yet, so S2b's ruleset change
+     stays blocked.
   Done when the script, the reconcile and the guard wiring are merged AND deployed to the path that actually
   merges: the claude-skills change reaches this repo's pinned skills and the merging cop's installed hook, a
   fixture of a stale App success followed by a newer failed attempt is shown to be refused there, AND probes (a)
