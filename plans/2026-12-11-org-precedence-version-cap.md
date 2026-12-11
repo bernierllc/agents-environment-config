@@ -1,9 +1,12 @@
+---
+status: approved
+owner: agents-environment-config maintainers
+---
+
 # Org precedence: an unversioned `required` entry must conflict with another org's version range
 
-Status: planned, not started. Owner: Traffic Cop (agents-environment-config). Priority: follows the S2b org pins (aec-catalog#6, nevar-aec-catalog#35).
-
-Raised by Program Cop RULING work:matt-208-checks-forgery S2b (nevar-platform-ops#296). Both orgs now pin `pr-merge-flow` to
-`>=1.6.5, <1.7.0` on stance `required`. The pin only protects a user if a second org cannot silently widen it.
+Raised by a downstream deployment where two orgs both pin one skill to a range such as `>=1.6.5, <1.7.0` on stance `required`.
+A pin only protects a user if a second org cannot silently widen it.
 
 ## Root cause
 
@@ -13,32 +16,39 @@ Raised by Program Cop RULING work:matt-208-checks-forgery S2b (nevar-platform-op
 - org A: `required`, `version: None` (any version)
 - org B: `required`, `version: ">=1.6.5, <1.7.0"`
 
-leaves one entry in `versions`, `len(set(versions.values())) > 1` is false, and no conflict is raised. The unversioned org
-means "any version", which contradicts B's cap, and the user gets whichever org is honored with no warning.
+leaves one entry in `versions`, `len(set(versions.values())) > 1` is false, and no conflict is raised. On the current code `_pick`
+selects org A by org id, so its unversioned policy wins silently and org B's cap is lost.
 
 ## Required behavior
 
-1. An installer with no version conflicts with an installer that has one (kind `version`). Two unversioned installers still agree.
-2. `aec upgrade` and `aec install` never resolve a bundle past the highest cap any honored org states. When no version satisfies
-   every installing org, exit 13 (the existing org-conflict code) and name the orgs. Floor and range semantics follow the
-   existing `version` comparison: equal strings agree, anything else conflicts.
-3. A committed vendored copy above the cap (for example `pr-merge-flow` 1.8.0 in a repo's `.claude/skills`) is reported by
-   `aec upgrade` as a conflict (exit 13) and is never downgraded by aec on its own. A downgrade is a PR in that repo, through
-   that repo's cop, and only on a Program Cop direction; the S2b hold forbids re-vendoring until the Program Cop posts a lift.
+1. **Unconstrained is one value.** An omitted version and `"latest"` both mean no constraint (`apply.py` already turns `None` into
+   `"latest"`). Normalize both to one unconstrained value for comparison; two unconstrained installers agree. An unconstrained
+   installer conflicts (kind `version`) with an installer that states a range or pin. The participant value shown is a string
+   (`unversioned`), never `None`, because `ConflictParticipant.value` is a `str`.
+2. **Order is unchanged.** One conflict per item, in stance, then source, then version order.
+3. **Decisions are respected.** `honor:<org>` selects that org's whole item policy; the cap check applies to the honored policy
+   and never overrides the decision. Specify the outcome for each state: open or deferred (item not applied, reported), skipped
+   (nothing applied), honored (apply against the honored policy only). An org apply that only holds items exits 0 as today.
+4. **Enforcement.** Apply, `aec install` and `aec upgrade` check the selected source's single candidate against the honored or
+   sole policy's range, including candidates installed as dependencies. A candidate outside the range fails as an apply
+   validation error (`EXIT_VALIDATION`, 13) that names the item, the candidate version and the orgs whose policy set the range.
+   Applies to a single org's cap as well as two orgs in conflict.
+5. **Vendored copies are reported, never changed.** `aec upgrade` discovers committed vendored copies that are not in the install
+   manifest before reporting a scope up to date, and reports a copy above the cap. aec never downgrades it on its own.
 
 ## Steps
 
 1. **Failing test, in this PR** (`tests/lib/org_config/test_conflicts.py::test_unversioned_installer_conflicts_with_ranged_installer`,
    `xfail(strict=True)`: CI stays green and the test fails loudly the moment the fix lands without removing the marker).
-2. Fix `conflicts.py` (drop the `is not None` filter, compare `None` as its own value) and remove the xfail.
-3. Test `aec upgrade` and `aec install` against a two-org fixture: bundle past the cap is never picked; no satisfying version
-   gives exit 13; a vendored copy above the cap is reported, not changed.
-4. Check every writer of `ItemPolicy.version` and every reader of `Conflict(kind="version")` (contract change coverage) before step 2.
+2. Contract sweep before any code: writer `validator.py`; version readers `propagation.py`, `apply.py`; participant and
+   resolution-hash readers `effective.py`, `reconcile.py`; display and resolution consumers `org.py`, `doctor.py`.
+3. Fix `conflicts.py` per behavior 1 and 2, remove the xfail, add a test that the conflict names both orgs and that the omitted
+   version and `"latest"` agree.
+4. Wire the shared cap check into apply, install and upgrade (behavior 3 and 4), with tests for a single-org cap, the open
+   two-org conflict, an honored decision, a dependency candidate past the cap, and exit 13.
+5. Upgrade discovers uninstalled vendored copies (behavior 5); test that an above-cap copy is reported and left untouched.
 
-## Open questions
+## Out of scope
 
-- Should an unversioned `required` from the same org that also pins elsewhere be a schema warning? Out of scope here.
-
-## Probes (S2b a and b)
-
-Run on a probe PR and posted on nevar-platform-ops#296 with the plan; they do not change this plan's scope.
+- Re-pinning or downgrading existing vendored copies. That is a PR in each owning repo, decided by its owner; the owning
+  project's tracker holds the rollout and any hold.
