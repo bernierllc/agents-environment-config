@@ -18,60 +18,48 @@ Two more facts found while reading it:
 
 ## Answer to the Program Cop's question 2
 
-Yes. After this plan an agent can only create a ruleset, never replace one, and a create cannot weaken protection. A removal is a PUT, so it is always Matt's by code, whatever ask marker is present.
+Yes. After this plan an agent cannot write a ruleset at all: every POST, PUT, PATCH and DELETE is refused whatever ask marker is present. A removal is therefore always Matt's (or the Platform Ops writer's) by code.
 
 ## Fix
 
-Round 1 review (Codex high, fc9dcb49) found the read-then-compare design unsound for existing rulesets: the write is whole-object replacement with no `If-Match`, so a compare can be stale by the time the PUT lands. The design therefore changes.
+Review rounds 1 to 8 (Codex high) showed that every agent-write design needs one more control to guard the last. The design is therefore to remove the agent's ruleset write path (see the design reset below).
 
-1. **An agent may only create.** The agent path is a POST of a new ruleset to the repo's rulesets collection endpoint, nothing else. This is the create-only behaviour the Platform Ops writer already has (`apply_ruleset` in its GitHub client: it creates missing rulesets and reports differences on existing ones). The guard reuses that contract instead of adding a second comparison engine.
-2. **Every PUT to an existing ruleset is Matt's.** No marker, authority row or payload comparison opens it, because nothing can make the write atomic (no precondition header, and no exclusive control of every writer). Revisit only if GitHub adds a write precondition; that is a new plan.
-3. **A POST must not weaken what already protects.** Reject bypass actors on create (existing policy), `enforcement` other than `active`, and any payload whose `required_status_checks` rule sets `strict_required_status_checks_policy` to false, drops an `integration_id` the repo's current config has for that context, or whose effective ref set fails the coverage predicate in item 9. Rulesets layer, so a second ruleset cannot cancel the first; these rules keep the new one from being a quiet exemption.
-4. **Bind the validated request to the executed one.** The hook validates one set of bytes and one destination. It copies the validated bytes to a new hook-created file (mode 0400, in a mode 0700 directory it creates) and rewrites the approved command through `updatedInput` to send that file path, so `gh` never reopens the agent's file. Host and repository are pinned (`--hostname` and `GH_HOST` refused). A same-user process could still alter that file; the plan says so, because the access-control boundary is credential permissions, as the hook's own header states. The stub test runs the rewritten command as a separate process after the hook exits and asserts the method, host, path and body it receives.
-5. **Bootstrap exception.** `repos-rulesets.md` allows a narrow disable-and-restore for a bootstrap PR. Under this plan a disable is a PUT and so is Matt's. The exception is retired in the same change, recovery is assigned to Matt, and `repos-rulesets.md` says so.
+1. **An agent never writes a ruleset.** Every POST, PUT, PATCH or DELETE of a repository ruleset from an agent shell is refused, with or without an ask marker. Ruleset writes are made by the Platform Ops writer over HTTP (it already creates missing rulesets and reports differences on existing ones) or by Matt. This removes the `ruleset_apply_allowed` path altogether, so no payload, ask or authority row can authorise a removal, and nothing about asks needs to be single-use, bound or replay-proof. Reads stay allowed.
+2. **Why not a narrower rule.** Rounds 1 to 8 each found a new way past a create-only or payload-compare design: whole-object PUT with no precondition, a weakened context, a validated request that differs from the executed one, and eight variants of replaying one approval. Each needed another control to guard the previous one. Refusing the write class is the one rule none of them can reach.
+3. **The writer owns the weakening rules.** What a created ruleset may contain (no bypass actors, `enforcement` active, strict policy kept, `integration_id` kept, one coverage predicate) is enforced in the Platform Ops writer by its own plan, not by this hook.
+4. **`ask_verified` stays for the other protected paths.** The change is only that the ruleset path no longer consults it. The ask-binding and single-use ideas from rounds 4 to 8 move, unbuilt, to the Platform Ops plan as options if the writer ever accepts agent-supplied asks.
+5. **Bootstrap exception.** `repos-rulesets.md` allows a narrow disable-and-restore for a bootstrap PR from an agent shell. Under this plan a disable is a write and so is refused. The exception is retired in the same change, recovery is Matt's or the writer's, and `repos-rulesets.md` says so.
 6. **Put the guard under version control.** Ship it as an AEC skill with its own vendored tests, one test file per rule, the same pattern as the `destructive-guard` skill, and have the user-level Claude settings call the installed copy. The existing `test_gh_api_write_guard.py` cases are ported first and must pass before the home copy is replaced.
-7. **The ask marker is bound to the target and spent by closing it.** A POST passes only when the verified ask is an open issue naming the same repository and the sha256 of the payload bytes. Just before the send the hook closes the ask issue; a closed ask is never accepted. Closing is recorded by GitHub on the issue, is the same on every machine, and cannot be undone by deleting a comment. Reopening an `ask` issue is refused for agents (it is Matt's). A close that fails refuses the send. Recreating a deleted ruleset therefore needs a new ask, issued after the deletion. This tightens `ask_verified`, which today checks only that the issue is open and labelled `ask`. Rollout gate: the hook is a per-machine file, so asks are not accepted for POST until `aec doctor` shows the new hook version on every machine (Air and Mini today); until then ask#309 option A stays closed and the old hook is the only writer.
+7. **Rollout.** The hook is a per-machine file. The code PR installs it from the repo on every machine, and `aec doctor` reports the installed hook version. Until it shows the new version on every machine (Air and Mini today), ask#309 option A stays closed and the old hook is the only writer.
 8. **Default-branch changes are refused for agents on every shell path.** A repository PATCH that sets `default_branch` and `gh repo edit --default-branch` are both refused; no same-run exception. Any PATCH to a repository endpoint whose body the hook cannot inspect (`--input` of any kind, a variable, an unparsed field) is refused outright. Repo bootstrap is not an agent shell command: it is the Platform Ops writer over HTTP, outside this hook.
-9. **One coverage predicate.** A create is accepted when its effective ref set (includes minus excludes, excludes win) contains the default branch or an explicit main or staging ref. A main-only ruleset on a repo whose default is staging therefore passes (the bootstrap fixture). The same predicate is a shared function with one test table that both the hook and the Platform Ops writer import or copy under a parity test.
-10. **Hook scope stays the agent's shell.** The writer's bootstrap resume and writer-side enforcement of items 3 and 9 are a separate plan owned by Platform Ops; this plan ships the hook, the close-on-use rule and the shared predicate.
-11. **The handoff is tested through the real hook protocol.** A stub test drives the PreToolUse envelope, then runs the rewritten command as its own process, and asserts exactly one send after approval and zero after denial.
+9. **Reads and the rest are unchanged.** GET of rulesets, branch-protection reads and all other existing guard behaviour are ported as they are and pinned by the ported tests.
+10. **Hook scope stays the agent's shell.** The writer's lifecycle (bootstrap resume, recreate after delete, the weakening rules and the coverage predicate) is a separate plan owned by Platform Ops. This plan ships the hook change, the version-controlled install and the rule text.
+11. **The refusal is tested through the real hook protocol.** A stub test drives the PreToolUse envelope for each write form and asserts zero sends.
 
 ## Tests
 
 Fixture payloads and a stub `gh` (no network, no token), one test per case:
 
-- POST to the collection with a clean active payload: allowed by the existing authority path
-- POST with bypass actors, `enforcement` disabled or evaluate, strict policy off, a dropped `integration_id`, or a ref set failing the item 9 predicate: refused
-- PUT to a numeric ruleset id: refused with and without a verified ask marker, including a payload identical to live and one that only adds a context
-- a context inserted between validation and write (race): refused, since PUT is never agent-allowed
-- PATCH, DELETE, classic branch-protection writes and GraphQL protection mutations: still refused (ported tests)
-- POST to anything but the collection path, or with a non-numeric id segment: refused
-- payload file replaced after validation: the stub receives the validated snapshot from the hook-created file, never the replaced file; the stub asserts the received body, method, host and path equal the validated ones
-- ask for repo A used on repo B, or on an edited payload: refused
-- the same ask used on two hook installations (two fixture homes, one shared fake issue): the second is refused after the first closes it; two simultaneous uses: exactly one send (close is the lock)
-- agent `gh issue reopen` of an ask issue: refused
-- close failure: no send
-- the same ask used twice (delete then re-POST): second use refused
-- repository PATCH with `--input` or an opaque body: refused
-- `gh repo edit --default-branch` and the REST PATCH: both refused for agents
-- effective-coverage table: includes, excludes (excludes win), default branch staging with a main-only ruleset (passes), a ruleset covering neither (refused)
-- full PreToolUse envelope through the stub: exactly one send after approval, zero after denial
-- `--hostname` or `GH_HOST` present: refused
-- overlapping POST (second ruleset on the same branch): allowed only when it passes the weakening rules above
-- malformed or oversized payloads, duplicate rule entries, unknown rule types: refused, naming the field
-- the three real payloads from ANSWER 7595275201 (G, H, I) are re-run against the new guard; the Program Cop posts the result
+- POST to the rulesets collection, clean active payload, with a verified ask marker and without: refused
+- PUT, PATCH or DELETE of a numeric ruleset id, with and without a verified ask marker, including a payload identical to live and one that only adds a context: refused
+- the three real payloads from ANSWER 7595275201 (G, H, I): all refused; the Program Cop posts the result
+- every input form: `--input` file, `--input -`, heredoc, `-f` or `-F` fields, `--hostname` or `GH_HOST` present, an inline `AEC_ACTOR=` prefix: refused, each with its own message
+- GET of rulesets and of branch protection: allowed
+- classic branch-protection writes, GraphQL protection mutations and default-branch changes (REST PATCH and `gh repo edit --default-branch`, and any opaque repository PATCH body): refused (ported tests plus new ones)
+- agent `gh issue reopen` or close of an ask issue is out of scope for this plan and stays as today
+- full PreToolUse envelope through the stub: zero sends for every refused form
+- the old and new guards are compared on the ported test table: only the ruleset write rows change
 
 ## Design reset (round 3)
 
 Three review rounds raised P0/P1 in the same area: how an agent-side guard should treat repo bootstrap, default branch and recreate. The requirement the area kept failing: the hook was trying to also own the Platform Ops writer's lifecycle (bootstrap resume, recreate after delete). Chosen option: (a) simplify plus (b) split. The hook now owns only the agent shell path (create-only, no PUT, no default-branch change, ask bound to repo and payload); writer lifecycle moves to its own Platform Ops plan. Dispositions of outstanding findings on this head: round 1 P1s fixed by create-only and byte binding; round 2 P1s fixed by items 4, 7, 8; round 3 P1s (gh repo edit, bootstrap retry) fixed by item 8 refusing both shell paths with no exception and leaving the writer untouched; round 3 P2s fixed by items 9 to 11. No requirement is changed or weakened.
 
-## Design reset (item 7, rounds 4 to 7)
+## Design reset (rounds 4 to 8)
 
-Item 7 failed four rounds in a row, each with a new way to replay an ask: an old ask after a delete, a pre-rollout ask, an ask used on two machines, a mixed-version rollout, a deleted receipt. The requirement it was failing: one approval buys one create. A local ledger, an epoch and a receipt comment each guarded a copy of that fact that something else could drop. Chosen: (a) simplify. The single fact is the ask issue's own state: the hook closes it, a closed ask is refused, reopening is Matt's. That removes the ledger, the epoch and the receipt comment, so none of those can be dropped or forked. Mixed versions are handled by the rollout gate in item 7, not by data. Dispositions: replay after delete, pre-rollout replay, two-machine replay, deleted receipt: closed by the close-on-use rule (the ask is spent in GitHub's own state). Mixed-version replay: closed by the rollout gate, with ask#309 option A closed until both machines run the new hook. Nothing is weakened; no gate is waived.
+Rounds 4 to 8 all raised P0/P1 in the same area: making an approved agent create of a ruleset safe. The requirement the area kept failing: one approval buys exactly one create, on one repo and one payload. Each fix (stdin, hook-owned file, bound ask, ledger, epoch, receipt comment, close-on-use) needed a further fix for the previous one, and round 8 still found three open replay paths. Chosen: (a) simplify. An agent does not write rulesets at all; the writer and Matt do. The class cannot occur because the path does not exist. Dispositions of every outstanding P0/P1: the byte-binding and opaque-body findings (rounds 4 to 5), the ledger, epoch, mixed-version, two-machine, receipt-deletion and unused-second-ask findings (rounds 5 to 8), and the close race: all withdrawn as not applicable, because there is no agent create to bind or spend. The default-branch findings stay fixed by the refusal of both shell paths. Option (c) caveat: this narrows what an agent may do under `repos-rulesets.md`; that rule belongs to Platform Ops, whose approval is requested on the ACK log. No security, merge-gate or contract requirement is weakened.
 
 ## Earlier findings to carry into the same change
 
-- Short-form `ask#<n>` marker: decide whether it is accepted, then document it in the refusal text.
 - Heredoc input: a payload given by heredoc is refused today with a misleading message; give it its own.
 - Inline `AEC_ACTOR=` prefix: refused today; reword the refusal to say where the actor must be set.
 - Pre-push hook "Skip ... (not initialized)": ask whether the skip should fail closed (tracked separately in the pre-push hook plan).
