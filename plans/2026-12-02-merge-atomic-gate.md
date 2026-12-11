@@ -1,7 +1,7 @@
 # Merge-atomic required checks on a shared head SHA
 
 Status: candidate 1 probed 2026-12-11 (results below): works on public repos, unavailable on private repos under the
-org's Team plan. Candidate 2 design due 2026-12-14 for private repos. Priority: follows S2b of
+org's Team plan. Candidate 2 designed 2026-12-11 for private repos (below); probe pending. Priority: follows S2b of
 `2026-11-16-unforgeable-required-checks.md`.
 
 ## Root cause
@@ -84,6 +84,74 @@ therefore starts with a table of each required context, its queue-time publisher
 change that pin needs (that change is the owner's). It then verifies on the real branch that an allowed promotion
 merges through the queue and that probe (d) is refused. Private repos cannot use a queue on Team. They need candidate 2,
 design due 2026-12-14, or a plan upgrade, which is a spend decision for the owner.
+
+## Candidate 2 design (private repos)
+
+Incumbent: the S2b App and its environment-gated publishing path already provide a required context only the App
+can write. Candidate 2 adds one App-published context to that path, so it needs no hosted webhook receiver and no
+new paid service.
+
+### The context
+
+A new required context, the shared-head gate, published only by the S2b App on a PR's head SHA. The ruleset pins
+it to the App. Its verdict depends only on the state of the SHA, never on which event triggered the evaluation:
+
+- **Failure** when more than one pull request targeting a protected branch has ever had this SHA as its head,
+  counting open, closed and merged pull requests alike. Once a head is shared it stays failed for good; the author
+  pushes a new commit to get a fresh SHA. This is deliberately fail-closed: closing the second PR must not turn the
+  gate green, because its newer successful suites would still displace the target's failed attempt.
+- **Failure** when any context the ruleset requires, other than this one, is missing, pending or not successful on
+  the SHA.
+- **Success** only when exactly one such pull request has had this head and every other required context is green.
+
+With a single pull request ever on the SHA, GitHub's per-SHA reading of the other contexts can only reflect that
+pull request's runs, so no per-PR run binding is needed. That avoids the binding problem: a workflow run does not
+record which of several pull requests on a shared head triggered it.
+
+### Publisher and triggers
+
+One workflow, run from the protected base branch's copy of the file so a pull request cannot edit it:
+
+- `pull_request_target` on opened, reopened, synchronize, edited (a base change) and closed.
+- `workflow_run` completed for every workflow that publishes a required context. `check_suite` is not usable:
+  GitHub does not fire it for suites created by Actions.
+
+Each run lists the pull requests associated with the SHA, filters to those whose head SHA equals it and whose base
+is a protected branch, reads the required contexts, and publishes the verdict through the S2b App's environment.
+Runs share a concurrency group keyed on the SHA without cancel-in-progress, so verdicts publish in order and the
+pending run, which GitHub keeps as the newest, reads fresh state.
+
+### Why displacement cannot slip through
+
+The attack (probe d): PR A fails at a SHA, PR B opens on the same SHA, B's suites pass and become the latest per
+name. Under this design the gate context for A was already failure from A's own failed contexts. Every evaluation
+after B exists sees two pull requests and publishes failure. No evaluation can publish success while B exists,
+because B exists in every evaluation that could read B's green suites; B's runs only exist after B opened. GitHub
+reads the gate at merge time as a required check, so the refusal is atomic with the merge. The cop-side shared-head
+refusal and freshness script stay as defence in depth.
+
+### Residuals
+
+- Lost or delayed events: if every evaluation after B opens is lost, the gate keeps its last verdict. That verdict
+  could only be success if A was green on its own before B appeared. A's later failing attempt triggers a new
+  evaluation, and the freshness script covers the case where that evaluation is lost as well. The cop also runs the
+  same evaluation as a preflight.
+- API read lag between B opening and the pull request listing showing B. Record its size during the probe.
+- `pull_request_target` on public repos may be blocked by the 2026-12-02 Actions policy change (see candidate 1).
+  Candidate 2 targets private repos; confirm the policy there during the probe.
+- A legitimately shared head, two promotion PRs from one branch, needs a new commit. That is accepted friction.
+
+### Rollout
+
+1. Build the gate workflow and evaluation script, with a test over saved API listings for: one PR green, one PR
+   with a failed context, two open PRs, a second PR closed, a second PR merged, a missing context and a pending
+   context. Reuse the freshness script's loaders.
+2. On the private probe repo, require the gate pinned to the App and rerun probe (d). Done when GitHub refuses A
+   with the gate failed, and an allowed single-PR merge succeeds.
+3. Per protected branch, produce a table of each required context and its pin, plus the gate. Adding the gate to
+   a ruleset is the owner's change.
+4. Owner actions: grant the App any missing read permission on pull requests, apply the ruleset change, and record
+   whether the gate replaces the residual acceptance in S2b step 4.
 
 ## Done when
 
