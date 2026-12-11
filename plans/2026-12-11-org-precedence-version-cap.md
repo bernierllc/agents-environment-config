@@ -21,20 +21,28 @@ selects org A by org id, so its unversioned policy wins silently and org B's cap
 
 ## Required behavior
 
-1. **Unconstrained is one value.** An omitted version and `"latest"` both mean no constraint (`apply.py` already turns `None` into
-   `"latest"`). Normalize both to one unconstrained value for comparison; two unconstrained installers agree. An unconstrained
+1. **Unconstrained is one value.** An omitted version, a blank string and `"latest"` (any surrounding whitespace, as the parser in
+   `aec/lib/skills_manifest.py` already accepts) all mean no constraint (`apply.py` already turns `None` into
+   `"latest"`). Normalize them to one unconstrained value for comparison; two unconstrained installers agree. An unconstrained
    installer conflicts (kind `version`) with an installer that states a range or pin. The participant value shown is a string
    (`unversioned`), never `None`, because `ConflictParticipant.value` is a `str`.
 2. **Order is unchanged.** One conflict per item, in stance, then source, then version order.
 3. **Decisions are respected.** `honor:<org>` selects that org's whole item policy; the cap check applies to the honored policy
    and never overrides the decision. Specify the outcome for each state: open or deferred (item not applied, reported), skipped
    (nothing applied), honored (apply against the honored policy only). An org apply that only holds items exits 0 as today.
-4. **Enforcement.** Apply, `aec install` and `aec upgrade` check the selected source's single candidate against the honored or
-   sole policy's range, including candidates installed as dependencies. A candidate outside the range fails as an apply
-   validation error (`EXIT_VALIDATION`, 13) that names the item, the candidate version and the orgs whose policy set the range.
-   Applies to a single org's cap as well as two orgs in conflict.
+4. **Enforcement carries disposition and source, not only a range.** The shared check receives, per item, the disposition
+   (managed, held/open, skipped, honored) and the honored source, because `EffectivePolicy.items` omits held and skipped items
+   and a lookup miss cannot tell a skipped item from an unmanaged one. It runs on every direct install and every dependency
+   install, so installing a parent never pulls in a skipped dependency, and it selects the candidate from the honored source
+   (upgrade otherwise selects from the source recorded in the manifest). The candidate must come from that source and sit inside
+   its range. Applies to a single org's cap as well as two orgs in conflict.
+   Outcomes: an org apply that rejects a candidate is an apply validation error (`EXIT_VALIDATION`, 13); standalone
+   `aec install` and `aec upgrade` use their own existing nonzero exit for a refused candidate (the one they use for a refused
+   install today, chosen in step 4 by reading `install_cmd.py` and `upgrade.py`), so 13 stays reserved for org apply. Every
+   message names the item, the candidate version and the orgs whose policy set the range.
 5. **Vendored copies are reported, never changed.** `aec upgrade` discovers committed vendored copies that are not in the install
-   manifest before reporting a scope up to date, and reports a copy above the cap. aec never downgrades it on its own.
+   manifest before it resolves anything, reports a copy above the cap, and treats a discovered copy as installed so that
+   upgrading a parent never overwrites it as a dependency write. aec never downgrades it on its own.
 
 ## Steps
 
@@ -45,8 +53,10 @@ selects org A by org id, so its unversioned policy wins silently and org B's cap
 3. Fix `conflicts.py` per behavior 1 and 2, remove the xfail, add a test that the conflict names both orgs and that the omitted
    version and `"latest"` agree.
 4. Wire the shared cap check into apply, install and upgrade (behavior 3 and 4), with tests for a single-org cap, the open
-   two-org conflict, an honored decision, a dependency candidate past the cap, and exit 13.
-5. Upgrade discovers uninstalled vendored copies (behavior 5); test that an above-cap copy is reported and left untouched.
+   two-org conflict, an honored decision (wrong source rejected), a skipped dependency of an installed parent (not installed),
+   a dependency candidate past the cap, exit 13 for org apply, and the standalone install and upgrade exits.
+5. Upgrade discovers uninstalled vendored copies (behavior 5); test that upgrading a parent whose dependency is a vendored copy
+   at a version above the cap reports it and leaves its bytes intact.
 
 ## Out of scope
 
