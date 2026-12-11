@@ -22,10 +22,14 @@ Found by the Codex high review of PR 252 (head 3e172231). Each item predates tha
    clone at the old path is not re-checked against its repo.
 5. **A `.git` symlink or `gitdir:` file in the root can point at an outside clone**, whose registrations are then followed.
    Pre-existing: staging validated no `.git` entry at all.
-6. **Hold enumeration** (`PRUNE_HOLD_FILE` branch names) lists branches of a candidate before the candidate validation that
-   the cleanup pass applies, so an alias leading outside the root can satisfy a hold line.
+6. **Hold enumeration** (`PRUNE_HOLD_FILE` branch names) listed branches of a candidate before the candidate validation that
+   the cleanup pass applies. Fixed in this PR (`valid_candidate` and `known_submodule_branches` are shared by both); kept
+   here as the record.
 7. **A symlink to a sibling whose name ends in a newline** passes the containment check, because command substitution strips
    the newline from the physical path.
+8. **`SCANNED` is a newline-separated list**, so with a `PROJECTS_ROOT` containing a newline a repository can read as already
+   scanned and be skipped by cleanup while a hold enumeration still accepts its branch. Unchanged from `origin/staging`;
+   the cost is missed cleanup, not a deletion. Fix with the same validated-candidate path (a NUL-safe or per-repo set).
 
 ## Correct fix
 
