@@ -26,14 +26,14 @@ adopt the same pins. The cop merge path and a direct human merge are both expose
    a required workflow in the ruleset whose conclusion is read for that PR's head by the App, so a second PR cannot
    write over it.
 
-## Candidate 1 probe results (2026-12-11, EEA)
+## Candidate 1 probe results (2026-12-11)
 
 Two disposable probe repos in a Team-plan org, one public and one private. `trunk` stands in for `main`, `integration` for `staging`. One workflow,
 `gate.yml`, has two jobs, `guard` and `Review Gate`, both required by the rulesets. Each resolves the PR number,
 reads its labels and fails on a `deny` label. An org owner applied the rulesets.
 
 1. Availability. The public repo accepted both rulesets with a `merge_queue` rule:
-   29288874 on `trunk` (MERGE) and 29288877 on `integration` (SQUASH). The private repo refused both with HTTP 422
+   `trunk` (MERGE) and `integration` (SQUASH). The private repo refused both with HTTP 422
    `Invalid rule 'merge_queue'`. **On the Team plan a merge queue is available on public repos only.** AEC is
    public; private repos in a Team-plan org cannot use one.
 2. Triggers. A workflow reports to the queue only if it has an explicit `merge_group:` trigger.
@@ -52,25 +52,24 @@ reads its labels and fails on a `deny` label. An org owner applied the rulesets.
      `pull_request_target`. A PR that edits the gate workflow would run its edited copy in the queue, so the
      queue-time gate cannot be an Actions job from the repo itself. Nor can the S2b App check be reused as
      written: it publishes against `pull_request.head.sha`, while the queue needs its verdict on
-     `merge_group.head_sha` (`732e2b1d` for PR #1, against `2a86cfa0` for its head). A queue-time gate needs a
+     `merge_group.head_sha`, which is the queue commit, never the PR head. A queue-time gate needs a
      trusted publisher, outside the PR's control, that evaluates the queued PR and reports on the queue SHA. For
      example: the S2b App, extended to handle `merge_group`, or a ruleset-required workflow pinned to a protected
      ref.
-3. Merge methods. The method is set per ruleset and both fit. On `trunk` (MERGE), PR #2 merged as
-   `1649f230cb424329cef35537d3a7ed3434f04de2`, a merge commit with two parents. On `integration` (SQUASH), PR #3
-   merged as `d5e3e0af` and PR #4 as `1c9658a3`, each a single-parent commit. PR #4's queue entry was built on PR
-   #3's (grouping). On the public probe repo, which has auto-merge disabled, `gh pr merge` failed with "Auto merge is not allowed
+3. Merge methods. The method is set per ruleset and both fit. On `trunk` (MERGE) the queued PR merged as a merge
+   commit with two parents. On `integration` (SQUASH) two queued PRs merged as single-parent commits, and the second
+   entry was built on the first (grouping).
+   On the public probe repo, which has auto-merge disabled, `gh pr merge` failed with "Auto merge is not allowed
    for this repository (enablePullRequestAutoMerge)". The workaround used was GraphQL `enqueuePullRequest`, with
    `expectedHeadOid` pinned to the PR head. The gh CLI documents queue support and forwards
    `--match-head-commit`. Before the cop's merge path changes, settle whether to enable auto-merge or call
    `enqueuePullRequest` directly, and verify the chosen path on AEC during rollout. The repo setting is the owner's.
-4. Probe (d). PR #1 (`shared-head` into `trunk`, labelled `deny`) failed both jobs on `2a86cfa0` (run
-   48799232816). PR #4 (the same head into `integration`, no label) then passed on the same SHA (run
-   48799344150). With the live ruleset, PR #1 showed `mergeStateStatus: CLEAN`: the displacement this plan
-   describes, reproduced. PR #1 was queued anyway. Its `merge_group` run 48820151826 on queue commit `732e2b1d`
-   parsed `pr=1`, read the `deny` label and failed. GitHub removed PR #1 from the queue with reason
-   `failed_checks` at 16:01:43Z. It is still open and unmerged. PR #2, queued behind it, merged on a commit built
-   on `trunk`, not on PR #1 (run 48820269348). **Probe (d) is refused by GitHub's own queue check.**
+4. Probe (d). PR A (into `trunk`, labelled `deny`) failed both jobs on a shared head. PR B (the same head into
+   `integration`, no label) then passed on the same SHA. Under the live ruleset, PR A showed
+   `mergeStateStatus: CLEAN`: the displacement this plan describes, reproduced. PR A was queued anyway. Its
+   `merge_group` run on the queue commit parsed its PR number, read the `deny` label and failed. GitHub removed PR
+   A from the queue with reason `failed_checks`, and it stayed open and unmerged. The PR queued behind it merged on
+   a commit built on `trunk`, without PR A. **Probe (d) is refused by GitHub's own queue check.**
 
 Verdict: the probe is complete. On public repos, a merge queue makes GitHub refuse probe (d) with a label-based
 gate. The residual is not closed until a trusted queue-time gate is deployed on the real merge path and probe (d)

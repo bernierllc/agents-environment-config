@@ -444,10 +444,10 @@ always has check runs by merge time; an empty set is not "no forgery". Callers s
      on the target's head after the cop's refusal check and before the merge request, and its successful suite is
      observed displacing the target's failed attempt. Probe (d) measures the residual and is the acceptance test of
      the merge-atomic gate plan; it is not expected to pass under this plan.
-     Recorded 2026-12-11 (EEA, merge-atomic gate candidate 1): on a public probe repo, the
-     displacement of probe (d) reproduced. PR #1 was denied on `2a86cfa0`, PR #4 passed on the same SHA, and PR #1
-     showed `CLEAN`. A merge queue then refused PR #1 with `failed_checks` (merge_group run 48820151826). So
-     GitHub's own check refuses probe (d) where a queue is available. On the Team plan a queue is public-only: the
+     Recorded 2026-12-11 (merge-atomic gate candidate 1): on a public probe repo, the displacement of probe (d)
+     reproduced. The denied PR showed `CLEAN` after a second PR passed on its head. A merge queue then refused the
+     denied PR with `failed_checks`. So GitHub's own check refuses probe (d) where a queue is available. On the
+     Team plan a queue is public-only: the
      private probe repo refused the `merge_queue` rule with HTTP 422. A queue-time gate also runs the workflow from
      the PR's merge commit, which is not base-trusted. And the App check here publishes on the PR head, not on the
      queue SHA, so it needs extending before a queue can require it. Details, and the private-repo path (candidate 2, design due
