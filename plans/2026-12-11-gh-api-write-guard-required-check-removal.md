@@ -30,9 +30,11 @@ Round 1 review (Codex high, fc9dcb49) found the read-then-compare design unsound
 4. **Bind the validated request to the executed one.** The hook validates one set of bytes and one destination, and the sender consumes exactly those bytes: the hook hands the validated body to `gh` on stdin and refuses any `--input` file that is not stdin, so there is no second read to race. The host and repository are pinned (`--hostname` and `GH_HOST` refused), and the stub in tests asserts the method, host, path and body it actually receives. The plan's "never" is stated with the real boundary: shell checks stop accidental and agent-driven writes, and credential permissions are the access-control boundary (the hook's own header says so).
 5. **Bootstrap exception.** `repos-rulesets.md` allows a narrow disable-and-restore for a bootstrap PR. Under this plan a disable is a PUT and so is Matt's. The exception is retired in the same change, recovery is assigned to Matt, and `repos-rulesets.md` says so.
 7. **The ask marker is bound to the target.** A POST passes only when the verified ask names the same repository and the sha256 of the payload bytes; an ask for repo A cannot authorize a ruleset on repo B, and an edited payload needs a new ask. This tightens `ask_verified`, which today checks only that the issue is open and labelled `ask`.
-8. **Default-branch settings are protected paths.** A repository PATCH that changes `default_branch` is refused for agents (it moves `~DEFAULT_BRANCH` rulesets off the old branch). The authorized initial bootstrap (repo-create setting the default on a new repo) is allowed only on a repo created in the same run, and a test covers both.
-9. **Branch coverage is stated, not implied.** A create must cover the default branch or an explicit `refs/heads/main`/`refs/heads/staging` include; the bootstrap fixture (default `staging`, separate `main` ruleset) is a passing case. The standard Platform Ops writer sends over HTTP without the hook, so the same rules are enforced in its writer as a shared check, and a test drives both entry points with the same fixtures.
-10. **Recreation after a delete is explicit.** After Matt deletes a ruleset, the writer's "missing name means create" must not silently recreate it: the writer refuses a recreate unless the same ask-bound authorization names that ruleset. Owner of replacement after a deletion is Matt.
+8. **Default-branch changes are refused for agents on every shell path.** A repository PATCH that sets `default_branch` and `gh repo edit --default-branch` are both refused; there is no same-run exception in the hook. Repo bootstrap is not an agent shell command: it is the Platform Ops writer over HTTP, outside this hook, so its retry behaviour stays as it is and is covered by the Platform Ops plan below.
+9. **One coverage predicate.** A create is accepted when its effective ref set (includes minus excludes, excludes win) contains the default branch or an explicit main or staging ref. A main-only ruleset on a repo whose default is staging therefore passes (the bootstrap fixture). The same predicate is a shared function with one test table that both the hook and the Platform Ops writer import or copy under a parity test.
+10. **Hook scope stays the agent's shell.** Everything about the Platform Ops writer (recreate after a delete needing a fresh approval issued after the deletion, bootstrap resume after an interrupt, writer-side enforcement of items 3 and 9) is a separate plan owned by Platform Ops, linked from the Program Cop's #296 thread; this plan only ships the hook and the shared predicate.
+11. **The handoff is tested through the real hook protocol.** The hook reads the PreToolUse envelope and returns allow or block; the plan's stdin handoff is the hook rewriting the approved command to read the validated bytes from a hook-owned file descriptor, or refusing the command if it cannot. A stub test drives the full envelope path and asserts exactly one send after approval and zero after denial.
+
 6. **Put the guard under version control.** Ship it as an AEC skill with its own vendored tests, one test file per rule, the same pattern as the `destructive-guard` skill, and have the user-level Claude settings call the installed copy. The existing `test_gh_api_write_guard.py` cases are ported first and must pass before the home copy is replaced.
 
 ## Tests
@@ -47,13 +49,17 @@ Fixture payloads and a stub `gh` (no network, no token), one test per case:
 - POST to anything but the collection path, or with a non-numeric id segment: refused
 - payload file changed after the hook read it, or any `--input` that is not stdin: refused; the stub asserts the received body, method, host and path equal the validated ones
 - ask for repo A used on repo B, or on an edited payload: refused
-- repository PATCH changing `default_branch`: refused for agents; allowed only for the same-run bootstrap
-- bootstrap fixture (default staging, separate main ruleset) passes through both the hook and the writer
-- recreate of a ruleset Matt deleted, without a named ask: refused
+- `gh repo edit --default-branch` and the REST PATCH: both refused for agents
+- effective-coverage table: includes, excludes (excludes win), default branch staging with a main-only ruleset (passes), a ruleset covering neither (refused)
+- full PreToolUse envelope through the stub: exactly one send after approval, zero after denial
 - `--hostname` or `GH_HOST` present: refused
 - overlapping POST (second ruleset on the same branch): allowed only when it passes the weakening rules above
 - malformed or oversized payloads, duplicate rule entries, unknown rule types: refused, naming the field
 - the three real payloads from ANSWER 7595275201 (G, H, I) are re-run against the new guard; the Program Cop posts the result
+
+## Design reset (round 3)
+
+Three review rounds raised P0/P1 in the same area: how an agent-side guard should treat repo bootstrap, default branch and recreate. The requirement the area kept failing: the hook was trying to also own the Platform Ops writer's lifecycle (bootstrap resume, recreate after delete). Chosen option: (a) simplify plus (b) split. The hook now owns only the agent shell path (create-only, no PUT, no default-branch change, ask bound to repo and payload); writer lifecycle moves to its own Platform Ops plan. Dispositions of outstanding findings on this head: round 1 P1s fixed by create-only and byte binding; round 2 P1s fixed by items 4, 7, 8; round 3 P1s (gh repo edit, bootstrap retry) fixed by item 8 refusing both shell paths with no exception and leaving the writer untouched; round 3 P2s fixed by items 9 to 11. No requirement is changed or weakened.
 
 ## Earlier findings to carry into the same change
 
