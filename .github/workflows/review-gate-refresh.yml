@@ -41,7 +41,7 @@ jobs:
       - name: Mint a short-lived App token for the gate nudge
         id: app
         if: env.HAS_GATE_REFRESH_APP == 'true'
-        uses: actions/create-github-app-token@67018539274d69449ef7c02e8e71183d1719ab42 # v2.1.4
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ secrets.GATE_REFRESH_APP_ID }}
           private-key: ${{ secrets.GATE_REFRESH_APP_PRIVATE_KEY }}
