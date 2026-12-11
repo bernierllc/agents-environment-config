@@ -45,20 +45,27 @@ reads its labels and fails on a `deny` label. Platform Ops applied the rulesets
    Each queue entry got its own run naming its own PR. With `grouping_strategy: ALLGREEN`, every entry has to pass,
    so a gate that reads only the PR in `head_ref` still evaluates every PR in a group.
    Keep ALLGREEN or a build size of 1, never HEADGREEN. Two more findings:
-   - GitHub now refuses `pull_request_target` on new public repos by default (runs end `startup_failure`; see the
-     Actions policy at gh.io/securely-using-pull_request_target). The public probe therefore used `pull_request`.
-     AEC still runs it, apparently under the older default. That default may change under it.
-   - Trust, documented but not probed: a `merge_group` run uses the workflow file from the queue's merge commit,
-     which includes the PR's own changes. It does not get the base-branch trust of `pull_request_target`. A PR that
-     edits the gate workflow would run its edited copy in the queue. So the queue-time gate cannot be an Actions
-     job from the repo itself. It has to be the App-published check of S2b or a ruleset-required workflow pinned
-     to a protected ref.
+   - Since 2026-12-02 GitHub blocks `pull_request_target` by default on affected public repos that have no
+     allow policy (changelog 2026-12-02; Actions policy at gh.io/securely-using-pull_request_target). On the
+     public probe repo it ended `startup_failure`, so the probe used `pull_request`. The probe does not show
+     which policy AEC's `pull_request_target` runs under. Check that before relying on it.
+   - Trust, per GitHub's workflow-selection docs and not probed: a `merge_group` run uses the workflow file from
+     the queue's merge commit, which includes the PR's own changes. It does not get the base-branch trust of
+     `pull_request_target`. A PR that edits the gate workflow would run its edited copy in the queue, so the
+     queue-time gate cannot be an Actions job from the repo itself. Nor can the S2b App check be reused as
+     written: it publishes against `pull_request.head.sha`, while the queue needs its verdict on
+     `merge_group.head_sha` (`732e2b1d` for PR #1, against `2a86cfa0` for its head). A queue-time gate needs a
+     trusted publisher, outside the PR's control, that evaluates the queued PR and reports on the queue SHA. For
+     example: the S2b App, extended to handle `merge_group`, or a ruleset-required workflow pinned to a protected
+     ref.
 3. Merge methods. The method is set per ruleset and both fit. On `trunk` (MERGE), PR #2 merged as
    `1649f230cb424329cef35537d3a7ed3434f04de2`, a merge commit with two parents. On `integration` (SQUASH), PR #3
    merged as `d5e3e0af` and PR #4 as `1c9658a3`, each a single-parent commit. PR #4's queue entry was built on PR
-   #3's (grouping). `gh pr merge` refused to queue: "Auto merge is not allowed for this repository". Queueing went
-   through GraphQL `enqueuePullRequest` with `expectedHeadOid` pinned to the PR head. The cop's merge path needs
-   that call in place of `gh pr merge --squash --match-head-commit`.
+   #3's (grouping). On this repo, which has auto-merge disabled, `gh pr merge` failed with "Auto merge is not allowed
+   for this repository (enablePullRequestAutoMerge)". The workaround used was GraphQL `enqueuePullRequest`, with
+   `expectedHeadOid` pinned to the PR head. The gh CLI documents queue support and forwards
+   `--match-head-commit`. Before the cop's merge path changes, settle whether to enable auto-merge or call
+   `enqueuePullRequest` directly. The repo setting is the owner's.
 4. Probe (d). PR #1 (`shared-head` into `trunk`, labelled `deny`) failed both jobs on `2a86cfa0` (run
    48799232816). PR #4 (the same head into `integration`, no label) then passed on the same SHA (run
    48799344150). With the live ruleset, PR #1 showed `mergeStateStatus: CLEAN`: the displacement this plan
@@ -67,16 +74,19 @@ reads its labels and fails on a `deny` label. Platform Ops applied the rulesets
    `failed_checks` at 16:01:43Z. It is still open and unmerged. PR #2, queued behind it, merged on a commit built
    on `trunk`, not on PR #1 (run 48820269348). **Probe (d) is refused by GitHub's own queue check.**
 
-Verdict: candidate 1 closes the shared-head residual for public repos. Before adopting it, Review Gate needs a
-`merge_group` trigger and PR resolution from `head_ref`, the queue-time gate has to meet the trust point in 2,
-and the cop needs the enqueue call from 3. Private repos cannot use a queue on Team. They need candidate 2,
+Verdict: the probe is complete. On public repos, a merge queue makes GitHub refuse probe (d) with a label-based
+gate. The residual is not closed until a trusted queue-time gate is deployed on the real merge path and probe (d)
+is refused there. For that, Review Gate needs a `merge_group` trigger and PR resolution from `head_ref`, a
+publisher meeting the trust point in 2, and the cop's enqueue path from 3. Private repos cannot use a queue on Team. They need candidate 2,
 design due 2026-12-14, or a plan upgrade, which is a spend decision for the owner.
 
 ## Done when
 
 Probe (d) of S2b step 4 (a second PR acquires the target's head after the preflight and before the merge) is shown
 to be refused by GitHub's own merge check, on a probe PR, and the finding is recorded in
-`2026-11-16-unforgeable-required-checks.md`.
+`2026-11-16-unforgeable-required-checks.md` (done 2026-12-11 for candidate 1, public repos). Also, as S2b
+requires: a trusted gate is deployed on the path that actually merges and probe (d) is refused there, or the
+owner records in that file that the residual is accepted.
 
 ## Until then
 
