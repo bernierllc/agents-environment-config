@@ -1490,3 +1490,37 @@ def test_recreated_branch_after_delete_is_reported_as_still_existing(env, tmp_pa
     (shim / "git").chmod(0o755)
     out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
     assert "removed branch again" not in out and "still exists after branch -D" in out, out
+
+
+def test_root_named_dash_or_with_trailing_newline_never_widens_the_scan(tmp_path):
+    (tmp_path / "-").mkdir()
+    r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, cwd=tmp_path,
+                       env={**os.environ, "PROJECTS_ROOT": "-", "DRY_RUN": "1"})
+    assert "under /\n" not in r.stdout and "ROOT=/," not in r.stdout, (r.stdout, r.stderr)
+    sib = tmp_path / "sib"
+    (sib / "app").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(sib / "app")], check=True)
+    (tmp_path / "sib\n").mkdir()
+    r = _plain_run(root=f"{tmp_path}/sib\n", DRY_RUN="1")
+    assert r.returncode == 2 and "scanned 0 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_gitfile_with_core_worktree_outside_the_root_is_not_scanned(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    subprocess.run(["git", "init", "-q", str(outside)], check=True)
+    app = tmp_path / "root" / "app"
+    app.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "--separate-git-dir", str(tmp_path / "gd"), str(app)], check=True)
+    subprocess.run(["git", "--git-dir", str(tmp_path / "gd"), "config", "core.worktree", str(outside)], check=True)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
+    assert "scanned 0 repositories" in r.stdout and r.returncode == 2, (r.stdout, r.stderr)
+
+
+def test_symlink_alias_of_a_checkout_is_counted_once(tmp_path):
+    app = tmp_path / "root" / "app"
+    app.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(app)], check=True)
+    (tmp_path / "root" / "alias").symlink_to(app)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
+    assert "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)

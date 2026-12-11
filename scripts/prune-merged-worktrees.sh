@@ -53,7 +53,10 @@ unset CDPATH   # a set CDPATH makes `cd` print and resolve differently from git 
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
 # A root that is not a directory would make every glob below match nothing and the run end after the header as a quiet success.
 [ -d "$ROOT" ] || { echo "PROJECTS_ROOT '$ROOT' is not a directory: nothing was scanned" >&2; exit 2; }
-ROOT="$(cd -P "$ROOT" && pwd -P)"   # one absolute physical path, so git -C and cd agree on every candidate
+# one absolute physical path, so git -C and cd agree on every candidate. `--` keeps a root named `-` from meaning
+# OLDPWD, and the sentinel keeps a trailing newline in the name; a failed resolve must not leave ROOT empty.
+ROOT_PHYS="$(cd -P -- "$ROOT" 2>/dev/null && pwd -P && printf x)" || { echo "PROJECTS_ROOT '$ROOT' could not be resolved: nothing was scanned" >&2; exit 2; }
+ROOT="${ROOT_PHYS%x}"; ROOT="${ROOT%$'\n'}"
 DRY_RUN="${DRY_RUN:-0}"
 PRUNE_IDLE_HOURS="${PRUNE_IDLE_HOURS:-24}"
 STRIP_IDLE_DAYS="${STRIP_IDLE_DAYS:-3}"
@@ -385,7 +388,10 @@ is_repo_root() {
     # relative core.worktree is relative to the git dir; an unresolvable one is not this candidate's checkout
     [ "$(cd -P "$1/.git" 2>/dev/null && cd -P "$wt" 2>/dev/null && pwd -P)" = "$(cd -P "$1" 2>/dev/null && pwd -P)" ]
   else
-    git -C "$1" rev-parse --git-dir >/dev/null 2>&1
+    # a .git file (separate git dir): core.worktree can still point outside, and git -C follows it
+    git -C "$1" rev-parse --git-dir >/dev/null 2>&1 || return 1
+    [ "$(git -C "$1" rev-parse --is-bare-repository 2>/dev/null)" = true ] && return 0
+    [ "$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" = "$(cd -P -- "$1" 2>/dev/null && pwd -P)" ]
   fi
 }
 
@@ -603,10 +609,16 @@ scan_submodules() {
                   if (rest != "") print flag "\t" rest }' <<<"$status")
 }
 
-REPOS=0
+REPOS=0; SEEN=""
 for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
   [ -e "$gitdir" ] || continue
-  is_repo_root "${gitdir%/.git}" && REPOS=$((REPOS + 1))
+  # count each repository once: a symlink alias or a linked worktree under the root shares the common dir
+  if is_repo_root "${gitdir%/.git}"; then
+    common="$(cd -P -- "${gitdir%/.git}" && cd -P -- "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)"
+    if [ -z "$common" ] || ! printf '%s\n' "$SEEN" | grep -Fxq -- "$common"; then
+      REPOS=$((REPOS + 1)); SEEN="$SEEN"$'\n'"$common"
+    fi
+  fi
   scan_repo "${gitdir%/.git}"
 done
 echo "scanned $REPOS repositories under $ROOT"
