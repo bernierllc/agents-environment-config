@@ -49,7 +49,9 @@ selects org A by org id, so its unversioned policy wins silently and org B's cap
    graph from the honored source, so a dependency present only in that source is found, not reported missing, and its
    transitive dependencies are read from that source; (2) it records every minimum a discovered or installed copy must meet
    across the whole graph and checks the highest, so a copy that satisfies the first minimum visited is still reported when a
-   later parent requires more.
+   later parent requires more. A replacement candidate must satisfy both the org range and the graph's highest minimum; when
+   none does (minimum `>=2.0`, org cap `<2.0`), nothing is written, the unsatisfiable graph is reported naming the parents and
+   the orgs, and upgrade exits 1 before any parent is upgraded.
 
 ## Steps
 
@@ -66,7 +68,8 @@ selects org A by org id, so its unversioned policy wins silently and org B's cap
    at a version above the cap, and one at a version below the parent's minimum (catalog candidate inside the range), each
    report it and leave its bytes intact; a policy-refused candidate makes upgrade exit 1. Resolver tests (step 4 and 5): a
    dependency that exists only in the honored source is installed from it, and a vendored `1.5` with parents requiring
-   `>=1.0` and `>=2.0` is reported unmet whichever parent is visited first.
+   `>=1.0` and `>=2.0` is reported unmet whichever parent is visited first; an installed `1.5` with graph minimum `>=2.0`, org
+   cap `<2.0` and a `1.8` candidate is not upgraded, and the parent is not upgraded either.
 
 ## Out of scope
 
