@@ -28,16 +28,14 @@ adopt the same pins. The cop merge path and a direct human merge are both expose
 
 ## Candidate 1 probe results (2026-12-11, EEA)
 
-Probe repos, created for this and disposable: `bernierllc/nevar-mq-probe-public` and
-`bernierllc/nevar-mq-probe-private`. `trunk` stands in for `main`, `integration` for `staging`. One workflow,
+Two disposable probe repos in a Team-plan org, one public and one private. `trunk` stands in for `main`, `integration` for `staging`. One workflow,
 `gate.yml`, has two jobs, `guard` and `Review Gate`, both required by the rulesets. Each resolves the PR number,
-reads its labels and fails on a `deny` label. Platform Ops applied the rulesets
-(bernierllc/nevar-platform-ops#328).
+reads its labels and fails on a `deny` label. An org owner applied the rulesets.
 
-1. Availability. The org is on the Team plan. The public repo accepted both rulesets with a `merge_queue` rule:
+1. Availability. The public repo accepted both rulesets with a `merge_queue` rule:
    29288874 on `trunk` (MERGE) and 29288877 on `integration` (SQUASH). The private repo refused both with HTTP 422
-   `Invalid rule 'merge_queue'`. **A merge queue is available on public repos only.** AEC is public; most of the
-   org's repos are private.
+   `Invalid rule 'merge_queue'`. **On the Team plan a merge queue is available on public repos only.** AEC is
+   public; private repos in a Team-plan org cannot use one.
 2. Triggers. A workflow reports to the queue only if it has an explicit `merge_group:` trigger.
    `pull_request_target` never fires for a queue entry, so Review Gate needs `merge_group` added. The payload
    carries no PR number. Recover it from `merge_group.head_ref`, which is
@@ -61,11 +59,11 @@ reads its labels and fails on a `deny` label. Platform Ops applied the rulesets
 3. Merge methods. The method is set per ruleset and both fit. On `trunk` (MERGE), PR #2 merged as
    `1649f230cb424329cef35537d3a7ed3434f04de2`, a merge commit with two parents. On `integration` (SQUASH), PR #3
    merged as `d5e3e0af` and PR #4 as `1c9658a3`, each a single-parent commit. PR #4's queue entry was built on PR
-   #3's (grouping). On this repo, which has auto-merge disabled, `gh pr merge` failed with "Auto merge is not allowed
+   #3's (grouping). On the public probe repo, which has auto-merge disabled, `gh pr merge` failed with "Auto merge is not allowed
    for this repository (enablePullRequestAutoMerge)". The workaround used was GraphQL `enqueuePullRequest`, with
    `expectedHeadOid` pinned to the PR head. The gh CLI documents queue support and forwards
    `--match-head-commit`. Before the cop's merge path changes, settle whether to enable auto-merge or call
-   `enqueuePullRequest` directly. The repo setting is the owner's.
+   `enqueuePullRequest` directly, and verify the chosen path on AEC during rollout. The repo setting is the owner's.
 4. Probe (d). PR #1 (`shared-head` into `trunk`, labelled `deny`) failed both jobs on `2a86cfa0` (run
    48799232816). PR #4 (the same head into `integration`, no label) then passed on the same SHA (run
    48799344150). With the live ruleset, PR #1 showed `mergeStateStatus: CLEAN`: the displacement this plan
