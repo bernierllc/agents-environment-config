@@ -31,6 +31,12 @@
 # names the line. A worktree whose path contains a newline cannot be written as an entry; hold it by branch name.
 # DRY_RUN=1 only prints. Idempotent; schedule it hourly with launchd or cron.
 set -uo pipefail
+# Configured only by env vars. Any argument stops before touching anything: `--help` once ran a real prune (2026-12-12).
+if [ "$#" -gt 0 ]; then
+  usage="usage: [DRY_RUN=1] [PROJECTS_ROOT=dir] [PRUNE_HOLD_FILE=file] $0   (no arguments; settings are env vars, see the header)"
+  case "$1" in -h|--help) [ "$#" -eq 1 ] && { echo "$usage"; exit 0; } ;; esac
+  echo "prune-merged-worktrees: takes no arguments, got: $*" >&2; echo "$usage" >&2; exit 2
+fi
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
 DRY_RUN="${DRY_RUN:-0}"
 PRUNE_IDLE_HOURS="${PRUNE_IDLE_HOURS:-24}"

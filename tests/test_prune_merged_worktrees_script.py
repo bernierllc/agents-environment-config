@@ -1145,3 +1145,13 @@ def test_an_idle_worktree_whose_name_has_a_newline_is_stripped_without_hanging(e
     env["open"].write_text(f"oldfrag {git(wt, 'rev-parse', 'HEAD')}\n")  # an open PR keeps the worktree, so only the strip pass touches it
     out = run(env)  # a regression hangs here until run_raw's 60s timeout raises
     assert wt.exists() and not (wt / "node_modules").exists(), out
+
+
+@pytest.mark.parametrize("args,code", [(["--help"], 0), (["-h"], 0), (["--apply"], 2), (["--help", "x"], 2)])
+def test_any_argument_stops_before_pruning(env, args, code):
+    wt = add_worktree(env["repo"], "feat", push=True)
+    age(wt)  # would be pruned by a real run
+    r = subprocess.run(["bash", str(SCRIPT), *args], env=env["env"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == code, r.stderr
+    assert "usage:" in (r.stdout if code == 0 else r.stderr)
+    assert wt.exists()
