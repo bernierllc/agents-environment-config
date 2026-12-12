@@ -30,6 +30,10 @@ unit of impact lives — not a contract.
 - [Windows junctions without `cmd /c`](2026-12-06-windows-junction-cmd-quoting.md): junction creation and the
   `dir /al` fallback pass paths through `cmd`, which splits a path containing `&` or `^`. Fix: `_winapi.CreateJunction`
   and `os.readlink`, no shell. Split out of #241's round 8 review, which fixed `remove_symlink`. Proposed.
+- [gh-api-write-guard: an agent can never remove a required status check](2026-12-11-gh-api-write-guard-required-check-removal.md):
+  the guard checks only that a ruleset payload says `target: branch`, so with a verified ask marker an agent PUT can drop a
+  required check context. Fix: refuse every agent PUT, PATCH and DELETE of a ruleset (and the curl, wget and GraphQL forms); keep only
+  the Doppler-wrapped create under a verified ask, off by default; put the guard under version control with a test per case. Approved, owner: agents-environment-config maintainers.
 - [User-scope hooks: recovery from interrupted installs and shell-safe ownership](2026-12-07-hook-install-crash-recovery.md):
   an interrupted `scope: user` hook install is detected and finished or removed by aec, and aec recognises its own
   entries by shell grammar, never by look-alike text. Carries the six open findings from #243's review verbatim as
