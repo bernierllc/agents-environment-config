@@ -444,3 +444,9 @@ def test_non_boolean_async_in_a_sibling_unloads_the_guard(home):
 def test_unknown_event_is_skipped_by_claude_code_so_not_an_issue(home):
     _guard_with_sibling(home, hooks_extra={"MadeUpEvent": 42})
     assert _check_gh_api_write_guard() == []
+
+
+def test_success_says_the_rest_of_settings_is_not_checked(home, capsys):
+    _wire(home, _stub_hook(home, VERSION_STUB))
+    assert _check_gh_api_write_guard() == []
+    assert "claude doctor" in capsys.readouterr().out

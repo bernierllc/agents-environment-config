@@ -288,6 +288,10 @@ def _check_gh_api_write_guard() -> list:
             Console.success(f"hook version {version} ({label})")
 
     install_path = _account_home() / ".config" / GUARD_HOOK_NAME / "install.json"
+    if wired:
+        # Claude Code rejects the whole settings file for a bad value in any setting, not only in hooks.
+        Console.info("Settings outside the hook entries are not checked: run `claude doctor` for Claude Code's own validation")
+
     install_state = presence(install_path)
     if install_state == "absent":
         Console.info("No installation file: the one allowed ruleset create is off")
