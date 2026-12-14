@@ -30,6 +30,91 @@ def _check(name: str, condition: bool, success_msg: str, failure_msg: str) -> bo
         return False
 
 
+GUARD_HOOK_NAME = "gh-api-write-guard"
+GUARD_INSTALL_KEYS = ("doppler_project", "doppler_config", "owner", "ask_repository", "authority_key")
+
+
+def _wired_guard_commands(settings_path) -> list:
+    """Commands in user settings PreToolUse hooks that name the gh-api-write-guard hook."""
+    import json
+
+    data = json.loads(settings_path.read_text())
+    commands = []
+    for entry in (data.get("hooks") or {}).get("PreToolUse") or []:
+        for hook in entry.get("hooks") or []:
+            command = hook.get("command")
+            if isinstance(command, str) and GUARD_HOOK_NAME in command:
+                commands.append(command)
+    return commands
+
+
+def _check_gh_api_write_guard() -> list:
+    """Report the version of the hand-wired gh-api-write-guard hook.
+
+    The version is what the executable the user settings call prints for --version,
+    never a manifest or a skill directory. Nothing is reported when no settings entry
+    names the hook (the hook is opt-in).
+    """
+    import json
+    import shlex
+    import subprocess
+    from pathlib import Path
+
+    Console.subheader("gh-api-write-guard hook")
+    settings_path = Path.home() / ".claude" / "settings.json"
+    if not settings_path.exists():
+        Console.info("No user settings file; hook not wired")
+        return []
+    try:
+        commands = _wired_guard_commands(settings_path)
+    except (OSError, ValueError) as exc:
+        message = f"gh-api-write-guard: cannot read {settings_path}: {exc}"
+        Console.error(message)
+        return [message]
+    if not commands:
+        Console.info("Not wired in user settings (optional; see the gh-api-write-guard skill)")
+        return []
+
+    issues = []
+    for command in commands:
+        argv = [str(Path(part).expanduser()) if part.startswith("~") else part for part in shlex.split(command)]
+        try:
+            result = subprocess.run(
+                argv + ["--version"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            message = f"gh-api-write-guard: wired command cannot run ({exc}): {command}"
+            Console.error(message)
+            issues.append(message)
+            continue
+        version = result.stdout.strip()
+        if result.returncode != 0 or not version:
+            message = f"gh-api-write-guard: wired command did not report a version (exit {result.returncode}): {command}"
+            Console.error(message)
+            issues.append(message)
+        else:
+            Console.success(f"hook version {version} ({command})")
+
+    install_path = Path.home() / ".config" / GUARD_HOOK_NAME / "install.json"
+    if not install_path.exists():
+        Console.info("No installation file: the one allowed ruleset create is off")
+        return issues
+    try:
+        values = json.loads(install_path.read_text())
+        missing = [key for key in GUARD_INSTALL_KEYS if not (isinstance(values, dict) and values.get(key))]
+    except (OSError, ValueError) as exc:
+        message = f"gh-api-write-guard: unreadable installation file {install_path}: {exc}"
+        Console.error(message)
+        return issues + [message]
+    if missing:
+        message = f"gh-api-write-guard: installation file lacks {', '.join(missing)}"
+        Console.error(message)
+        issues.append(message)
+    else:
+        Console.success("Installation file has all five values")
+    return issues
+
+
 def _check_required_mcp_servers() -> list:
     """Fail loudly when a required MCP server is missing from an installed agent client."""
     from pathlib import Path
@@ -575,6 +660,8 @@ def run_doctor() -> Tuple[bool, List[str]]:
 
     # Required MCP servers (opt-in: settings.required_mcp_servers; empty means no check)
     issues.extend(_check_required_mcp_servers())
+
+    issues.extend(_check_gh_api_write_guard())
 
     # Org configurations (Phase 1: 0 or 1 enrolled org)
     issues.extend(_check_org_configurations())

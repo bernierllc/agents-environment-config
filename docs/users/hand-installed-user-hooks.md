@@ -35,6 +35,14 @@ AEC does not track, verify or repair a hook installed this way. Repeat the steps
 - Run the script once by hand and check it exits 0.
 - Open a new session and confirm the effect the hook is meant to have.
 
+## Check a hand-wired hook with `aec doctor`
+
+`aec doctor` has a "gh-api-write-guard hook" section for the hook of that name (from the skills repo). It is opt-in: with no entry naming the hook in `~/.claude/settings.json`, doctor only prints an info line.
+
+When an entry exists, doctor runs the exact command that entry calls with `--version` (no shell, 10 second limit) and prints the version it reports. A command that cannot run, times out, exits nonzero or prints nothing is an issue. A manifest or a skill directory is not evidence, because the version that counts is the one the hand-wired executable reports.
+
+Doctor also reads `~/.config/gh-api-write-guard/install.json`. No file means the one allowed ruleset create is off (not an issue). A file that is unreadable or missing any of `doppler_project`, `doppler_config`, `owner`, `ask_repository` or `authority_key` is an issue.
+
 ## Remove
 
 Delete the hook's entry from `~/.claude/settings.json`, then delete the script.
