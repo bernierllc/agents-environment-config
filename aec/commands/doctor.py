@@ -43,7 +43,10 @@ def _account_home():
         import pwd
     except ImportError:  # no user database (Windows): the guard cannot run there either, so use Path.home()
         return Path.home()
-    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:  # a UID with no account record: same fallback as no user database
+        return Path.home()
 
 
 def _is_regular_file(path) -> bool:
@@ -94,6 +97,10 @@ def _wired_guard_argv(settings_path):
             command = hook.get("command") if isinstance(hook, dict) and hook.get("type") == "command" else None
             if not isinstance(command, str) or f"{GUARD_HOOK_NAME}.py" not in command:
                 continue
+            # Only type, command and timeout are known to leave the hook blocking (an `async` option would not).
+            if set(hook) - {"type", "command", "timeout"}:
+                unsupported += 1
+                continue
             # The whole string, single spaces only: a newline or tab is a shell separator.
             if not re.fullmatch(rf"(?:{_GUARD_TOKEN} )?{_GUARD_TOKEN}", command):
                 unsupported += 1
@@ -110,6 +117,15 @@ def _wired_guard_argv(settings_path):
             ]
             # A user-wide hook runs from any directory: the script and any path-like interpreter must be absolute.
             if any("/" in w and not os.path.isabs(w) for w in argv) or not os.path.isabs(argv[-1]):
+                unsupported += 1
+                continue
+            # A bare interpreter is looked up on PATH: allow only python/python3, and only when no PATH
+            # entry is relative (an empty or relative entry resolves against the working directory).
+            bare = [w for w in argv[:-1] if "/" not in w]
+            if bare and (
+                bare[0] not in ("python", "python3")
+                or any(not os.path.isabs(p) for p in os.environ.get("PATH", "").split(os.pathsep))
+            ):
                 unsupported += 1
                 continue
             if Path(argv[-1]).name == f"{GUARD_HOOK_NAME}.py":

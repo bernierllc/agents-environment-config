@@ -98,6 +98,46 @@ def test_relative_path_is_not_verifiable(home, template):
     assert len(issues) == 1 and "cannot verify" in issues[0]
 
 
+def test_async_hook_is_not_verifiable(home):
+    command = _stub_hook(home, VERSION_STUB)
+    settings = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command, "async": True}]}]}}
+    (home / ".claude" / "settings.json").write_text(json.dumps(settings))
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "cannot verify" in issues[0]
+
+
+def test_bare_interpreter_needs_an_absolute_path(home, monkeypatch, capsys):
+    bin_dir = home / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "python3").symlink_to(sys.executable)
+    script = home / "gh-api-write-guard.py"
+    script.write_text(VERSION_STUB)
+    _wire(home, f"python3 {script}")
+    monkeypatch.setenv("PATH", str(bin_dir))
+    assert _check_gh_api_write_guard() == []
+    assert "hook version 9.8.7" in capsys.readouterr().out
+    for bad in (f"rel-bin{os.pathsep}{bin_dir}", f"{bin_dir}{os.pathsep}"):
+        monkeypatch.setenv("PATH", bad)
+        issues = _check_gh_api_write_guard()
+        assert len(issues) == 1 and "cannot verify" in issues[0]
+    monkeypatch.setenv("PATH", str(bin_dir))
+    (bin_dir / "python3").unlink()
+    (bin_dir / "fixture-python").symlink_to(sys.executable)
+    _wire(home, f"fixture-python {script}")
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "cannot verify" in issues[0]
+
+
+def test_account_home_with_an_unmapped_uid_falls_back(monkeypatch):
+    import pwd
+
+    def no_account(uid):
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", no_account)
+    assert doctor._account_home() == Path.home()
+
+
 def test_account_home_without_a_user_database_falls_back(monkeypatch):
     monkeypatch.setitem(sys.modules, "pwd", None)
     assert doctor._account_home() == Path.home()
