@@ -114,7 +114,7 @@ def test_settings_claude_code_would_reject_is_not_verifiable(home, matcher, time
     settings = {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [hook]}]}}
     (home / ".claude" / "settings.json").write_text(json.dumps(settings))
     issues = _check_gh_api_write_guard()
-    assert len(issues) == 1 and "cannot verify" in issues[0]
+    assert any("cannot verify" in i for i in issues) and any("rejects" in i for i in issues)
 
 
 def test_numeric_timeout_is_fine(home, capsys):
@@ -372,3 +372,48 @@ def test_shipped_guard_surfaces_stay_generic():
     text = (root / "aec/commands/doctor.py").read_text() + (root / "docs/users/hand-installed-user-hooks.md").read_text()
     banned = r"traffic cop|ack[- ]log|program cop|platform[- ]ops|bernier|nevar|\bmatt\b"
     assert re.search(banned, text, re.IGNORECASE) is None
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 1e400])
+def test_timeout_claude_code_rejects_is_not_verifiable(home, timeout):
+    command = _stub_hook(home, VERSION_STUB)
+    hook = {"type": "command", "command": command, "timeout": timeout}
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]}}).replace("Infinity", "1e400")
+    )
+    issues = _check_gh_api_write_guard()
+    assert any("cannot verify" in i for i in issues) and any("rejects" in i for i in issues)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"hooks": {"PreToolUse": [{"matcher": "Read", "hooks": [{"type": "command", "command": "/bin/true", "timeout": "bad"}]}]}},
+        {"disableAllHooks": "false"},
+    ],
+)
+def test_invalid_sibling_setting_unloads_the_guard_so_it_is_an_issue(home, extra):
+    command = _stub_hook(home, VERSION_STUB)
+    guard = {"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 10}]}
+    settings = {"hooks": {"PreToolUse": [guard]}}
+    if "hooks" in extra:
+        settings["hooks"]["PreToolUse"] += extra["hooks"]["PreToolUse"]
+    else:
+        settings.update(extra)
+    (home / ".claude" / "settings.json").write_text(json.dumps(settings))
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "rejects" in issues[0]
+
+
+@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), reason="needs a non-root POSIX user")
+def test_inaccessible_install_directory_is_an_issue_not_a_crash(home):
+    command = _stub_hook(home, VERSION_STUB)
+    _wire(home, command)
+    config = home / ".config"
+    config.mkdir()
+    config.chmod(0)
+    try:
+        issues = _check_gh_api_write_guard()
+    finally:
+        config.chmod(0o700)
+    assert len(issues) == 1 and "cannot be accessed" in issues[0]

@@ -64,7 +64,7 @@ The hook entry may carry only `type`, `command` and `timeout`; any other option 
 
 The script path must be absolute (or start with `~/` or `$HOME/`), because a user-wide hook runs from any directory; a relative script path is reported as unverifiable.
 
-Doctor reads the whole command as one string with single spaces only; a newline, tab, quote or any other shell syntax is reported as a form it cannot verify. If the user settings set `"disableAllHooks": true`, doctor reports an issue, because Claude Code then runs no hook.
+Doctor reads the whole command as one string with single spaces only; a newline, tab, quote or any other shell syntax is reported as a form it cannot verify. If the user settings set `"disableAllHooks": true`, doctor reports an issue, because Claude Code then runs no hook. Claude Code also validates the settings file as a whole and loads no hooks from a file with an invalid part, so doctor reports an issue when any hook setting has a shape Claude Code rejects (a non-string matcher, a `timeout` that is not a finite number above zero, a non-boolean `disableAllHooks`), even when the guard's own entry is fine.
 
 What doctor does not do: it does not run the one allowed create, does not check the install file's owner or permissions (the guard itself refuses an untrusted file), and does not prove that no other hook or setting overrides the guard. Those stay with the rollout checklist in the skill.
 

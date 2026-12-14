@@ -71,8 +71,47 @@ _INSTALL_RULES = {
 }
 
 
+def _valid_timeout(value) -> bool:
+    """A hook timeout Claude Code accepts: a finite number above zero (never a bool or a string)."""
+    import math
+
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def _settings_hook_shape_ok(data) -> bool:
+    """True when every hook setting has a shape Claude Code accepts.
+
+    Claude Code validates the settings file as one unit and loads no hooks from a file with
+    an invalid part, so a guard entry is only live when the rest of the hook settings are valid too.
+    """
+    if not isinstance(data, dict):
+        return False
+    if "disableAllHooks" in data and not isinstance(data["disableAllHooks"], bool):
+        return False
+    hooks = data.get("hooks", {})
+    if not isinstance(hooks, dict):
+        return False
+    for entries in hooks.values():
+        if not isinstance(entries, list):
+            return False
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("matcher", ""), str):
+                return False
+            if not isinstance(entry.get("hooks"), list):
+                return False
+            for hook in entry["hooks"]:
+                if not isinstance(hook, dict) or not isinstance(hook.get("type"), str):
+                    return False
+                if hook["type"] == "command" and not isinstance(hook.get("command"), str):
+                    return False
+                if "timeout" in hook and not _valid_timeout(hook["timeout"]):
+                    return False
+    return True
+
+
 def _wired_guard_argv(settings_path):
-    """-> (argv list per supported wiring, count of unsupported wirings, disableAllHooks is true).
+    """-> (argv list per supported wiring, count of unsupported wirings, disableAllHooks is true,
+    some hook setting has a shape Claude Code rejects).
 
     Only a `command` hook whose matcher lists `Bash` counts. The command must be the script
     alone or an interpreter plus the script, as plain path words, with the script named
@@ -87,6 +126,7 @@ def _wired_guard_argv(settings_path):
 
     data = json.loads(settings_path.read_text())
     disabled = isinstance(data, dict) and data.get("disableAllHooks") is True
+    invalid = not _settings_hook_shape_ok(data)
     hooks = data.get("hooks") if isinstance(data, dict) else None
     entries = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
     found, unsupported = [], 0
@@ -106,8 +146,7 @@ def _wired_guard_argv(settings_path):
             if (
                 set(hook) - {"type", "command", "timeout"}
                 or not isinstance(matcher, str)
-                or isinstance(timeout, bool)
-                or not isinstance(timeout, (int, float))
+                or ("timeout" in hook and not _valid_timeout(timeout))
             ):
                 unsupported += 1
                 continue
@@ -144,7 +183,7 @@ def _wired_guard_argv(settings_path):
                 found.append(argv)
             else:
                 unsupported += 1
-    return found, unsupported, disabled
+    return found, unsupported, disabled, invalid
 
 
 def _installation_problems(values) -> list:
@@ -180,9 +219,6 @@ def _check_gh_api_write_guard() -> list:
 
     Console.subheader("gh-api-write-guard hook")
     settings_path = Path.home() / ".claude" / "settings.json"
-    if not settings_path.exists():
-        Console.info("No user settings file; hook not wired")
-        return []
     issues = []
 
     def fail(message: str) -> None:
@@ -190,16 +226,36 @@ def _check_gh_api_write_guard() -> list:
         Console.error(message)
         issues.append(message)
 
+    def presence(path) -> str:
+        """'present', 'absent' or 'unreadable' (Path.exists raises PermissionError on Python 3.9)."""
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return "absent"
+        except OSError:
+            return "unreadable"
+        return "present"
+
+    state = presence(settings_path)
+    if state == "absent":
+        Console.info("No user settings file; hook not wired")
+        return []
+    if state == "unreadable":
+        fail("user settings cannot be accessed")
+        return issues
+
     if not _is_regular_file(settings_path):
         fail("user settings is not a regular file")
         return issues
     try:
-        wired, unsupported, disabled = _wired_guard_argv(settings_path)
+        wired, unsupported, disabled, invalid = _wired_guard_argv(settings_path)
     except (OSError, ValueError, UnicodeDecodeError, RecursionError):
         fail("cannot read user settings as JSON")
         return issues
     if (wired or unsupported) and disabled:
         fail('user settings set "disableAllHooks": Claude Code runs no hooks, so the guard is not active')
+    if (wired or unsupported) and invalid:
+        fail("user settings have a hook setting Claude Code rejects, and it loads no hooks from a rejected file")
     if unsupported:
         fail(f"{unsupported} wired hook(s) use a command form doctor cannot verify (see the docs for the supported form)")
     if not wired and not unsupported:
@@ -225,8 +281,12 @@ def _check_gh_api_write_guard() -> list:
             Console.success(f"hook version {version} ({label})")
 
     install_path = _account_home() / ".config" / GUARD_HOOK_NAME / "install.json"
-    if not install_path.exists() and not install_path.is_symlink():
+    install_state = presence(install_path)
+    if install_state == "absent":
         Console.info("No installation file: the one allowed ruleset create is off")
+        return issues
+    if install_state == "unreadable":
+        fail("installation file is not a regular file or cannot be accessed")
         return issues
     if not _is_regular_file(install_path):
         fail("installation file is not a regular file or cannot be accessed")
