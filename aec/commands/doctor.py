@@ -53,53 +53,73 @@ def _is_regular_file(path) -> bool:
         return False
 
 
-def _wired_guard_argv(settings_path) -> list:
-    """argv of each Bash PreToolUse hook that runs the installed guard script directly.
+_GUARD_TOKEN = r"(?:(?:~|\$HOME)/)?[A-Za-z0-9_./-]+"  # a plain path word: no quotes, no shell syntax
+# The guard's own value rules (its load_config), so a value it would refuse is never reported as fine.
+_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+_INSTALL_RULES = {
+    "doppler_project": _NAME,
+    "doppler_config": _NAME,
+    "owner": _NAME,
+    "ask_repository": rf"{_NAME}/{_NAME}",
+    "authority_key": r"[A-Za-z0-9][A-Za-z0-9._:-]*",
+}
 
-    Supported forms: `<script>` or `<python> <script>`, where the script's file name is
-    gh-api-write-guard.py and a leading `~` or `$HOME` is the user's home. Anything else is
-    not treated as the guard's wiring.
+
+def _wired_guard_argv(settings_path):
+    """-> (argv list per supported wiring, count of unsupported wirings).
+
+    Only a `command` hook whose matcher lists `Bash` counts. The command must be the script
+    alone or an interpreter plus the script, as plain path words, with the script named
+    gh-api-write-guard.py; a leading `~/` or `$HOME/` is the user's home. A command naming the
+    script in any other form (quotes, shell syntax) is counted as unsupported, because doctor
+    cannot say what the shell would run.
     """
     import json
     import os
-    import shlex
+    import re
     from pathlib import Path
 
     data = json.loads(settings_path.read_text())
-    entries = ((data.get("hooks") or {}).get("PreToolUse") or []) if isinstance(data, dict) else []
-    found = []
-    for entry in entries:
-        if not isinstance(entry, dict) or "Bash" not in str(entry.get("matcher") or ""):
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    entries = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+    found, unsupported = [], 0
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict) or "Bash" not in str(entry.get("matcher") or "").split("|"):
             continue
-        for hook in entry.get("hooks") or []:
-            if not isinstance(hook, dict) or hook.get("type") != "command":
+        for hook in entry.get("hooks") if isinstance(entry.get("hooks"), list) else []:
+            command = hook.get("command") if isinstance(hook, dict) and hook.get("type") == "command" else None
+            if not isinstance(command, str) or f"{GUARD_HOOK_NAME}.py" not in command:
                 continue
-            command = hook.get("command")
-            if not isinstance(command, str):
+            words = command.split()
+            if len(words) not in (1, 2) or not all(re.fullmatch(_GUARD_TOKEN, w) for w in words):
+                unsupported += 1
                 continue
-            try:
-                tokens = shlex.split(command)
-            except ValueError:
-                continue
-            argv = []
-            for token in tokens:
-                token = token.replace("$HOME", str(Path.home()), 1) if token.startswith("$HOME") else token
-                argv.append(os.path.expanduser(token) if token.startswith("~/") else token)
-            if len(argv) in (1, 2) and Path(argv[-1]).name == f"{GUARD_HOOK_NAME}.py":
+            argv = [
+                str(Path.home()) + w[5:] if w.startswith("$HOME") else os.path.expanduser(w) if w.startswith("~") else w
+                for w in words
+            ]
+            if Path(argv[-1]).name == f"{GUARD_HOOK_NAME}.py":
                 found.append(argv)
-    return found
+            else:
+                unsupported += 1
+    return found, unsupported
 
 
 def _installation_problems(values) -> list:
     """Field names that are missing or malformed, never their values."""
+    import os
     import re
 
     if not isinstance(values, dict):
         return ["the file is not a JSON object"]
-    problems = [key for key in GUARD_INSTALL_KEYS if not (isinstance(values.get(key), str) and values[key].strip())]
-    repo = values.get("ask_repository")
-    if "ask_repository" not in problems and not re.fullmatch(r"[^/\s]+/[^/\s]+", repo):
-        problems.append("ask_repository")
+    problems = [
+        key
+        for key in GUARD_INSTALL_KEYS
+        if not (isinstance(values.get(key), str) and re.fullmatch(_INSTALL_RULES[key], values[key]))
+    ]
+    for key in ("gh_path", "aec_path"):
+        if key in values and not (isinstance(values[key], str) and os.path.isabs(values[key])):
+            problems.append(key)
     return problems
 
 
@@ -132,11 +152,13 @@ def _check_gh_api_write_guard() -> list:
         fail("user settings is not a regular file")
         return issues
     try:
-        wired = _wired_guard_argv(settings_path)
+        wired, unsupported = _wired_guard_argv(settings_path)
     except (OSError, ValueError, UnicodeDecodeError):
         fail("cannot read user settings as JSON")
         return issues
-    if not wired:
+    if unsupported:
+        fail(f"{unsupported} wired hook(s) use a command form doctor cannot verify (see the docs for the supported form)")
+    if not wired and not unsupported:
         Console.info("Not wired in user settings (optional; see the gh-api-write-guard skill)")
         return []
 

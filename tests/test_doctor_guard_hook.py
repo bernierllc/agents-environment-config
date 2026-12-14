@@ -65,6 +65,28 @@ def test_hook_on_another_matcher_is_not_wiring(home):
     assert _check_gh_api_write_guard() == []
 
 
+def test_matcher_that_is_not_bash_is_not_wiring(home):
+    _wire(home, _stub_hook(home, VERSION_STUB), matcher="^NotBash$")
+    assert _check_gh_api_write_guard() == []
+
+
+def test_matcher_listing_bash_among_others_is_wiring(home, capsys):
+    _wire(home, _stub_hook(home, VERSION_STUB), matcher="Edit|Bash")
+    assert _check_gh_api_write_guard() == []
+    assert "hook version 9.8.7" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "template",
+    ["{py} '$HOME/gh-api-write-guard.py'", "{py} $HOME/gh-api-write-guard.py; true", "{py} \"$HOME/gh-api-write-guard.py\""],
+)
+def test_command_form_doctor_cannot_verify_is_an_issue_not_a_guess(home, template):
+    (home / "gh-api-write-guard.py").write_text(VERSION_STUB)
+    _wire(home, template.format(py=sys.executable))
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "cannot verify" in issues[0]
+
+
 def test_reports_the_version_the_wired_command_prints(home, capsys):
     _wire(home, _stub_hook(home, VERSION_STUB))
     assert _check_gh_api_write_guard() == []
@@ -127,15 +149,19 @@ def test_malformed_settings_is_an_issue(home):
     assert len(issues) == 1 and "cannot read" in issues[0]
 
 
-@pytest.mark.parametrize("payload", ["[]", '"text"', '{"hooks": []}', '{"hooks": {"PreToolUse": [1, "x"]}}'])
+@pytest.mark.parametrize(
+    "payload",
+    ["[]", '"text"', '{"hooks": []}', '{"hooks": 1}', '{"hooks": {"PreToolUse": 1}}', '{"hooks": {"PreToolUse": [1, "x"]}}'],
+)
 def test_wrong_shaped_settings_never_crash_doctor(home, payload):
     (home / ".claude" / "settings.json").write_text(payload)
     assert _check_gh_api_write_guard() == []
 
 
-def test_unparseable_command_is_not_wiring(home):
+def test_unparseable_command_naming_the_script_is_an_issue(home):
     _wire(home, "python3 'unclosed gh-api-write-guard.py")
-    assert _check_gh_api_write_guard() == []
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "cannot verify" in issues[0]
 
 
 def test_settings_that_is_a_fifo_is_not_opened(home):
@@ -163,6 +189,16 @@ def test_installation_values_must_have_the_guards_types_and_shape(home):
     issues = _check_gh_api_write_guard()
     assert len(issues) == 1
     assert "authority_key" in issues[0] and "ask_repository" in issues[0]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{"owner": "my org"}, {"ask_repository": "my-org/my?asks"}, {"doppler_project": "-bad"}, {"authority_key": "a b"}, {"gh_path": "gh"}],
+)
+def test_values_the_guard_would_refuse_are_issues(home, override):
+    _wire(home, _stub_hook(home, VERSION_STUB))
+    _write_install(home, **override)
+    assert len(_check_gh_api_write_guard()) == 1
 
 
 def test_installation_file_that_is_not_an_object_is_an_issue(home):
@@ -193,5 +229,5 @@ def test_shipped_guard_surfaces_stay_generic():
     """Plan item 12: doctor code and the hook docs carry no maintainer, org or cop vocabulary."""
     root = Path(__file__).resolve().parent.parent
     text = (root / "aec/commands/doctor.py").read_text() + (root / "docs/users/hand-installed-user-hooks.md").read_text()
-    banned = r"traffic cop|ack[- ]log|program cop|platform[- ]ops|bernier|nevar|mattbernier"
+    banned = r"traffic cop|ack[- ]log|program cop|platform[- ]ops|bernier|nevar|\bmatt\b"
     assert re.search(banned, text, re.IGNORECASE) is None
