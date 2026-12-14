@@ -164,6 +164,24 @@ def test_unparseable_command_naming_the_script_is_an_issue(home):
     assert len(issues) == 1 and "cannot verify" in issues[0]
 
 
+@pytest.mark.parametrize("separator", ["\n", "\t", "  ", "\r"])
+def test_non_single_space_separator_is_an_issue(home, separator):
+    stub = _stub_hook(home, VERSION_STUB).split(" ")
+    _wire(home, separator.join(stub))
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "cannot verify" in issues[0]
+
+
+def test_disable_all_hooks_is_an_issue(home):
+    _wire(home, _stub_hook(home, VERSION_STUB))
+    path = home / ".claude" / "settings.json"
+    data = json.loads(path.read_text())
+    data["disableAllHooks"] = True
+    path.write_text(json.dumps(data))
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "disableAllHooks" in issues[0]
+
+
 def test_settings_that_is_a_fifo_is_not_opened(home):
     os.mkfifo(home / ".claude" / "settings.json")
     issues = _check_gh_api_write_guard()

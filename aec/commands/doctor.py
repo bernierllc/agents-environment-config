@@ -90,10 +90,11 @@ def _wired_guard_argv(settings_path):
             command = hook.get("command") if isinstance(hook, dict) and hook.get("type") == "command" else None
             if not isinstance(command, str) or f"{GUARD_HOOK_NAME}.py" not in command:
                 continue
-            words = command.split()
-            if len(words) not in (1, 2) or not all(re.fullmatch(_GUARD_TOKEN, w) for w in words):
+            # The whole string, single spaces only: a newline or tab is a shell separator.
+            if not re.fullmatch(rf"(?:{_GUARD_TOKEN} )?{_GUARD_TOKEN}", command):
                 unsupported += 1
                 continue
+            words = command.split(" ")
             argv = [
                 str(Path.home()) + w[5:] if w.startswith("$HOME") else os.path.expanduser(w) if w.startswith("~") else w
                 for w in words
@@ -103,6 +104,13 @@ def _wired_guard_argv(settings_path):
             else:
                 unsupported += 1
     return found, unsupported
+
+
+def _all_hooks_disabled(settings_path) -> bool:
+    import json
+
+    data = json.loads(settings_path.read_text())
+    return isinstance(data, dict) and data.get("disableAllHooks") is True
 
 
 def _installation_problems(values) -> list:
@@ -156,6 +164,8 @@ def _check_gh_api_write_guard() -> list:
     except (OSError, ValueError, UnicodeDecodeError):
         fail("cannot read user settings as JSON")
         return issues
+    if (wired or unsupported) and _all_hooks_disabled(settings_path):
+        fail('user settings set "disableAllHooks": Claude Code runs no hooks, so the guard is not active')
     if unsupported:
         fail(f"{unsupported} wired hook(s) use a command form doctor cannot verify (see the docs for the supported form)")
     if not wired and not unsupported:
