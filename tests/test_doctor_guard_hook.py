@@ -20,6 +20,7 @@ VERSION_STUB = "import sys\nprint('9.8.7' if sys.argv[1:] == ['--version'] else 
 def home(temp_dir, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: temp_dir)
     monkeypatch.setattr(doctor, "_account_home", lambda: temp_dir)
+    monkeypatch.setenv("HOME", str(temp_dir))
     (temp_dir / ".claude").mkdir()
     return temp_dir
 
@@ -98,6 +99,43 @@ def test_relative_path_is_not_verifiable(home, template):
     assert len(issues) == 1 and "cannot verify" in issues[0]
 
 
+def test_unset_home_variable_is_not_verifiable(home, monkeypatch):
+    (home / "gh-api-write-guard.py").write_text(VERSION_STUB)
+    _wire(home, f"{sys.executable} $HOME/gh-api-write-guard.py")
+    monkeypatch.delenv("HOME")
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "cannot verify" in issues[0]
+
+
+@pytest.mark.parametrize("matcher,timeout", [(["Bash"], 10), ("Bash", "10"), ("Bash", True)])
+def test_settings_claude_code_would_reject_is_not_verifiable(home, matcher, timeout):
+    command = _stub_hook(home, VERSION_STUB)
+    hook = {"type": "command", "command": command, "timeout": timeout}
+    settings = {"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [hook]}]}}
+    (home / ".claude" / "settings.json").write_text(json.dumps(settings))
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "cannot verify" in issues[0]
+
+
+def test_numeric_timeout_is_fine(home, capsys):
+    command = _stub_hook(home, VERSION_STUB)
+    settings = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 10}]}]}}
+    (home / ".claude" / "settings.json").write_text(json.dumps(settings))
+    assert _check_gh_api_write_guard() == []
+    assert "hook version 9.8.7" in capsys.readouterr().out
+
+
+def test_deeply_nested_json_never_crashes_doctor(home, monkeypatch):
+    # Older Pythons raise RecursionError on deep nesting; simulate it so every version covers the handler.
+    def too_deep(*args, **kwargs):
+        raise RecursionError
+
+    (home / ".claude" / "settings.json").write_text("{}")
+    monkeypatch.setattr(json, "loads", too_deep)
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "cannot read" in issues[0]
+
+
 def test_async_hook_is_not_verifiable(home):
     command = _stub_hook(home, VERSION_STUB)
     settings = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command, "async": True}]}]}}
@@ -161,6 +199,7 @@ def test_home_variable_with_a_space_in_home_is_not_verifiable(temp_dir, monkeypa
     (spaced / ".claude").mkdir(parents=True)
     monkeypatch.setattr(Path, "home", lambda: spaced)
     monkeypatch.setattr(doctor, "_account_home", lambda: spaced)
+    monkeypatch.setenv("HOME", str(spaced))
     (spaced / "gh-api-write-guard.py").write_text(VERSION_STUB)
     _wire(spaced, f"{sys.executable} $HOME/gh-api-write-guard.py")
     issues = _check_gh_api_write_guard()

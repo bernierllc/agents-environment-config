@@ -91,14 +91,24 @@ def _wired_guard_argv(settings_path):
     entries = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
     found, unsupported = [], 0
     for entry in entries if isinstance(entries, list) else []:
-        if not isinstance(entry, dict) or "Bash" not in str(entry.get("matcher") or "").split("|"):
+        if not isinstance(entry, dict):
+            continue
+        matcher = entry.get("matcher")
+        if isinstance(matcher, str) and "Bash" not in matcher.split("|"):
             continue
         for hook in entry.get("hooks") if isinstance(entry.get("hooks"), list) else []:
             command = hook.get("command") if isinstance(hook, dict) and hook.get("type") == "command" else None
             if not isinstance(command, str) or f"{GUARD_HOOK_NAME}.py" not in command:
                 continue
-            # Only type, command and timeout are known to leave the hook blocking (an `async` option would not).
-            if set(hook) - {"type", "command", "timeout"}:
+            # Only type, command and a numeric timeout are known to leave the hook blocking (an `async`
+            # option would not), and Claude Code rejects a non-string matcher or non-numeric timeout.
+            timeout = hook.get("timeout", 0)
+            if (
+                set(hook) - {"type", "command", "timeout"}
+                or not isinstance(matcher, str)
+                or isinstance(timeout, bool)
+                or not isinstance(timeout, (int, float))
+            ):
                 unsupported += 1
                 continue
             # The whole string, single spaces only: a newline or tab is a shell separator.
@@ -108,11 +118,13 @@ def _wired_guard_argv(settings_path):
             words = command.split(" ")
             # Bash splits and globs an unquoted $HOME; a home path that is not a plain word would run
             # something other than what doctor probes, so such a command is not verifiable.
-            if any(w.startswith("$HOME") for w in words) and not re.fullmatch(r"[A-Za-z0-9_./-]+", str(Path.home())):
+            # Bash reads the HOME variable (not the user database), so an unset HOME is also not verifiable.
+            shell_home = os.environ.get("HOME", "")
+            if any(w.startswith("$HOME") for w in words) and not re.fullmatch(r"[A-Za-z0-9_./-]+", shell_home):
                 unsupported += 1
                 continue
             argv = [
-                str(Path.home()) + w[5:] if w.startswith("$HOME") else os.path.expanduser(w) if w.startswith("~") else w
+                shell_home + w[5:] if w.startswith("$HOME") else os.path.expanduser(w) if w.startswith("~") else w
                 for w in words
             ]
             # A user-wide hook runs from any directory: the script and any path-like interpreter must be absolute.
@@ -183,7 +195,7 @@ def _check_gh_api_write_guard() -> list:
         return issues
     try:
         wired, unsupported, disabled = _wired_guard_argv(settings_path)
-    except (OSError, ValueError, UnicodeDecodeError):
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
         fail("cannot read user settings as JSON")
         return issues
     if (wired or unsupported) and disabled:
@@ -221,7 +233,7 @@ def _check_gh_api_write_guard() -> list:
         return issues
     try:
         problems = _installation_problems(json.loads(install_path.read_text()))
-    except (OSError, ValueError, UnicodeDecodeError):
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
         fail("installation file cannot be read as JSON")
         return issues
     if problems:
