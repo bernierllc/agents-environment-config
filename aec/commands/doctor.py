@@ -37,9 +37,12 @@ GUARD_INSTALL_KEYS = ("doppler_project", "doppler_config", "owner", "ask_reposit
 def _account_home():
     """The account's home directory from the user database, as the guard resolves it (never $HOME)."""
     import os
-    import pwd
     from pathlib import Path
 
+    try:
+        import pwd
+    except ImportError:  # no user database (Windows): the guard cannot run there either, so use Path.home()
+        return Path.home()
     return Path(pwd.getpwuid(os.getuid()).pw_dir)
 
 
@@ -105,6 +108,10 @@ def _wired_guard_argv(settings_path):
                 str(Path.home()) + w[5:] if w.startswith("$HOME") else os.path.expanduser(w) if w.startswith("~") else w
                 for w in words
             ]
+            # A user-wide hook runs from any directory: the script and any path-like interpreter must be absolute.
+            if any("/" in w and not os.path.isabs(w) for w in argv) or not os.path.isabs(argv[-1]):
+                unsupported += 1
+                continue
             if Path(argv[-1]).name == f"{GUARD_HOOK_NAME}.py":
                 found.append(argv)
             else:

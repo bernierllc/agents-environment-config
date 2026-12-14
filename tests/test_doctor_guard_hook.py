@@ -87,6 +87,22 @@ def test_command_form_doctor_cannot_verify_is_an_issue_not_a_guess(home, templat
     assert len(issues) == 1 and "cannot verify" in issues[0]
 
 
+@pytest.mark.parametrize(
+    "template",
+    ["{py} ./gh-api-write-guard.py", "{py} hooks/gh-api-write-guard.py", "gh-api-write-guard.py", "./py {abs}"],
+)
+def test_relative_path_is_not_verifiable(home, template):
+    (home / "gh-api-write-guard.py").write_text(VERSION_STUB)
+    _wire(home, template.format(py=sys.executable, abs=home / "gh-api-write-guard.py"))
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "cannot verify" in issues[0]
+
+
+def test_account_home_without_a_user_database_falls_back(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pwd", None)
+    assert doctor._account_home() == Path.home()
+
+
 def test_reports_the_version_the_wired_command_prints(home, capsys):
     _wire(home, _stub_hook(home, VERSION_STUB))
     assert _check_gh_api_write_guard() == []

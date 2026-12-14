@@ -60,6 +60,8 @@ Doctor also reads `~/.config/gh-api-write-guard/install.json`. No file means the
 
 If your home directory path holds anything but letters, digits, `_`, `.`, `/` and `-` (a space, for example), Bash splits an unquoted `$HOME`, so doctor reports `$HOME` commands as unverifiable; use `~/` or an absolute path instead.
 
+The script path must be absolute (or start with `~/` or `$HOME/`), because a user-wide hook runs from any directory; a relative script path is reported as unverifiable.
+
 Doctor reads the whole command as one string with single spaces only; a newline, tab, quote or any other shell syntax is reported as a form it cannot verify. If the user settings set `"disableAllHooks": true`, doctor reports an issue, because Claude Code then runs no hook.
 
 What doctor does not do: it does not run the one allowed create, does not check the install file's owner or permissions (the guard itself refuses an untrusted file), and does not prove that no other hook or setting overrides the guard. Those stay with the rollout checklist in the skill.
