@@ -75,7 +75,12 @@ def _valid_timeout(value) -> bool:
     """A hook timeout Claude Code accepts: a finite number above zero (never a bool or a string)."""
     import math
 
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value) and value > 0
+    except OverflowError:  # an integer too large for a float
+        return False
 
 
 def _settings_hook_shape_ok(data) -> bool:
@@ -93,7 +98,7 @@ def _settings_hook_shape_ok(data) -> bool:
         return False
     for entries in hooks.values():
         if not isinstance(entries, list):
-            return False
+            continue  # Claude Code skips an unknown event; a non-list value of a known one is not checked here
         for entry in entries:
             if not isinstance(entry, dict) or not isinstance(entry.get("matcher", ""), str):
                 return False
@@ -105,6 +110,8 @@ def _settings_hook_shape_ok(data) -> bool:
                 if hook["type"] == "command" and not isinstance(hook.get("command"), str):
                     return False
                 if "timeout" in hook and not _valid_timeout(hook["timeout"]):
+                    return False
+                if "async" in hook and not isinstance(hook["async"], bool):
                     return False
     return True
 

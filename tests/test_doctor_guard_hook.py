@@ -417,3 +417,30 @@ def test_inaccessible_install_directory_is_an_issue_not_a_crash(home):
     finally:
         config.chmod(0o700)
     assert len(issues) == 1 and "cannot be accessed" in issues[0]
+
+
+def _guard_with_sibling(home, sibling_entry=None, hooks_extra=None):
+    command = _stub_hook(home, VERSION_STUB)
+    guard = {"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 10}]}
+    settings = {"hooks": {"PreToolUse": [guard] + ([sibling_entry] if sibling_entry else [])}}
+    settings["hooks"].update(hooks_extra or {})
+    (home / ".claude" / "settings.json").write_text(json.dumps(settings))
+
+
+def test_huge_integer_timeout_never_crashes_doctor(home):
+    command = _stub_hook(home, VERSION_STUB)
+    raw = '{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":%s,"timeout":1%s}]}]}}'
+    (home / ".claude" / "settings.json").write_text(raw % (json.dumps(command), "0" * 309))
+    issues = _check_gh_api_write_guard()
+    assert any("cannot verify" in i for i in issues)
+
+
+def test_non_boolean_async_in_a_sibling_unloads_the_guard(home):
+    _guard_with_sibling(home, {"matcher": "Read", "hooks": [{"type": "command", "command": "/bin/true", "async": "true"}]})
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "rejects" in issues[0]
+
+
+def test_unknown_event_is_skipped_by_claude_code_so_not_an_issue(home):
+    _guard_with_sibling(home, hooks_extra={"MadeUpEvent": 42})
+    assert _check_gh_api_write_guard() == []
