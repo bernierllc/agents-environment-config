@@ -66,7 +66,7 @@ _INSTALL_RULES = {
 
 
 def _wired_guard_argv(settings_path):
-    """-> (argv list per supported wiring, count of unsupported wirings).
+    """-> (argv list per supported wiring, count of unsupported wirings, disableAllHooks is true).
 
     Only a `command` hook whose matcher lists `Bash` counts. The command must be the script
     alone or an interpreter plus the script, as plain path words, with the script named
@@ -80,6 +80,7 @@ def _wired_guard_argv(settings_path):
     from pathlib import Path
 
     data = json.loads(settings_path.read_text())
+    disabled = isinstance(data, dict) and data.get("disableAllHooks") is True
     hooks = data.get("hooks") if isinstance(data, dict) else None
     entries = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
     found, unsupported = [], 0
@@ -95,6 +96,11 @@ def _wired_guard_argv(settings_path):
                 unsupported += 1
                 continue
             words = command.split(" ")
+            # Bash splits and globs an unquoted $HOME; a home path that is not a plain word would run
+            # something other than what doctor probes, so such a command is not verifiable.
+            if any(w.startswith("$HOME") for w in words) and not re.fullmatch(r"[A-Za-z0-9_./-]+", str(Path.home())):
+                unsupported += 1
+                continue
             argv = [
                 str(Path.home()) + w[5:] if w.startswith("$HOME") else os.path.expanduser(w) if w.startswith("~") else w
                 for w in words
@@ -103,14 +109,7 @@ def _wired_guard_argv(settings_path):
                 found.append(argv)
             else:
                 unsupported += 1
-    return found, unsupported
-
-
-def _all_hooks_disabled(settings_path) -> bool:
-    import json
-
-    data = json.loads(settings_path.read_text())
-    return isinstance(data, dict) and data.get("disableAllHooks") is True
+    return found, unsupported, disabled
 
 
 def _installation_problems(values) -> list:
@@ -160,11 +159,11 @@ def _check_gh_api_write_guard() -> list:
         fail("user settings is not a regular file")
         return issues
     try:
-        wired, unsupported = _wired_guard_argv(settings_path)
+        wired, unsupported, disabled = _wired_guard_argv(settings_path)
     except (OSError, ValueError, UnicodeDecodeError):
         fail("cannot read user settings as JSON")
         return issues
-    if (wired or unsupported) and _all_hooks_disabled(settings_path):
+    if (wired or unsupported) and disabled:
         fail('user settings set "disableAllHooks": Claude Code runs no hooks, so the guard is not active')
     if unsupported:
         fail(f"{unsupported} wired hook(s) use a command form doctor cannot verify (see the docs for the supported form)")

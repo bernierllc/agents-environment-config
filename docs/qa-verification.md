@@ -59,6 +59,12 @@ relevant subsystems before merging.
 4. Set the value to a string (`"my-server"`) instead of a list; `aec doctor` reports that it must be a list and exits 1.
 5. Remove the setting; `aec doctor` reports "None required" and passes.
 
+### gh-api-write-guard hook (hand-wired)
+1. With no `gh-api-write-guard.py` entry in `~/.claude/settings.json`, run `aec doctor`; the "gh-api-write-guard hook" section prints an info line and no issue.
+2. Wire the hook by hand as in `docs/users/hand-installed-user-hooks.md`; `aec doctor` prints the version the script reports for `--version`.
+3. Change the command to a quoted or multi-line form; `aec doctor` reports a form it cannot verify. Set `"disableAllHooks": true`; it reports an issue.
+4. Create `~/.config/gh-api-write-guard/install.json` with a malformed value; `aec doctor` names the field, never the value.
+
 ## Hook scripts run without their exec bit (#67)
 
 1. In a git repo, install a skill whose `hooks.json` targets `git` (e.g. `pre_commit`) and whose script is committed at `100644` (`git ls-files -s <script>`).

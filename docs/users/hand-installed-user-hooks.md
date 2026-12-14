@@ -58,6 +58,8 @@ Doctor runs that command with `--version` (no shell, 10 second limit) and prints
 
 Doctor also reads `~/.config/gh-api-write-guard/install.json`. No file means the one allowed ruleset create is off (not an issue). A file that is not a regular file, cannot be read, or has a missing or malformed `doppler_project`, `doppler_config`, `owner`, `ask_repository` (an `owner/repo` pair) or `authority_key` (a string) is an issue; doctor names the fields, never their values. The home directory comes from the user database, as the guard resolves it, not from `$HOME`.
 
+If your home directory path holds anything but letters, digits, `_`, `.`, `/` and `-` (a space, for example), Bash splits an unquoted `$HOME`, so doctor reports `$HOME` commands as unverifiable; use `~/` or an absolute path instead.
+
 Doctor reads the whole command as one string with single spaces only; a newline, tab, quote or any other shell syntax is reported as a form it cannot verify. If the user settings set `"disableAllHooks": true`, doctor reports an issue, because Claude Code then runs no hook.
 
 What doctor does not do: it does not run the one allowed create, does not check the install file's owner or permissions (the guard itself refuses an untrusted file), and does not prove that no other hook or setting overrides the guard. Those stay with the rollout checklist in the skill.

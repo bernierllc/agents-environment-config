@@ -100,6 +100,34 @@ def test_home_variable_in_the_command_is_expanded(home, capsys):
     assert "hook version 9.8.7" in capsys.readouterr().out
 
 
+def test_home_variable_with_a_space_in_home_is_not_verifiable(temp_dir, monkeypatch):
+    spaced = temp_dir / "my home"
+    (spaced / ".claude").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: spaced)
+    monkeypatch.setattr(doctor, "_account_home", lambda: spaced)
+    (spaced / "gh-api-write-guard.py").write_text(VERSION_STUB)
+    _wire(spaced, f"{sys.executable} $HOME/gh-api-write-guard.py")
+    issues = _check_gh_api_write_guard()
+    assert len(issues) == 1 and "cannot verify" in issues[0]
+
+
+def test_settings_removed_after_the_first_read_does_not_crash(home, monkeypatch):
+    _wire(home, _stub_hook(home, VERSION_STUB))
+    real = Path.read_text
+    calls = []
+
+    def read_once(self, *a, **k):
+        if self.name == "settings.json":
+            calls.append(1)
+            if len(calls) > 1:
+                raise FileNotFoundError
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", read_once)
+    assert _check_gh_api_write_guard() == []
+    assert len(calls) == 1
+
+
 def test_wired_command_that_fails_is_an_issue(home):
     _wire(home, _stub_hook(home, "import sys\nsys.exit(3)\n"))
     issues = _check_gh_api_write_guard()
