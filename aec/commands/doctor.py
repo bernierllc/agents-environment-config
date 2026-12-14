@@ -34,18 +34,73 @@ GUARD_HOOK_NAME = "gh-api-write-guard"
 GUARD_INSTALL_KEYS = ("doppler_project", "doppler_config", "owner", "ask_repository", "authority_key")
 
 
-def _wired_guard_commands(settings_path) -> list:
-    """Commands in user settings PreToolUse hooks that name the gh-api-write-guard hook."""
+def _account_home():
+    """The account's home directory from the user database, as the guard resolves it (never $HOME)."""
+    import os
+    import pwd
+    from pathlib import Path
+
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _is_regular_file(path) -> bool:
+    """True for a regular file; a FIFO or device would block a read, so it is never opened."""
+    import stat
+
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError:
+        return False
+
+
+def _wired_guard_argv(settings_path) -> list:
+    """argv of each Bash PreToolUse hook that runs the installed guard script directly.
+
+    Supported forms: `<script>` or `<python> <script>`, where the script's file name is
+    gh-api-write-guard.py and a leading `~` or `$HOME` is the user's home. Anything else is
+    not treated as the guard's wiring.
+    """
     import json
+    import os
+    import shlex
+    from pathlib import Path
 
     data = json.loads(settings_path.read_text())
-    commands = []
-    for entry in (data.get("hooks") or {}).get("PreToolUse") or []:
+    entries = ((data.get("hooks") or {}).get("PreToolUse") or []) if isinstance(data, dict) else []
+    found = []
+    for entry in entries:
+        if not isinstance(entry, dict) or "Bash" not in str(entry.get("matcher") or ""):
+            continue
         for hook in entry.get("hooks") or []:
+            if not isinstance(hook, dict) or hook.get("type") != "command":
+                continue
             command = hook.get("command")
-            if isinstance(command, str) and GUARD_HOOK_NAME in command:
-                commands.append(command)
-    return commands
+            if not isinstance(command, str):
+                continue
+            try:
+                tokens = shlex.split(command)
+            except ValueError:
+                continue
+            argv = []
+            for token in tokens:
+                token = token.replace("$HOME", str(Path.home()), 1) if token.startswith("$HOME") else token
+                argv.append(os.path.expanduser(token) if token.startswith("~/") else token)
+            if len(argv) in (1, 2) and Path(argv[-1]).name == f"{GUARD_HOOK_NAME}.py":
+                found.append(argv)
+    return found
+
+
+def _installation_problems(values) -> list:
+    """Field names that are missing or malformed, never their values."""
+    import re
+
+    if not isinstance(values, dict):
+        return ["the file is not a JSON object"]
+    problems = [key for key in GUARD_INSTALL_KEYS if not (isinstance(values.get(key), str) and values[key].strip())]
+    repo = values.get("ask_repository")
+    if "ask_repository" not in problems and not re.fullmatch(r"[^/\s]+/[^/\s]+", repo):
+        problems.append("ask_repository")
+    return problems
 
 
 def _check_gh_api_write_guard() -> list:
@@ -53,10 +108,11 @@ def _check_gh_api_write_guard() -> list:
 
     The version is what the executable the user settings call prints for --version,
     never a manifest or a skill directory. Nothing is reported when no settings entry
-    names the hook (the hook is opt-in).
+    wires the hook (the hook is opt-in). Messages are fixed text: a command line or the
+    child's output is never echoed, only a validated version string.
     """
     import json
-    import shlex
+    import re
     import subprocess
     from pathlib import Path
 
@@ -65,51 +121,57 @@ def _check_gh_api_write_guard() -> list:
     if not settings_path.exists():
         Console.info("No user settings file; hook not wired")
         return []
-    try:
-        commands = _wired_guard_commands(settings_path)
-    except (OSError, ValueError) as exc:
-        message = f"gh-api-write-guard: cannot read {settings_path}: {exc}"
+    issues = []
+
+    def fail(message: str) -> None:
+        message = f"gh-api-write-guard: {message}"
         Console.error(message)
-        return [message]
-    if not commands:
+        issues.append(message)
+
+    if not _is_regular_file(settings_path):
+        fail("user settings is not a regular file")
+        return issues
+    try:
+        wired = _wired_guard_argv(settings_path)
+    except (OSError, ValueError, UnicodeDecodeError):
+        fail("cannot read user settings as JSON")
+        return issues
+    if not wired:
         Console.info("Not wired in user settings (optional; see the gh-api-write-guard skill)")
         return []
 
-    issues = []
-    for command in commands:
-        argv = [str(Path(part).expanduser()) if part.startswith("~") else part for part in shlex.split(command)]
+    for number, argv in enumerate(wired, 1):
+        label = f"wired hook {number}"
         try:
             result = subprocess.run(
-                argv + ["--version"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL
+                argv + ["--version"], capture_output=True, timeout=10, stdin=subprocess.DEVNULL
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            message = f"gh-api-write-guard: wired command cannot run ({exc}): {command}"
-            Console.error(message)
-            issues.append(message)
+        except subprocess.TimeoutExpired:
+            fail(f"{label} timed out reporting its version")
             continue
-        version = result.stdout.strip()
-        if result.returncode != 0 or not version:
-            message = f"gh-api-write-guard: wired command did not report a version (exit {result.returncode}): {command}"
-            Console.error(message)
-            issues.append(message)
+        except OSError:
+            fail(f"{label} cannot run")
+            continue
+        version = result.stdout.decode("utf-8", "replace").strip()
+        if result.returncode != 0 or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            fail(f"{label} did not report a version")
         else:
-            Console.success(f"hook version {version} ({command})")
+            Console.success(f"hook version {version} ({label})")
 
-    install_path = Path.home() / ".config" / GUARD_HOOK_NAME / "install.json"
-    if not install_path.exists():
+    install_path = _account_home() / ".config" / GUARD_HOOK_NAME / "install.json"
+    if not install_path.exists() and not install_path.is_symlink():
         Console.info("No installation file: the one allowed ruleset create is off")
         return issues
+    if not _is_regular_file(install_path):
+        fail("installation file is not a regular file or cannot be accessed")
+        return issues
     try:
-        values = json.loads(install_path.read_text())
-        missing = [key for key in GUARD_INSTALL_KEYS if not (isinstance(values, dict) and values.get(key))]
-    except (OSError, ValueError) as exc:
-        message = f"gh-api-write-guard: unreadable installation file {install_path}: {exc}"
-        Console.error(message)
-        return issues + [message]
-    if missing:
-        message = f"gh-api-write-guard: installation file lacks {', '.join(missing)}"
-        Console.error(message)
-        issues.append(message)
+        problems = _installation_problems(json.loads(install_path.read_text()))
+    except (OSError, ValueError, UnicodeDecodeError):
+        fail("installation file cannot be read as JSON")
+        return issues
+    if problems:
+        fail(f"installation file has missing or malformed: {', '.join(problems)}")
     else:
         Console.success("Installation file has all five values")
     return issues

@@ -2,7 +2,7 @@
 
 AEC does not yet install hooks into your user-level `~/.claude/settings.json`; it installs them per repo (see [Lint hooks](lint-hooks.md)). Until user-scope hooks ship (tracked in [`plans/2026-12-07-hook-install-crash-recovery.md`](../../plans/2026-12-07-hook-install-crash-recovery.md)), a hook that must fire outside any repo is installed by hand. This page is that interim. It ends when user-scope hooks ship.
 
-AEC does not track, verify or repair a hook installed this way. Repeat the steps on every machine, and keep the script in a repository you control so a new machine does not lose it.
+AEC does not track or repair a hook installed this way. `aec doctor` verifies one hook by name, the `gh-api-write-guard` hook (see below). Repeat the steps on every machine, and keep the script in a repository you control so a new machine does not lose it.
 
 ## Steps
 
@@ -39,9 +39,24 @@ AEC does not track, verify or repair a hook installed this way. Repeat the steps
 
 `aec doctor` has a "gh-api-write-guard hook" section for the hook of that name (from the skills repo). It is opt-in: with no entry naming the hook in `~/.claude/settings.json`, doctor only prints an info line.
 
-When an entry exists, doctor runs the exact command that entry calls with `--version` (no shell, 10 second limit) and prints the version it reports. A command that cannot run, times out, exits nonzero or prints nothing is an issue. A manifest or a skill directory is not evidence, because the version that counts is the one the hand-wired executable reports.
+Doctor treats an entry as the guard's wiring only when it is a `command` hook under a `Bash` matcher and the command is the script alone or an interpreter plus the script, with the script named `gh-api-write-guard.py`. A leading `~/` or `$HOME` is the home directory. For example:
 
-Doctor also reads `~/.config/gh-api-write-guard/install.json`. No file means the one allowed ruleset create is off (not an issue). A file that is unreadable or missing any of `doppler_project`, `doppler_config`, `owner`, `ask_repository` or `authority_key` is an issue.
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "python3 $HOME/.claude/hooks/gh-api-write-guard.py", "timeout": 10 }]
+      }
+    ]
+  }
+}
+```
+
+Doctor runs that command with `--version` (no shell, 10 second limit) and prints the version it reports. A command that cannot run, times out, exits nonzero or prints anything but a `major.minor.patch` version is an issue. Doctor never prints the command line or the hook's output. A manifest or a skill directory is not evidence, because the version that counts is the one the hand-wired executable reports.
+
+Doctor also reads `~/.config/gh-api-write-guard/install.json`. No file means the one allowed ruleset create is off (not an issue). A file that is not a regular file, cannot be read, or has a missing or malformed `doppler_project`, `doppler_config`, `owner`, `ask_repository` (an `owner/repo` pair) or `authority_key` (a string) is an issue; doctor names the fields, never their values. The home directory comes from the user database, as the guard resolves it, not from `$HOME`.
 
 ## Remove
 
