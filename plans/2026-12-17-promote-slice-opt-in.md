@@ -1,0 +1,35 @@
+---
+status: approved
+owner: agents-environment-config maintainers
+---
+
+# Make `promote/*` slice admission an explicit per-repo opt-in, default off
+
+## Root cause
+
+`scripts/check-main-source.sh` admitted any `promote/YYYY-MM-DD-N` head whose trusted replay held and whose main ruleset
+had strict required checks. Every repo vendoring the guard therefore got slice admission without choosing it. A slice
+is a second path into `main` besides `staging`, so it should exist only where a repo has decided to accept it
+(Codex P1 on a consumer's promotion-cadence PR; Program Cop request `work:promotion-cadence`).
+
+## Fix
+
+- `.github/promotion-guard.json`, key `allow_promote_slices` (boolean), read from the trusted checkout (the workflow
+  checks out the base's `github.sha`, never the PR head). Same file and trust model as the extra-protected-checks
+  opt-in.
+- Missing file or missing key: off. Unreadable, not an object, duplicate keys or a non-boolean value: reject, fail
+  closed. `staging` needs no file.
+- This repo ships the file with `false`, so its behaviour is unchanged.
+- The `check-main-source.sh` pin in `main-via-staging.yml` moves with the script. The file sits outside the byte-pinned
+  set because it is repo-owned.
+
+## Affected surfaces
+
+- `scripts/check-main-source.sh`, its sha256 pin in `.github/workflows/main-via-staging.yml`.
+- `tests/test_check_main_source.py` (default-off contract test, missing, malformed, on), plus the slice tests that now
+  declare the opt-in (`test_replay_promote_slice.py`, `test_check_slice_provenance.py`).
+- Consumers that rely on slices today lose slice admission on re-vendor until they commit the file with `true`.
+
+## Done when
+
+The PR is merged to `staging`, consumers can pin the new script hash, and the default-off contract test passes.
