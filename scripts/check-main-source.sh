@@ -42,6 +42,31 @@ esac
 # generator, equal to the head's tree. Every other outcome, and every error, rejects. HEAD_SHA and BASE_SHA are the
 # event's immutable SHAs (main-via-staging.yml passes them); the replay checks them itself.
 if [[ "$HEAD_REF" =~ ^promote/[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]+$ ]]; then
+  # Slice admission is a per-repo opt-in, default off: .github/promotion-guard.json {"allow_promote_slices": true},
+  # read from the trusted checkout (the workflow checks out the base's github.sha, never the PR head; cwd is its root).
+  # A missing file means off; an unreadable, malformed or non-boolean one fails closed.
+  rc=0
+  python3 -I -c 'import json, sys
+def obj(kv):
+    if len({k for k, _ in kv}) != len(kv): raise ValueError("duplicate key")
+    return dict(kv)
+def bad(c): raise ValueError(c)
+try:
+    raw = open(sys.argv[1], "rb").read()
+except FileNotFoundError:
+    sys.exit(10)
+cfg = json.loads(raw.decode("utf-8"), object_pairs_hook=obj, parse_constant=bad)
+v = cfg.get("allow_promote_slices", False) if isinstance(cfg, dict) else bad("not an object")
+if not isinstance(v, bool): bad("allow_promote_slices must be true or false")
+sys.exit(0 if v else 10)' .github/promotion-guard.json || rc=$?
+  if [ "$rc" -eq 10 ]; then
+    echo "::error::promote slice '$HEAD_REF' rejected: this repo has not opted in to promote slices."
+    echo "Promote 'staging' -> main, or set {\"allow_promote_slices\": true} in .github/promotion-guard.json on the default branch."
+    exit 1
+  elif [ "$rc" -ne 0 ]; then
+    echo "::error::promote slice '$HEAD_REF' rejected: .github/promotion-guard.json is unreadable or malformed, failing closed."
+    exit 1
+  fi
   if ! python3 -I "$(dirname "${BASH_SOURCE[0]}")/replay-promote-slice.py"; then
     echo "::error::promote slice '$HEAD_REF' rejected: its trusted replay does not hold (reason above)."
     echo "Rebuild the slice from its staging cut merged with the current main, or promote 'staging' -> main."

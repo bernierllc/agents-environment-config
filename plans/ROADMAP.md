@@ -39,6 +39,9 @@ unit of impact lives — not a contract.
   entries by shell grammar, never by look-alike text. Carries the six open findings from #243's review verbatim as
   its acceptance list; the implementation is on branch `feat/user-scope-hooks` at `ca71803c`. Split out of #243
   (Program Cop ruling #218). Approved, owner: agents-environment-config maintainers.
+- [Promote slice opt-in](2026-12-17-promote-slice-opt-in.md): `check-main-source.sh` admitted `promote/*` slices in every
+  repo that vendored it. Admission becomes a per-repo opt-in (`.github/promotion-guard.json`, `allow_promote_slices`),
+  default off, read from the trusted checkout, with a default-off contract test. Approved, owner: agents-environment-config maintainers.
 - [Extra protected checks opt-in](2026-12-05-extra-protected-checks-opt-in.md): the canonical `main-via-staging.yml`
   cannot carry a repo's `EXTRA_PROTECTED_CHECKS`, so consumers hand-edit their copies and a re-vendor would silently
   drop it. The opt-in moves to a repo-owned file the detector step reads, with tests, then consumers return to a
