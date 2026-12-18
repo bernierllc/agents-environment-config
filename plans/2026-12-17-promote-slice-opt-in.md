@@ -15,12 +15,13 @@ is a second path into `main` besides `staging`, so it should exist only where a 
 ## Fix
 
 - `.github/promotion-guard.json`, key `allow_promote_slices` (boolean), read from the trusted checkout (the workflow
-  checks out the base's `github.sha`, never the PR head). Same file and trust model as the extra-protected-checks
+  checks out `github.sha`, the default branch's tip under `pull_request_target`, never the PR head). Same file and trust model as the extra-protected-checks
   opt-in.
 - Missing file or missing key: off. Unreadable, not an object, duplicate keys or a non-boolean value: reject, fail
   closed. `staging` needs no file.
 - A symlink or other non-regular file at that path fails closed; only an absent path means off.
-- The file is read from the PR's base (`main`), not the PR head. A change to it lands on `main`, and main's strict
+- The file is read from the repository's default branch tip (`main` here), not the PR head and not necessarily the PR's
+  base. A repo whose default branch is not `main` reads it from that branch. A change to it lands on `main`, and main's strict
   up-to-date rule then forces every open slice to be rebuilt and re-evaluated, so no earlier green decision outlives it.
   This assumes `main` advances by a merge commit (the protected promotion path). A repo that lets `main` fast-forward to a
   commit already carrying the opt-out can keep an earlier green slice up to date, because the freshness check keys on

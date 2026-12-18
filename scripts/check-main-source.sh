@@ -66,7 +66,7 @@ if not isinstance(v, bool): bad("allow_promote_slices must be true or false")
 sys.exit(0 if v else 10)' .github/promotion-guard.json || rc=$?
   if [ "$rc" -eq 10 ]; then
     echo "::error::promote slice '$HEAD_REF' rejected: this repo has not opted in to promote slices."
-    echo "Promote 'staging' -> main, or set {\"allow_promote_slices\": true} in .github/promotion-guard.json on main (the PR's base)."
+    echo "Promote 'staging' -> main, or set {\"allow_promote_slices\": true} in .github/promotion-guard.json on the default branch."
     exit 1
   elif [ "$rc" -ne 0 ]; then
     echo "::error::promote slice '$HEAD_REF' rejected: .github/promotion-guard.json is unreadable or malformed, failing closed."

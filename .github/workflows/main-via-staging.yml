@@ -4,8 +4,8 @@
 # Uses pull_request_target so GitHub loads this workflow from the repository's
 # DEFAULT branch (main, or staging in a repo whose default is staging), never from
 # the PR head. The validator scripts come from the explicit checkout below, pinned to
-# github.sha: under pull_request_target that is the last commit of the PR's BASE branch (main here) GitHub loaded
-# this file from, so the workflow and the scripts it runs are one immutable revision
+# github.sha: under pull_request_target that is the last commit of the repository's DEFAULT branch (main in
+# this repo; the PR's base branch only if it is the default) GitHub loaded this file from, so the workflow and the scripts it runs are one immutable revision
 # (a moving branch name could advance between loading and checkout). (The PR's base
 # sha would be main, which in a staging-default repo can still carry the previous
 # detector while this file is already new: the first promotion carrying both is then
@@ -157,7 +157,7 @@ jobs:
             fi
           done <<'PINS'
           291e639cd7cf78d3c8f573e304f6728ae71fa20d87d17eb77d2f3453d3f53b41  scripts/check-forged-gate-names.py
-          a9244b1699a5917e75b1da4de7b4eb6538a9c079deddf87e63784eddd047e123  scripts/check-main-source.sh
+          e6509d0cc51eda8a94f20be1839f67331f57e0e0f984274e0a0d5dc97249cb8b  scripts/check-main-source.sh
           37d0d031fb0742b7d1d23e418ec4f75d235fbe3d13a198b7d0d2eea7edb39659  scripts/check-slice-provenance.sh
           581e905e253299b7cd2aea781a53e149e88156d9e59e6976c30035472389a32b  scripts/replay-promote-slice.py
           PINS
