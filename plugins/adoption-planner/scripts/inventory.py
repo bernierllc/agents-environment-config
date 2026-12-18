@@ -9,6 +9,8 @@ must not exist yet. The catalog is a JSON list of {"capability": str, "service":
 "status": str}; without one every capability row is `gap`. Signals are file-name and
 dependency heuristics: they find candidates, the agent reads the code to confirm.
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -90,40 +92,70 @@ def _cells(line: str) -> list:
     return [c.strip() for c in line.strip().strip("|").split("|")]
 
 
+def load_catalog(path: str) -> list:
+    rows = json.loads(Path(path).read_text())
+    for i, r in enumerate(rows):
+        if not isinstance(r, dict) or not all(isinstance(r.get(k), str) and r[k] for k in ("capability", "service", "status")):
+            raise SystemExit(f"catalog entry {i} needs non-empty capability, service and status strings")
+    return rows
+
+
 def check(plan: Path, catalog: list | None = None) -> list:
-    """The capability map must exist, use the HEADER columns, and every row must name `gap`
-    or a service. With a catalog, a named service must be one of its services."""
-    known = {r["service"] for r in catalog} if catalog is not None else None
-    errors, header, rows, in_map = [], None, 0, False
+    """The capability map must be a real table (fenced examples do not count) with the HEADER
+    columns and a delimiter row. Every row names `gap` or a service. With a catalog, a named
+    service and status must equal the catalog's first entry for that capability, and a `gap`
+    row must be for a capability the catalog does not cover."""
+    first = {}
+    for r in catalog or []:
+        first.setdefault(r["capability"], r)
+    errors, header, rows, in_map, fenced, delim = [], None, 0, False, False, False
     for n, raw in enumerate(plan.read_text().splitlines(), 1):
         line = raw.strip()
+        if line.startswith("```") or line.startswith("~~~"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
         if line.startswith("## "):
             in_map = line == "## Capability map"
             continue
-        if not (in_map and line.startswith("|")) or re.fullmatch(r"\|[-: |]+\|", line):
+        if not (in_map and line.startswith("|")):
             continue
         cells = _cells(line)
         if header is None:
             header = [c.lower() for c in cells]
             if header != HEADER:
-                errors.append(f"line {n}: capability map columns must be {HEADER}")
-                return errors
+                return errors + [f"line {n}: capability map columns must be {HEADER}"]
+            continue
+        if not delim:
+            if not re.fullmatch(r"\|[-: |]+\|", line):
+                return errors + [f"line {n}: capability map header needs a delimiter row"]
+            delim = True
             continue
         rows += 1
-        service = cells[2] if len(cells) == len(HEADER) else ""
-        if not service:
+        if len(cells) != len(HEADER) or not cells[2]:
             errors.append(f"line {n}: row names no catalog service and does not say gap")
-        elif known is not None and service != "gap" and service not in known:
-            errors.append(f"line {n}: service '{service}' is not in the catalog")
-    if header is None or rows == 0:
+            continue
+        cap, service, status = cells[0], cells[2], cells[3]
+        if catalog is None:
+            continue
+        want = first.get(cap)
+        if want is None:
+            if (service, status) != ("gap", "gap"):
+                errors.append(f"line {n}: '{cap}' is not in the catalog, so the row must be gap")
+        elif (service, status) != (want["service"], want["status"]):
+            errors.append(f"line {n}: '{cap}' must cite {want['service']} ({want['status']}) from the catalog")
+    if header is None or not delim or rows == 0:
         errors.append("no capability map rows found")
     return errors
 
 
 def _safe_out(repo: Path, out: Path) -> Path:
+    """Reject --out when it, or any parent of it, is the repo on disk (samefile: case-insensitive volumes)."""
     target = out.resolve()
-    if target == repo.resolve() or repo.resolve() in target.parents:
-        raise SystemExit(f"--out {out} is inside the target repo; write the plan elsewhere")
+    for q in (target, *target.parents):
+        if q.exists() and os.path.samefile(q, repo):
+            raise SystemExit(f"--out {out} is inside the target repo; write the plan elsewhere")
     return target
 
 
@@ -134,7 +166,7 @@ def main(argv=None) -> int:
     ap.add_argument("--out")
     ap.add_argument("--check")
     a = ap.parse_args(argv)
-    catalog = json.loads(Path(a.catalog).read_text()) if a.catalog else None
+    catalog = load_catalog(a.catalog) if a.catalog else None
     if a.check:
         errs = check(Path(a.check), catalog)
         print("\n".join(errs) or "ok")

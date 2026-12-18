@@ -38,9 +38,8 @@ def test_catalog_row_is_cited(tmp_path):
 
 
 def test_check_fails_on_row_without_service(tmp_path):
-    bad = tmp_path / "bad.md"
-    bad.write_text("## Capability map\n\n| Capability | Evidence | Catalog service | Status | Seam |\n|---|---|---|---|---|\n| auth | a.ts |  | x | y |\n")
-    assert inventory.check(bad)
+    errs = inventory.check(_plan(tmp_path, "| auth | a.ts |  | x | y |"))
+    assert errs and "names no catalog service" in errs[0]
 
 
 def test_detects_exact_capabilities(tmp_path):
@@ -98,13 +97,58 @@ def test_check_rejects_invented_service_blank_indented_and_missing_map(tmp_path)
     catalog = [{"capability": "email", "service": "mail-service", "status": "staging"}]
     assert inventory.check(_plan(tmp_path, "| email | a | made-up | x | y |"), catalog)
     assert inventory.check(_plan(tmp_path, "  | email | a |  | x | y |"))
-    assert inventory.check(_plan(tmp_path, "| email | a | mail-service | x | y |"), catalog) == []
+    assert inventory.check(_plan(tmp_path, "| email | a | mail-service | staging | y |"), catalog) == []
     assert inventory.check(_plan(tmp_path, "| email | a | gap | gap | y |"), catalog) == []
-    wrong_order = "| Capability | Current | Service | Status | Seam |"
-    assert inventory.check(_plan(tmp_path, "| email | a | x | y | z |", wrong_order))
     none = tmp_path / "none.md"
     none.write_text("# plan\n")
     assert inventory.check(none)
+
+
+def test_check_rejects_swapped_columns_with_valid_names(tmp_path):
+    swapped = "| Capability | Catalog service | Evidence in repo | Status | Seam |"
+    errs = inventory.check(_plan(tmp_path, "| email | mail-service | a | staging | y |", swapped))
+    assert errs and "columns must be" in errs[0]
+
+
+def test_check_rejects_wrong_status_and_uncovered_capability(tmp_path):
+    catalog = [{"capability": "email", "service": "mail-service", "status": "staging"}]
+    assert inventory.check(_plan(tmp_path, "| email | a | mail-service | prod | y |"), catalog)
+    assert inventory.check(_plan(tmp_path, "| payments | a | mail-service | staging | y |"), catalog)
+    assert inventory.check(_plan(tmp_path, "| payments | a | gap | gap | y |"), catalog) == []
+
+
+def test_check_ignores_fenced_map_and_requires_delimiter(tmp_path):
+    fenced = tmp_path / "f.md"
+    fenced.write_text("## Capability map\n\n```\n| Capability | Evidence in repo | Catalog service | Status | Seam |\n|---|---|---|---|---|\n| email | a | gap | gap | y |\n```\n")
+    assert inventory.check(fenced)
+    nodelim = tmp_path / "n.md"
+    nodelim.write_text("## Capability map\n\n| Capability | Evidence in repo | Catalog service | Status | Seam |\n| email | a | gap | gap | y |\n")
+    assert inventory.check(nodelim)
+
+
+def test_bad_catalog_entry_exits_with_message(tmp_path):
+    cat = tmp_path / "c.json"
+    cat.write_text('[{"capability": "email"}]')
+    try:
+        inventory.load_catalog(str(cat))
+        raise AssertionError("expected SystemExit")
+    except SystemExit as e:
+        assert "catalog entry 0" in str(e)
+
+
+def test_out_containment_uses_samefile_on_parents(tmp_path):
+    repo = _tiny_repo(tmp_path)
+    try:
+        inventory._safe_out(repo, repo / "sub" / "plan.md")
+        raise AssertionError("expected SystemExit")
+    except SystemExit:
+        pass
+    assert inventory._safe_out(repo, tmp_path / "plan.md") == (tmp_path / "plan.md").resolve()
+
+
+def test_script_imports_on_python39_syntax():
+    src = (PLUGIN / "scripts" / "inventory.py").read_text()
+    assert "from __future__ import annotations" in src.split('"""')[2]
 
 
 def test_plugin_is_wired_into_marketplace():
