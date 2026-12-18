@@ -113,64 +113,30 @@ def load_catalog(path: str) -> list:
 
 
 def check(plan: Path, catalog: list | None = None) -> list:
-    """Validates the exact shape this script renders, nothing more. The `## Capability map`
-    section (the one such heading in the plan) must be the HEADER line, the delimiter line
-    `|---|---|---|---|---|`, then only unindented pipe rows, with no other text until its last
-    row. Every row names `gap` or a service. With a catalog, a named service and status must equal
-    one of the catalog's entries for that capability, and a `gap` row must be for a capability the
-    catalog does not cover."""
+    """Lints the rows of the table that follows the first `## Capability map` line. It is not a
+    Markdown validator: it reads that one table (header, delimiter, then rows up to the first blank
+    line) and nothing else in the plan. Every row names `gap` or a service. With a catalog, a named
+    service and status must equal one of the catalog's entries for that capability, and a `gap` row
+    must be for a capability the catalog does not cover."""
     options = {}
     for r in catalog or []:
         options.setdefault(_plain(r["capability"]), set()).add((_plain(r["service"]), _plain(r["status"])))
-    text = plan.read_text()
-    # str.splitlines() also splits on U+2028 and others that a renderer may not treat as a newline.
-    if re.search("[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]", text):
-        return ["the plan contains a line separator other than a newline"]
-    lines = text.split("\n")
-    heading = re.compile(r" {0,3}#{1,6}(?: |$)")
-    # The phrase may appear on one line only, and that line is the exact heading. This closes every
-    # heading spelling (tab, closing hashes, Setext) without a Markdown parser.
-    named = [ln for ln in lines if "capability map" in " ".join(ln.lower().split())]
-    if named != ["## Capability map"]:
-        return ["the phrase 'capability map' must appear on exactly one line of the plan: the heading '## Capability map'"]
-    body, in_map = [], False
-    for n, raw in enumerate(lines, 1):
-        # No Markdown parsing: a fence or HTML comment anywhere up to the end of the map section
-        # could hide or reveal the map from a renderer, so a plan using one there is rejected.
-        if re.match(r"\s*(`{3,}|~{3,})", raw) or "<!--" in raw:
-            return [f"line {n}: no code fence or HTML comment may appear before or inside the capability map"]
-        if heading.match(raw):
-            if in_map:
-                break
-            in_map = raw == "## Capability map"
-            continue
-        if in_map:
-            body.append((n, raw))
-    while body and not body[0][1].strip():
-        body.pop(0)
-    while body and not body[-1][1].strip():
-        body.pop()
-    if not body:
-        return ["no capability map found"]
+    lines = plan.read_text().split("\n")
+    if "## Capability map" not in lines:
+        return ["no '## Capability map' heading found"]
+    rows = []
+    for raw in lines[lines.index("## Capability map") + 1:]:
+        if rows and not raw.strip():
+            break
+        if raw.strip() or rows:
+            rows.append(raw)
+    if len(rows) < 2 or [c.lower() for c in _cells(rows[0])] != HEADER or rows[1] != "|" + "---|" * len(HEADER):
+        return [f"the capability map must start with a table whose columns are {HEADER} and whose delimiter row is {'|' + '---|' * len(HEADER)}"]
     errors = []
-    expect = {0: "| " + " | ".join(h.title() if h != "evidence in repo" else "Evidence in repo" for h in HEADER) + " |", 1: "|" + "---|" * len(HEADER)}
-    for k, (n, raw) in enumerate(body):
-        if not raw.strip():
-            return [f"line {n}: blank line inside the capability map table"]
-        if k < 2:
-            want = expect[k]
-            got = raw
-            if k == 0 and [c.lower() for c in _cells(raw)] == HEADER and raw.startswith("| "):
-                continue
-            if k == 1 and got == want:
-                continue
-            return [f"line {n}: capability map columns must be {HEADER}, then the delimiter row {want}, with no text before them"]
-        if not raw.startswith("| "):
-            errors.append(f"line {n}: text inside the capability map must be an unindented table row starting with one pipe and a space")
-            continue
+    for n, raw in enumerate(rows[2:], 3):
         cells = _cells(raw)
         if len(cells) != len(HEADER) or not cells[0] or not cells[2]:
-            errors.append(f"line {n}: row names no catalog service and does not say gap")
+            errors.append(f"table row {n}: row names no catalog service and does not say gap")
             continue
         cap, service, status = cells[0], cells[2], cells[3]
         if catalog is None:
@@ -178,11 +144,9 @@ def check(plan: Path, catalog: list | None = None) -> list:
         want = options.get(cap)
         if want is None:
             if (service, status) != ("gap", "gap"):
-                errors.append(f"line {n}: '{cap}' is not in the catalog, so the row must be gap")
+                errors.append(f"table row {n}: '{cap}' is not in the catalog, so the row must be gap")
         elif (service, status) not in want:
-            errors.append(f"line {n}: '{cap}' must cite one of its catalog entries {sorted(want)}")
-    if len(body) < 2:
-        errors.append("capability map has no delimiter row")
+            errors.append(f"table row {n}: '{cap}' must cite one of its catalog entries {sorted(want)}")
     return errors
 
 

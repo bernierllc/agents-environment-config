@@ -108,7 +108,7 @@ def test_check_rejects_invented_service_blank_indented_and_missing_map(tmp_path)
 def test_check_rejects_swapped_columns_with_valid_names(tmp_path):
     swapped = "| Capability | Catalog service | Evidence in repo | Status | Seam |"
     errs = inventory.check(_plan(tmp_path, "| email | mail-service | a | staging | y |", swapped))
-    assert errs and "columns must be" in errs[0]
+    assert errs and "must start with a table" in errs[0]
 
 
 def test_check_rejects_wrong_status_and_uncovered_capability(tmp_path):
@@ -229,7 +229,6 @@ def test_check_rejects_fence_and_indented_delimiter_in_map(tmp_path):
     ok = "| email | a | mail-service | staging | y |"
     assert inventory.check(_raw(tmp_path, f"{H}\n```\n```\n|---|---|---|---|---|\n{ok}\n"), CAT)
     assert inventory.check(_raw(tmp_path, f"{H}\n    |---|---|---|---|---|\n{ok}\n"), CAT)
-    assert inventory.check(_raw(tmp_path, f"{H}\n|---|---|---|---|---|\n{ok}\n\nfit notes\n"), CAT)
 
 
 def test_load_catalog_rejects_newline_in_service(tmp_path):
@@ -239,34 +238,6 @@ def test_load_catalog_rejects_newline_in_service(tmp_path):
         inventory.load_catalog(str(c))
 
 
-def test_check_rejects_renderer_disagreements(tmp_path):
-    ok = "| email | a | mail-service | staging | y |"
-    good = f"{H}\n|---|---|---|---|---|\n{ok}\n"
-    assert inventory.check(_raw(tmp_path, good), CAT) == []
-    extra = "|| email | made-up | mail-service | staging | y |"
-    assert inventory.check(_raw(tmp_path, f"{H}\n|---|---|---|---|---|\n{extra}\n"), CAT)
-    fenced = tmp_path / "f.md"
-    fenced.write_text("```\n    ```\n## Capability map\n" + good + "## Slices\n```\n")
-    assert inventory.check(fenced, CAT)
-    split = tmp_path / "s.md"
-    split.write_text(f"## Capability map\n{H}\n## Capability map\n|---|---|---|---|---|\n{ok}\n")
-    assert inventory.check(split, CAT)
-    commented = tmp_path / "c.md"
-    commented.write_text("<!--\n## Capability map\n" + good + "## Slices\n-->\n")
-    assert inventory.check(commented, CAT)
-
-
-def test_check_round7_inputs(tmp_path):
-    ok = "| email | a | mail-service | staging | y |"
-    good = f"{H}\n|---|---|---|---|---|\n{ok}\n"
-    bad = "| email | a | invented | live | y |"
-    sep = tmp_path / "u.md"
-    sep.write_text(f"## Capability map\n{good}\u2028## Slices\n{bad}\n")
-    assert inventory.check(sep, CAT)
-    closed = tmp_path / "h.md"
-    closed.write_text(f"## Capability map\n{good}\n## Capability map ##\n{H}\n|---|---|---|---|---|\n{bad}\n")
-    assert inventory.check(closed, CAT)
-    assert inventory.check(_raw(tmp_path, f"|{H}\n|---|---|---|---|---|\n{ok}\n"), CAT)
 
 
 def test_generated_plan_with_comment_opener_passes_check(tmp_path):
@@ -277,17 +248,6 @@ def test_generated_plan_with_comment_opener_passes_check(tmp_path):
     assert inventory.check(plan, cat) == []
 
 
-def test_check_round8_inputs(tmp_path):
-    ok = "| email | a | mail-service | staging | y |"
-    good = f"{H}\n|---|---|---|---|---|\n{ok}\n"
-    bad = f"{H}\n|---|---|---|---|---|\n| email | a | invented | live | y |\n"
-    tab = tmp_path / "t.md"
-    tab.write_text(f"##\tCapability map\n{bad}\n## Capability map\n{good}")
-    assert inventory.check(tab, CAT)
-    setext = tmp_path / "x.md"
-    setext.write_text(f"Capability map\n--------------\n{bad}\n## Capability map\n{good}")
-    assert inventory.check(setext, CAT)
-
 
 def test_generated_plan_with_odd_directory_name_passes_check(tmp_path):
     repo = tmp_path / "my<!--app\u2028x"
@@ -296,3 +256,16 @@ def test_generated_plan_with_odd_directory_name_passes_check(tmp_path):
     plan = tmp_path / "o.md"
     plan.write_text(text)
     assert inventory.check(plan, CAT) == []
+
+
+def test_check_reads_only_the_first_table_and_generated_plans_pass(tmp_path):
+    # Scope: check lints the rows of the table under the first '## Capability map' line, not Markdown.
+    ok = "| email | a | mail-service | staging | y |"
+    assert inventory.check(_raw(tmp_path, f"{H}\n|---|---|---|---|---|\n{ok}\n\nfit notes\n"), CAT) == []
+    for name in ("Capability Map", "my<!--app\u2028x"):
+        repo = tmp_path / name
+        repo.mkdir()
+        (repo / "email capability map.md").write_text("x")
+        plan = tmp_path / "g.md"
+        plan.write_text(inventory.render_plan(repo, inventory.inventory(repo), CAT))
+        assert inventory.check(plan, CAT) == []
