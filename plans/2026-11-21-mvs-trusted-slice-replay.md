@@ -93,9 +93,9 @@ repository's DEFAULT branch, so `github.sha` is the default-branch commit record
 staging-default repo, not main. The two-step route below was written against the base-ref reading and is kept as the
 conservative path until the plan owner re-confirms it with live evidence in a staging-default repo.
 
-The guard workflow merged into staging activates immediately, but (as first written) `pull_request_target` checks out the base ref,
-which is main. Main may not yet carry the replay script, the generator or their dependencies, so the slice meant to
-deliver them cannot use them. Re-vendoring the tag is therefore not activation. The supported route is two steps:
+In a staging-default repo, a fresh `pull_request_target` run loads the guard workflow and its pinned scripts from the staging
+commit recorded for that run. Replay still reads the generator configuration and code from the PR base tree (`BASE_SHA`).
+Keep the two-step route below pending the plan owner's staging-default verification. The supported route is two steps:
 (1) a scripts-first promotion lands the script, generator and dependencies on downstream main with the guard
 workflow unchanged; (2) only then is the guard workflow change activated. Each step carries its own live evidence:
 a staging-default first-promotion run and a main-default activation run. aec is main-default, so an aec promotion
