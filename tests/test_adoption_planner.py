@@ -338,3 +338,16 @@ def test_round12_rows_out_paths_catalog_shape_and_signals(tmp_path):
     (r2 / "src" / "agents").mkdir(parents=True)
     (r2 / "src" / "agents" / "researcher.py").write_text("x")
     assert list(inventory.inventory(r2)) == ["ai-agent"]
+
+
+def test_catalog_with_a_lone_gap_is_rejected_so_generated_plans_always_pass_check(tmp_path):
+    for entry in (
+        {"capability": "auth", "service": "auth-service", "status": "gap"},
+        {"capability": "payments", "service": "gap", "status": "planned"},
+    ):
+        cat = tmp_path / "cat.json"
+        cat.write_text(json.dumps([entry]))
+        with pytest.raises(SystemExit, match="gap must be in both"):
+            inventory.load_catalog(str(cat))
+    cat.write_text(json.dumps([{"capability": "auth", "service": "gap", "status": "gap"}]))
+    assert inventory.load_catalog(str(cat))
