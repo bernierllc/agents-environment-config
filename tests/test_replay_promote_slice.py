@@ -110,6 +110,9 @@ class Graph:
              "HEAD_REPO": "my-org/my-repo", "REPO": "my-org/my-repo",
              "GITHUB_SERVER_URL": f"file://{self.origin.parent}", "GITHUB_REPOSITORY": self.origin.name,
              **extra_env}
+        if script == GUARD:  # these tests exercise an opted-in repo (the opt-in itself: test_check_main_source.py)
+            (self.tmp / ".github").mkdir(exist_ok=True)
+            (self.tmp / ".github" / "promotion-guard.json").write_text('{"allow_promote_slices": true}')
         cmd = ["python3", "-I", str(script)] if script.suffix == ".py" else ["bash", str(script)]
         p = subprocess.run(cmd, cwd=self.tmp, env=e, capture_output=True, text=True)
         return p.returncode, p.stdout + p.stderr

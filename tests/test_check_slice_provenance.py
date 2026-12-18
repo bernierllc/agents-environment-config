@@ -68,6 +68,11 @@ class Graph:
         self.n += 1
         self.git(None, "clone", "-q", "--no-local", *([f"--depth={depth}"] if depth else []), "--branch", "main",
                  f"file://{self.origin}", str(dest))
+        # An opted-in repo (the opt-in: test_check_main_source.py). Excluded, so the checkout stays clean.
+        (dest / ".github").mkdir()
+        (dest / ".github" / "promotion-guard.json").write_text('{"allow_promote_slices": true}')
+        with open(dest / ".git" / "info" / "exclude", "a") as f:
+            f.write(".github/promotion-guard.json\n")
         return dest
 
     def run(self, script, head, base, ref=SLICE, cwd=None, head_repo="my-org/my-repo", **extra_env):
