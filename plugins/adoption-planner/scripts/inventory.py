@@ -67,6 +67,11 @@ def inventory(repo: Path) -> dict:
     return {cap: sorted(set(v))[:5] for cap, v in sorted(found.items())}
 
 
+def _esc(text: str) -> str:
+    """One table cell: no newline, and a literal pipe escaped so it stays inside its cell."""
+    return " ".join(text.split()).replace("|", "\\|")
+
+
 def capability_map(inv: dict, catalog: list) -> str:
     by_cap = {}
     for row in catalog:
@@ -75,8 +80,7 @@ def capability_map(inv: dict, catalog: list) -> str:
     for cap, evidence in inv.items():
         row = by_cap.get(cap)
         service, status = (row["service"], row["status"]) if row else ("gap", "gap")
-        ev = ", ".join(evidence).replace("|", "\\|")
-        lines.append(f"| {cap} | {ev} | {service} | {status} | adapter for {cap} |")
+        lines.append(f"| {cap} | {_esc(', '.join(evidence))} | {_esc(service)} | {_esc(status)} | adapter for {cap} |")
     return "\n".join(lines)
 
 
@@ -102,41 +106,53 @@ def load_catalog(path: str) -> list:
 
 
 def check(plan: Path, catalog: list | None = None) -> list:
-    """The capability map must be a real table (fenced examples do not count) with the HEADER
-    columns and a delimiter row. Every row names `gap` or a service. With a catalog, a named
-    service and status must equal one of the catalog's entries for that capability, and a `gap`
-    row must be for a capability the catalog does not cover."""
+    """Validates the exact shape this script renders, nothing more. The `## Capability map`
+    section (a heading outside any code fence) must be the HEADER line, the delimiter line
+    `|---|---|---|---|---|`, then only unindented pipe rows, with no other text until its last
+    row. Every row names `gap` or a service. With a catalog, a named service and status must equal
+    one of the catalog's entries for that capability, and a `gap` row must be for a capability the
+    catalog does not cover."""
     options = {}
     for r in catalog or []:
         options.setdefault(r["capability"], set()).add((r["service"], r["status"]))
-    errors, header, rows, in_map, fence, delim = [], None, 0, False, None, False
+    body, fence, in_map, ended = [], None, False, False
     for n, raw in enumerate(plan.read_text().splitlines(), 1):
-        line = raw.strip()
-        marker = re.match(r"(`{3,}|~{3,})", line)
+        marker = re.match(r"\s*(`{3,}|~{3,})", raw)
         if fence:
-            if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence) and line == marker.group(1):
+            if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence) and raw.strip() == marker.group(1):
                 fence = None
             continue
         if marker:
             fence = marker.group(1)
             continue
-        if line.startswith("## "):
-            in_map = line == "## Capability map"
+        if raw.startswith("## "):
+            in_map, ended = raw.strip() == "## Capability map", False
             continue
-        if not (in_map and line.startswith("|")):
+        if in_map:
+            body.append((n, raw))
+    while body and not body[0][1].strip():
+        body.pop(0)
+    while body and not body[-1][1].strip():
+        body.pop()
+    if not body:
+        return ["no capability map found"]
+    errors = []
+    expect = {0: "| " + " | ".join(h.title() if h != "evidence in repo" else "Evidence in repo" for h in HEADER) + " |", 1: "|" + "---|" * len(HEADER)}
+    for k, (n, raw) in enumerate(body):
+        if not raw.strip():
+            return [f"line {n}: blank line inside the capability map table"]
+        if k < 2:
+            want = expect[k]
+            got = raw.strip() if k == 1 else raw
+            if k == 0 and [c.lower() for c in _cells(raw)] == HEADER and raw.startswith("|"):
+                continue
+            if k == 1 and got == want:
+                continue
+            return [f"line {n}: capability map columns must be {HEADER}, then the delimiter row {want}, with no text before them"]
+        if not raw.startswith("|"):
+            errors.append(f"line {n}: text inside the capability map must be an unindented table row")
             continue
-        cells = _cells(line)
-        if header is None:
-            header = [c.lower() for c in cells]
-            if header != HEADER:
-                return errors + [f"line {n}: capability map columns must be {HEADER}"]
-            continue
-        if not delim:
-            if not re.fullmatch(r"\|[-: |]+\|", line) or len(_cells(line)) != len(HEADER):
-                return errors + [f"line {n}: capability map header needs a delimiter row"]
-            delim = True
-            continue
-        rows += 1
+        cells = _cells(raw)
         if len(cells) != len(HEADER) or not cells[2]:
             errors.append(f"line {n}: row names no catalog service and does not say gap")
             continue
@@ -149,8 +165,8 @@ def check(plan: Path, catalog: list | None = None) -> list:
                 errors.append(f"line {n}: '{cap}' is not in the catalog, so the row must be gap")
         elif (service, status) not in want:
             errors.append(f"line {n}: '{cap}' must cite one of its catalog entries {sorted(want)}")
-    if header is None or not delim:
-        errors.append("no capability map found")
+    if len(body) < 2:
+        errors.append("capability map has no delimiter row")
     return errors
 
 

@@ -195,3 +195,30 @@ def test_plugin_is_wired_into_marketplace():
     assert (PLUGIN / ".claude-plugin" / "plugin.json").is_file()
     assert (PLUGIN / "skills" / "adoption-planner" / "SKILL.md").is_file()
     assert (PLUGIN / "agents" / "adoption-planner.md").is_file()
+
+
+H = "| Capability | Evidence in repo | Catalog service | Status | Seam |"
+CAT = [{"capability": "email", "service": "mail-service", "status": "staging"}]
+
+
+def _raw(tmp_path, body):
+    p = tmp_path / "r.md"
+    p.write_text("## Capability map\n" + body)
+    return p
+
+
+def test_check_rejects_non_generated_table_shapes(tmp_path):
+    ok = "| email | a | mail-service | staging | y |"
+    assert inventory.check(_raw(tmp_path, f"{H}\n|---|---|---|---|---|\n{ok}\n"), CAT) == []
+    assert inventory.check(_raw(tmp_path, f"{H}\n|:|---|---|---|---|\n{ok}\n"), CAT)
+    assert inventory.check(_raw(tmp_path, f"{H}\n\n|---|---|---|---|---|\n{ok}\n"), CAT)
+    assert inventory.check(_raw(tmp_path, f"    {H}\n    |---|---|---|---|---|\n    {ok}\n"), CAT)
+    pipeless = "email | a | invented | live | y"
+    assert inventory.check(_raw(tmp_path, f"{H}\n|---|---|---|---|---|\n{pipeless}\n"), CAT)
+
+
+def test_capability_map_escapes_pipes_and_newlines(tmp_path):
+    rows = [{"capability": "email", "evidence": ["a\nb.py"], "service": "Mail | Relay", "status": "staging"}]
+    cat = [{"capability": "email", "service": "Mail | Relay", "status": "staging"}]
+    text = inventory._esc("Mail | Relay")
+    assert text == "Mail \\| Relay" and "\n" not in inventory._esc("a\nb")

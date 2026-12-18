@@ -12,14 +12,14 @@ Plan only. This skill never changes the target repo; it writes plan output where
 1. **Target repo** path (or "none": a new idea).
 2. **Goal prompt**: what the user wants the project to become.
 3. **Catalog source**: the service registry or docs the user's platform publishes (an MCP server, a JSON file, or a docs URL). Ask once if missing. Never answer from memory of what services exist.
-4. **Plan store**: where the plan is written (a plan service, or a plan-file directory). Never the target repo itself: if the user names none, ask once. The read-only `adoption-planner` agent writes plan files only; a plan service is written by the calling session from the agent's file.
+4. **Plan store**: where the plan is written (a plan service, or a plan-file directory). Never the target repo itself: if the user names none, ask once. The read-only `adoption-planner` agent writes plan files only; a plan service is written by the calling session from the agent's file. When only a plan service is named, the calling session gives the agent a new file path in the system temp directory, outside the target repo.
 
 ## Method
 
 1. **Ground in the live catalog.** Read each service's name, status (live, staging, planned, gap), relationships and docs from the catalog source at run time.
 2. **Inventory the repo.** Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/inventory.py" <repo>` for the first pass (stack, datastore, auth, email, storage, jobs, deploy, secrets), then read the code to find every call site of each capability, not only the config. Add what the script cannot see.
 3. **Take the prompt as the goal.** Separate **Track A, re-platform** (same product on the platform) from **Track B, productize** (new tenancy, onboarding, surfaces). Label each slice.
-4. **Capability map.** One table: current capability, catalog service that could provide it, status, fit notes, seam needed. List alternatives when more than one service fits and give the pick with a reason. Every row cites a catalog entry or says `gap`.
+4. **Capability map.** One table with exactly the columns Capability, Evidence in repo, Catalog service, Status, Seam (put fit notes in the Seam cell or in prose below the table). List alternatives when more than one service fits and give the pick with a reason. Every row cites a catalog entry or says `gap`.
 5. **Slices.** Each slice moves one capability behind one seam: adapter, dual-run, cutover, rollback. A service that is not ready becomes an interim behind one seam with a handover record, never a silent local substitute.
 6. **Data and risk.** Migration approach per datastore, what breaks for current users, what needs notice.
 7. **Output.** A plan with steps, dependencies, gaps and one dispatchable unit per slice. Gap requests go to the owning service's owner, not to the user.
