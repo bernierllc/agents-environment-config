@@ -102,6 +102,8 @@ def load_catalog(path: str) -> list:
     for i, r in enumerate(rows):
         if not isinstance(r, dict) or not all(isinstance(r.get(k), str) and r[k] for k in ("capability", "service", "status")):
             raise SystemExit(f"catalog entry {i} needs non-empty capability, service and status strings")
+        if any(r[k] != " ".join(r[k].split()) for k in ("capability", "service", "status")):
+            raise SystemExit(f"catalog entry {i} has a newline, tab or repeated space; a table cell cannot hold it")
     return rows
 
 
@@ -122,7 +124,7 @@ def check(plan: Path, catalog: list | None = None) -> list:
             if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence) and raw.strip() == marker.group(1):
                 fence = None
             continue
-        if marker:
+        if marker and not in_map:
             fence = marker.group(1)
             continue
         if raw.startswith("## "):
@@ -143,7 +145,7 @@ def check(plan: Path, catalog: list | None = None) -> list:
             return [f"line {n}: blank line inside the capability map table"]
         if k < 2:
             want = expect[k]
-            got = raw.strip() if k == 1 else raw
+            got = raw
             if k == 0 and [c.lower() for c in _cells(raw)] == HEADER and raw.startswith("|"):
                 continue
             if k == 1 and got == want:

@@ -1,5 +1,6 @@
 """adoption-planner plugin: manifest wiring and the dry run on a tiny synthetic repo."""
 
+import pytest
 import importlib.util
 import json
 from pathlib import Path
@@ -222,3 +223,17 @@ def test_capability_map_escapes_pipes_and_newlines(tmp_path):
     cat = [{"capability": "email", "service": "Mail | Relay", "status": "staging"}]
     text = inventory._esc("Mail | Relay")
     assert text == "Mail \\| Relay" and "\n" not in inventory._esc("a\nb")
+
+
+def test_check_rejects_fence_and_indented_delimiter_in_map(tmp_path):
+    ok = "| email | a | mail-service | staging | y |"
+    assert inventory.check(_raw(tmp_path, f"{H}\n```\n```\n|---|---|---|---|---|\n{ok}\n"), CAT)
+    assert inventory.check(_raw(tmp_path, f"{H}\n    |---|---|---|---|---|\n{ok}\n"), CAT)
+    assert inventory.check(_raw(tmp_path, f"{H}\n|---|---|---|---|---|\n{ok}\n\nfit notes\n"), CAT)
+
+
+def test_load_catalog_rejects_newline_in_service(tmp_path):
+    c = tmp_path / "c.json"
+    c.write_text('[{"capability": "email", "service": "Mail\\nRelay", "status": "staging"}]')
+    with pytest.raises(SystemExit):
+        inventory.load_catalog(str(c))
