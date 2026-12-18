@@ -43,6 +43,70 @@ def test_check_fails_on_row_without_service(tmp_path):
     assert inventory.check(bad)
 
 
+def test_detects_exact_capabilities(tmp_path):
+    inv = inventory.inventory(_tiny_repo(tmp_path))
+    assert {"datastore", "email", "payments"} <= set(inv)
+    assert "ai-agent" not in inv and "auth" not in inv
+
+
+def test_prose_does_not_trigger_email(tmp_path):
+    repo = tmp_path / "my-app"
+    repo.mkdir()
+    (repo / "notes.txt").write_text("This class uses rules for handling cases.")
+    assert "email" not in inventory.inventory(repo)
+
+
+def test_symlinks_and_skipped_dirs_are_not_inventoried(tmp_path):
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "package.json").write_text('{"dependencies": {"stripe": "1"}}')
+    repo = tmp_path / "my-app"
+    (repo / "node_modules" / "x").mkdir(parents=True)
+    (repo / "node_modules" / "x" / "p.json").write_text("stripe")
+    (repo / "link.json").symlink_to(outside / "package.json")
+    (repo / "linked").symlink_to(outside, target_is_directory=True)
+    assert inventory.inventory(repo) == {}
+
+
+def test_out_never_overwrites_or_lands_in_repo(tmp_path):
+    repo = _tiny_repo(tmp_path)
+    keep = repo / "README.md"
+    keep.write_text("keep me")
+    try:
+        inventory.main([str(repo), "--out", str(keep)])
+        raise AssertionError("expected SystemExit")
+    except SystemExit:
+        pass
+    assert keep.read_text() == "keep me"
+    existing = tmp_path / "plan.md"
+    existing.write_text("old")
+    try:
+        inventory.main([str(repo), "--out", str(existing)])
+        raise AssertionError("expected FileExistsError")
+    except FileExistsError:
+        pass
+    assert existing.read_text() == "old"
+
+
+def _plan(tmp_path, row, header="| Capability | Evidence in repo | Catalog service | Status | Seam |"):
+    p = tmp_path / "p.md"
+    p.write_text(f"## Capability map\n\n{header}\n|---|---|---|---|---|\n{row}\n")
+    return p
+
+
+def test_check_rejects_invented_service_blank_indented_and_missing_map(tmp_path):
+    catalog = [{"capability": "email", "service": "mail-service", "status": "staging"}]
+    assert inventory.check(_plan(tmp_path, "| email | a | made-up | x | y |"), catalog)
+    assert inventory.check(_plan(tmp_path, "  | email | a |  | x | y |"))
+    assert inventory.check(_plan(tmp_path, "| email | a | mail-service | x | y |"), catalog) == []
+    assert inventory.check(_plan(tmp_path, "| email | a | gap | gap | y |"), catalog) == []
+    wrong_order = "| Capability | Current | Service | Status | Seam |"
+    assert inventory.check(_plan(tmp_path, "| email | a | x | y | z |", wrong_order))
+    none = tmp_path / "none.md"
+    none.write_text("# plan\n")
+    assert inventory.check(none)
+
+
 def test_plugin_is_wired_into_marketplace():
     market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text())
     entry = next(p for p in market["plugins"] if p["name"] == "adoption-planner")
