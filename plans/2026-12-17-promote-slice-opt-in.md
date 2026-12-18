@@ -19,7 +19,10 @@ is a second path into `main` besides `staging`, so it should exist only where a 
   opt-in.
 - Missing file or missing key: off. Unreadable, not an object, duplicate keys or a non-boolean value: reject, fail
   closed. `staging` needs no file.
-- This repo ships the file with `false`, so its behaviour is unchanged.
+- A symlink or other non-regular file at that path fails closed; only an absent path means off.
+- The file is read from the PR's base (`main`), not the PR head. A change to it lands on `main`, and main's strict
+  up-to-date rule then forces every open slice to be rebuilt and re-evaluated, so no earlier green decision outlives it.
+- This repo ships the file with `false`: ordinary `staging` -> `main` promotions are unchanged, and only slice admission is off.
 - The `check-main-source.sh` pin in `main-via-staging.yml` moves with the script. The file sits outside the byte-pinned
   set because it is repo-owned.
 

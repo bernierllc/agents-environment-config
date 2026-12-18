@@ -416,6 +416,16 @@ def test_a_malformed_config_fails_closed(tmp_path, config):
     assert code == 1 and "malformed, failing closed" in out
 
 
+@pytest.mark.parametrize("target", ["real.json", "missing.json"])
+def test_a_symlinked_config_fails_closed_not_off(tmp_path, target):
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "real.json").write_text(OPT_IN)
+    (tmp_path / ".github" / "promotion-guard.json").symlink_to(target)
+    env = {**os.environ, "HEAD_REF": SLICE, "HEAD_REPO": "o/r", "REPO": "o/r", "HEAD_SHA": "deadbeef"}
+    p = subprocess.run(["bash", str(SCRIPT)], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert p.returncode == 1 and "malformed, failing closed" in p.stdout + p.stderr
+
+
 def test_an_opted_in_repo_reaches_the_trusted_replay(tmp_path):
     code, out = _slice(tmp_path, OPT_IN)
     assert code == 1 and "trusted replay does not hold" in out
