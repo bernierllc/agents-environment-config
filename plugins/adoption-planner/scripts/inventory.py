@@ -67,9 +67,14 @@ def inventory(repo: Path) -> dict:
     return {cap: sorted(set(v))[:5] for cap, v in sorted(found.items())}
 
 
+def _plain(text: str) -> str:
+    """Cell text with whitespace collapsed and `<` entity-escaped, so no cell can open an HTML comment."""
+    return " ".join(text.split()).replace("<", "&lt;")
+
+
 def _esc(text: str) -> str:
-    """One table cell: no newline, and a literal pipe escaped so it stays inside its cell."""
-    return " ".join(text.split()).replace("|", "\\|")
+    """One table cell: _plain, with a literal pipe escaped so it stays inside its cell."""
+    return _plain(text).replace("|", "\\|")
 
 
 def capability_map(inv: dict, catalog: list) -> str:
@@ -80,7 +85,7 @@ def capability_map(inv: dict, catalog: list) -> str:
     for cap, evidence in inv.items():
         row = by_cap.get(cap)
         service, status = (row["service"], row["status"]) if row else ("gap", "gap")
-        lines.append(f"| {cap} | {_esc(', '.join(evidence))} | {_esc(service)} | {_esc(status)} | adapter for {cap} |")
+        lines.append(f"| {_plain(cap)} | {_esc(', '.join(evidence))} | {_esc(service)} | {_esc(status)} | adapter for {cap} |")
     return "\n".join(lines)
 
 
@@ -116,20 +121,26 @@ def check(plan: Path, catalog: list | None = None) -> list:
     catalog does not cover."""
     options = {}
     for r in catalog or []:
-        options.setdefault(r["capability"], set()).add((r["service"], r["status"]))
-    lines = plan.read_text().splitlines()
-    if sum(1 for ln in lines if ln.strip() == "## Capability map") != 1:
-        return ["the plan needs exactly one '## Capability map' heading"]
+        options.setdefault(_plain(r["capability"]), set()).add((_plain(r["service"]), _plain(r["status"])))
+    text = plan.read_text()
+    # str.splitlines() also splits on U+2028 and others that a renderer may not treat as a newline.
+    if re.search("[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]", text):
+        return ["the plan contains a line separator other than a newline"]
+    lines = text.split("\n")
+    heading = re.compile(r" {0,3}#{1,6}(?: |$)")
+    named = [ln for ln in lines if heading.match(ln) and ln.strip("# \t").lower() == "capability map"]
+    if named != ["## Capability map"]:
+        return ["the plan needs exactly one heading named Capability map, written exactly '## Capability map'"]
     body, in_map = [], False
     for n, raw in enumerate(lines, 1):
         # No Markdown parsing: a fence or HTML comment anywhere up to the end of the map section
         # could hide or reveal the map from a renderer, so a plan using one there is rejected.
         if re.match(r"\s*(`{3,}|~{3,})", raw) or "<!--" in raw:
             return [f"line {n}: no code fence or HTML comment may appear before or inside the capability map"]
-        if raw.startswith("## "):
+        if heading.match(raw):
             if in_map:
                 break
-            in_map = raw.strip() == "## Capability map"
+            in_map = raw == "## Capability map"
             continue
         if in_map:
             body.append((n, raw))
@@ -147,7 +158,7 @@ def check(plan: Path, catalog: list | None = None) -> list:
         if k < 2:
             want = expect[k]
             got = raw
-            if k == 0 and [c.lower() for c in _cells(raw)] == HEADER and raw.startswith("|"):
+            if k == 0 and [c.lower() for c in _cells(raw)] == HEADER and raw.startswith("| "):
                 continue
             if k == 1 and got == want:
                 continue

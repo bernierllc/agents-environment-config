@@ -254,3 +254,24 @@ def test_check_rejects_renderer_disagreements(tmp_path):
     commented = tmp_path / "c.md"
     commented.write_text("<!--\n## Capability map\n" + good + "## Slices\n-->\n")
     assert inventory.check(commented, CAT)
+
+
+def test_check_round7_inputs(tmp_path):
+    ok = "| email | a | mail-service | staging | y |"
+    good = f"{H}\n|---|---|---|---|---|\n{ok}\n"
+    bad = "| email | a | invented | live | y |"
+    sep = tmp_path / "u.md"
+    sep.write_text(f"## Capability map\n{good}\u2028## Slices\n{bad}\n")
+    assert inventory.check(sep, CAT)
+    closed = tmp_path / "h.md"
+    closed.write_text(f"## Capability map\n{good}\n## Capability map ##\n{H}\n|---|---|---|---|---|\n{bad}\n")
+    assert inventory.check(closed, CAT)
+    assert inventory.check(_raw(tmp_path, f"|{H}\n|---|---|---|---|---|\n{ok}\n"), CAT)
+
+
+def test_generated_plan_with_comment_opener_passes_check(tmp_path):
+    cat = [{"capability": "email", "service": "mail<!--relay", "status": "staging"}]
+    table = inventory.capability_map({"email": ["email<!--relay.txt"]}, cat)
+    plan = tmp_path / "g.md"
+    plan.write_text("## Capability map\n" + table + "\n")
+    assert inventory.check(plan, cat) == []
