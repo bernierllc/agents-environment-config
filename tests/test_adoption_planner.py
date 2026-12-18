@@ -285,3 +285,26 @@ def test_heading_without_rows_or_without_heading_fails(tmp_path):
     none = tmp_path / "n.md"
     none.write_text(f"{H}\n|---|---|---|---|---|\n| email | a | mail-service | staging | y |\n")
     assert inventory.check(none, CAT)
+
+
+def test_worktree_pointer_and_lookalike_names_are_not_evidence(tmp_path):
+    repo = tmp_path / "my-app"
+    repo.mkdir()
+    (repo / "README.md").write_text("hi")
+    (repo / ".git").write_text("gitdir: /work/openai-tools/.git/worktrees/sandbox\n")
+    (repo / "AUTHORS.md").write_text("people")
+    (repo / "AGENTS.md").write_text("notes")
+    assert inventory.inventory(repo) == {}
+    (repo / "src").mkdir()
+    (repo / "src" / "auth.ts").write_text("x")
+    assert list(inventory.inventory(repo)) == ["auth"]
+
+
+def test_unencodable_catalog_is_rejected_and_out_is_never_left_empty(tmp_path):
+    cat = tmp_path / "cat.json"
+    cat.write_text(json.dumps([{"capability": "email", "service": "mail\ud800", "status": "live"}]))
+    repo = _tiny_repo(tmp_path)
+    out = tmp_path / "plan.md"
+    with pytest.raises(SystemExit):
+        inventory.main([str(repo), "--catalog", str(cat), "--out", str(out)])
+    assert not out.exists()

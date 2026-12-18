@@ -22,15 +22,21 @@ SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "dist", "build", ".next", 
 MAX_BYTES = 512_000
 HEADER = ["capability", "evidence in repo", "catalog service", "status", "seam"]
 
+def _w(words: str) -> str:
+    """Path regex matching `words` only as a whole name part (AUTHORS.md is not auth, AGENTS.md is not an agent)."""
+    return rf"(^|[/_.-])({words})s?([/_.-]|$)"
+
+
 # capability -> (path regexes, content regexes)
 SIGNALS = {
     "datastore": ([r"migrations?/", r"schema\.prisma$", r"supabase/"], [r"supabase", r"psycopg|sqlalchemy|prisma|knex|typeorm"]),
-    "auth": ([r"auth"], [r"next-auth|supabase\.auth|passport|jsonwebtoken|clerk"]),
-    "email": ([r"email|mail"], [r"sendgrid|nodemailer|postmark|mailgun|resend|client-ses"]),
-    "storage": ([r"s3|storage|upload"], [r"aws-sdk|@aws-sdk/client-s3|boto3|cloudinary"]),
-    "payments": ([r"stripe|billing"], [r"stripe"]),
-    "jobs": ([r"cron|jobs?/|worker"], [r"bullmq|celery|node-cron|\"crons\""]),
-    "ai-agent": ([r"agent|chat"], [r"@ai-sdk/|openai|anthropic|langchain"]),
+    "auth": ([_w("auth|authn|authentication|oauth|login")], [r"next-auth|supabase\.auth|passport|jsonwebtoken|clerk"]),
+    "email": ([_w("email|mail")], [r"sendgrid|nodemailer|postmark|mailgun|resend|client-ses"]),
+    "storage": ([_w("s3|storage|upload")], [r"aws-sdk|@aws-sdk/client-s3|boto3|cloudinary"]),
+    "payments": ([_w("stripe|billing")], [r"stripe"]),
+    "jobs": ([_w("cron|job|worker")], [r"bullmq|celery|node-cron|\"crons\""]),
+    "ai-agent": ([_w("agent|chat").replace("s?", "")], [r"@ai-sdk/|openai|anthropic|langchain"]),
+    # ai-agent paths take no plural: AGENTS.md is an instruction file, not an agent
     "deploy": ([r"vercel\.json$", r"Dockerfile$", r"railway\.(json|toml)$", r"\.github/workflows/"], []),
 }
 
@@ -44,6 +50,8 @@ def _files(repo: Path):
             if d not in SKIP_DIRS and not os.path.islink(os.path.join(root, d)) and not os.path.lexists(os.path.join(root, d, ".git"))
         )
         for name in sorted(names):
+            if name == ".git":  # a linked-worktree pointer file, not repo content
+                continue
             p = Path(root, name)
             if not p.is_symlink() and p.is_file():
                 yield p
@@ -113,6 +121,11 @@ def load_catalog(path: str) -> list:
     for i, r in enumerate(rows):
         if not isinstance(r, dict) or not all(isinstance(r.get(k), str) and r[k] for k in ("capability", "service", "status")):
             raise SystemExit(f"catalog entry {i} needs non-empty capability, service and status strings")
+        for k in ("capability", "service", "status"):
+            try:
+                r[k].encode("utf-8")
+            except UnicodeEncodeError:
+                raise SystemExit(f"catalog entry {i} has a character that cannot be written as UTF-8")
         if any(r[k] != " ".join(r[k].split()) for k in ("capability", "service", "status")):
             raise SystemExit(f"catalog entry {i} has a newline, tab or repeated space; a table cell cannot hold it")
     return rows
@@ -184,8 +197,9 @@ def main(argv=None) -> int:
     plan = render_plan(repo, inventory(repo), catalog or [])
     if a.out:
         target = _safe_out(repo, Path(a.out))
-        with target.open("x") as f:  # never overwrite an existing file
-            f.write(plan)
+        data = plan.encode("utf-8", "replace")  # encode first: a bad character must not leave an empty file behind
+        with target.open("xb") as f:  # never overwrite an existing file
+            f.write(data)
     else:
         print(plan)
     return 0
