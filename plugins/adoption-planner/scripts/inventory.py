@@ -38,7 +38,11 @@ SIGNALS = {
 def _files(repo: Path):
     """Regular files under repo; prunes SKIP_DIRS before descending and skips every symlink."""
     for root, dirs, names in os.walk(repo, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS and not os.path.islink(os.path.join(root, d)))
+        # A subdirectory with its own .git is another checkout (a linked worktree or submodule), not this repo.
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in SKIP_DIRS and not os.path.islink(os.path.join(root, d)) and not os.path.lexists(os.path.join(root, d, ".git"))
+        )
         for name in sorted(names):
             p = Path(root, name)
             if not p.is_symlink() and p.is_file():
@@ -135,8 +139,8 @@ def check(plan: Path, catalog: list | None = None) -> list:
     errors = []
     for n, raw in enumerate(rows[2:], 3):
         cells = _cells(raw)
-        if len(cells) != len(HEADER) or not cells[0] or not cells[2]:
-            errors.append(f"table row {n}: row names no catalog service and does not say gap")
+        if len(cells) != len(HEADER) or not cells[0] or not cells[2] or not cells[3]:
+            errors.append(f"table row {n}: row needs a capability, a service and a status (or gap in both)")
             continue
         cap, service, status = cells[0], cells[2], cells[3]
         if catalog is None:

@@ -269,3 +269,11 @@ def test_check_reads_only_the_first_table_and_generated_plans_pass(tmp_path):
         plan = tmp_path / "g.md"
         plan.write_text(inventory.render_plan(repo, inventory.inventory(repo), CAT))
         assert inventory.check(plan, CAT) == []
+
+
+def test_row_without_status_fails_and_nested_checkouts_are_not_inventoried(tmp_path):
+    assert inventory.check(_raw(tmp_path, f"{H}\n|---|---|---|---|---|\n| email | a | mail-service |  | y |\n")) 
+    (tmp_path / "repo" / "wt").mkdir(parents=True)
+    (tmp_path / "repo" / "wt" / ".git").write_text("gitdir: elsewhere")
+    (tmp_path / "repo" / "wt" / "package.json").write_text('{"dependencies": {"stripe": "1"}}')
+    assert inventory.inventory(tmp_path / "repo") == {}
