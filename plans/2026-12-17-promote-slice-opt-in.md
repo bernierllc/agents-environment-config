@@ -22,6 +22,9 @@ is a second path into `main` besides `staging`, so it should exist only where a 
 - A symlink or other non-regular file at that path fails closed; only an absent path means off.
 - The file is read from the PR's base (`main`), not the PR head. A change to it lands on `main`, and main's strict
   up-to-date rule then forces every open slice to be rebuilt and re-evaluated, so no earlier green decision outlives it.
+  This assumes `main` advances by a merge commit (the protected promotion path). A repo that lets `main` fast-forward to a
+  commit already carrying the opt-out can keep an earlier green slice up to date, because the freshness check keys on
+  PR, head SHA and run attempt, not on the base it evaluated; such a repo must not fast-forward `main`.
 - This repo ships the file with `false`: ordinary `staging` -> `main` promotions are unchanged, and only slice admission is off.
 - The `check-main-source.sh` pin in `main-via-staging.yml` moves with the script. The file sits outside the byte-pinned
   set because it is repo-owned.

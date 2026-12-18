@@ -426,6 +426,12 @@ def test_a_symlinked_config_fails_closed_not_off(tmp_path, target):
     assert p.returncode == 1 and "malformed, failing closed" in p.stdout + p.stderr
 
 
+def test_the_policy_file_comes_from_the_base_checkout_never_the_pr_head():
+    # The opt-in is read from the cwd, which is this checkout; it must be the base's github.sha.
+    steps = [s for j in DOC["jobs"].values() for s in j["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert steps and all(s["with"]["ref"] == "${{ github.sha }}" for s in steps)
+
+
 def test_an_opted_in_repo_reaches_the_trusted_replay(tmp_path):
     code, out = _slice(tmp_path, OPT_IN)
     assert code == 1 and "trusted replay does not hold" in out

@@ -4,7 +4,7 @@
 # Uses pull_request_target so GitHub loads this workflow from the repository's
 # DEFAULT branch (main, or staging in a repo whose default is staging), never from
 # the PR head. The validator scripts come from the explicit checkout below, pinned to
-# github.sha: under pull_request_target that is the default-branch commit GitHub loaded
+# github.sha: under pull_request_target that is the last commit of the PR's BASE branch (main here) GitHub loaded
 # this file from, so the workflow and the scripts it runs are one immutable revision
 # (a moving branch name could advance between loading and checkout). (The PR's base
 # sha would be main, which in a staging-default repo can still carry the previous
