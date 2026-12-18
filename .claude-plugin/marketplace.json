@@ -10,6 +10,13 @@
   },
   "plugins": [
     {
+      "name": "adoption-planner",
+      "description": "Plan how an existing repository adopts a service platform: inventory, capability map, slices, plan.",
+      "source": "./plugins/adoption-planner",
+      "category": "planning",
+      "tags": ["planning", "migration"]
+    },
+    {
       "name": "academic-agents",
       "description": "Research and analysis agents spanning anthropology, geography, history, narrative theory, and psychology for academic inquiry and scholarly work",
       "source": "./.claude/agents",
@@ -23,13 +30,6 @@
         "./academic/academic-narratologist.md",
         "./academic/academic-psychologist.md"
       ]
-    },
-    {
-      "name": "adoption-planner",
-      "description": "Plan how an existing repository adopts a service platform: inventory, capability map, slices, plan.",
-      "source": "./plugins/adoption-planner",
-      "category": "planning",
-      "tags": ["planning", "migration"]
     },
     {
       "name": "design-agents",
