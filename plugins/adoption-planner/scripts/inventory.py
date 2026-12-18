@@ -86,6 +86,8 @@ def capability_map(inv: dict, catalog: list) -> str:
     for row in catalog:
         by_cap.setdefault(row["capability"], row)
     lines = ["| Capability | Evidence in repo | Catalog service | Status | Seam |", "|---|---|---|---|---|"]
+    if not inv:  # the check requires at least one row, so an empty inventory says so in a gap row
+        lines.append("| none detected | - | gap | gap | nothing to adapt |")
     for cap, evidence in inv.items():
         row = by_cap.get(cap)
         service, status = (row["service"], row["status"]) if row else ("gap", "gap")
@@ -136,7 +138,7 @@ def check(plan: Path, catalog: list | None = None) -> list:
             rows.append(raw)
     if len(rows) < 2 or [c.lower() for c in _cells(rows[0])] != HEADER or rows[1] != "|" + "---|" * len(HEADER):
         return [f"the capability map must start with a table whose columns are {HEADER} and whose delimiter row is {'|' + '---|' * len(HEADER)}"]
-    errors = []
+    errors = [] if len(rows) > 2 else ["the capability map has a heading and header but no rows"]
     for n, raw in enumerate(rows[2:], 3):
         cells = _cells(raw)
         if len(cells) != len(HEADER) or not cells[0] or not cells[2] or not cells[3]:

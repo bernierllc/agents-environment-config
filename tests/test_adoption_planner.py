@@ -277,3 +277,11 @@ def test_row_without_status_fails_and_nested_checkouts_are_not_inventoried(tmp_p
     (tmp_path / "repo" / "wt" / ".git").write_text("gitdir: elsewhere")
     (tmp_path / "repo" / "wt" / "package.json").write_text('{"dependencies": {"stripe": "1"}}')
     assert inventory.inventory(tmp_path / "repo") == {}
+
+
+def test_heading_without_rows_or_without_heading_fails(tmp_path):
+    assert inventory.check(_raw(tmp_path, f"{H}\n|---|---|---|---|---|\n"), CAT)
+    assert inventory.check(_raw(tmp_path, ""), CAT)
+    none = tmp_path / "n.md"
+    none.write_text(f"{H}\n|---|---|---|---|---|\n| email | a | mail-service | staging | y |\n")
+    assert inventory.check(none, CAT)
