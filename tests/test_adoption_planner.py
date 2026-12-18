@@ -82,8 +82,8 @@ def test_out_never_overwrites_or_lands_in_repo(tmp_path):
     existing.write_text("old")
     try:
         inventory.main([str(repo), "--out", str(existing)])
-        raise AssertionError("expected FileExistsError")
-    except FileExistsError:
+        raise AssertionError("expected SystemExit")
+    except SystemExit:
         pass
     assert existing.read_text() == "old"
 
@@ -308,3 +308,33 @@ def test_unencodable_catalog_is_rejected_and_out_is_never_left_empty(tmp_path):
     with pytest.raises(SystemExit):
         inventory.main([str(repo), "--catalog", str(cat), "--out", str(out)])
     assert not out.exists()
+
+
+def test_round12_rows_out_paths_catalog_shape_and_signals(tmp_path):
+    def errs(row):
+        p = tmp_path / "p.md"
+        p.write_text("## Capability map\n\n" + H + "\n|---|---|---|---|---|\n" + row + "\n")
+        return inventory.check(p)
+
+    assert errs("| email | a | gap | live | y |")  # gap in one field only
+    assert errs("| email | a | gap | gap | y ||")  # extra empty cell
+    assert not errs("| email | a | gap | gap | y |")
+
+    repo = _tiny_repo(tmp_path)
+    (tmp_path / "plan.md").symlink_to(tmp_path / "missing.md")
+    with pytest.raises(SystemExit):
+        inventory.main([str(repo), "--out", str(tmp_path / "plan.md")])
+    assert not (tmp_path / "missing.md").exists()
+
+    for bad in ("{}", "null"):
+        cat = tmp_path / "c.json"
+        cat.write_text(bad)
+        with pytest.raises(SystemExit):
+            inventory.load_catalog(str(cat))
+
+    r2 = tmp_path / "r2"
+    (r2 / "docs" / "immigration").mkdir(parents=True)
+    (r2 / "docs" / "immigration" / "overview.md").write_text("x")
+    (r2 / "src" / "agents").mkdir(parents=True)
+    (r2 / "src" / "agents" / "researcher.py").write_text("x")
+    assert list(inventory.inventory(r2)) == ["ai-agent"]

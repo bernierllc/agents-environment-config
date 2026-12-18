@@ -29,13 +29,13 @@ def _w(words: str) -> str:
 
 # capability -> (path regexes, content regexes)
 SIGNALS = {
-    "datastore": ([r"migrations?/", r"schema\.prisma$", r"supabase/"], [r"supabase", r"psycopg|sqlalchemy|prisma|knex|typeorm"]),
+    "datastore": ([r"(^|/)migrations?/", r"schema\.prisma$", r"(^|/)supabase/"], [r"supabase", r"psycopg|sqlalchemy|prisma|knex|typeorm"]),
     "auth": ([_w("auth|authn|authentication|oauth|login")], [r"next-auth|supabase\.auth|passport|jsonwebtoken|clerk"]),
     "email": ([_w("email|mail")], [r"sendgrid|nodemailer|postmark|mailgun|resend|client-ses"]),
     "storage": ([_w("s3|storage|upload")], [r"aws-sdk|@aws-sdk/client-s3|boto3|cloudinary"]),
     "payments": ([_w("stripe|billing")], [r"stripe"]),
     "jobs": ([_w("cron|job|worker")], [r"bullmq|celery|node-cron|\"crons\""]),
-    "ai-agent": ([_w("agent|chat").replace("s?", "")], [r"@ai-sdk/|openai|anthropic|langchain"]),
+    "ai-agent": ([_w("agent|chat").replace("s?", ""), r"(^|/)agents/"], [r"@ai-sdk/|openai|anthropic|langchain"]),
     # ai-agent paths take no plural: AGENTS.md is an instruction file, not an agent
     "deploy": ([r"vercel\.json$", r"Dockerfile$", r"railway\.(json|toml)$", r"\.github/workflows/"], []),
 }
@@ -113,11 +113,16 @@ def render_plan(repo: Path, inv: dict, catalog: list) -> str:
 
 
 def _cells(line: str) -> list:
-    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+    s = line.strip()
+    s = s[1:] if s.startswith("|") else s
+    s = s[:-1] if s.endswith("|") and not s.endswith("\\|") else s  # drop exactly one edge pipe each side
+    return [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", s)]
 
 
 def load_catalog(path: str) -> list:
     rows = json.loads(Path(path).read_text())
+    if not isinstance(rows, list):
+        raise SystemExit("catalog must be a JSON list of {capability, service, status} objects")
     for i, r in enumerate(rows):
         if not isinstance(r, dict) or not all(isinstance(r.get(k), str) and r[k] for k in ("capability", "service", "status")):
             raise SystemExit(f"catalog entry {i} needs non-empty capability, service and status strings")
@@ -158,6 +163,9 @@ def check(plan: Path, catalog: list | None = None) -> list:
             errors.append(f"table row {n}: row needs a capability, a service and a status (or gap in both)")
             continue
         cap, service, status = cells[0], cells[2], cells[3]
+        if (service == "gap") != (status == "gap"):
+            errors.append(f"table row {n}: gap must be in both the service and the status, or in neither")
+            continue
         if catalog is None:
             continue
         want = options.get(cap)
@@ -171,6 +179,8 @@ def check(plan: Path, catalog: list | None = None) -> list:
 
 def _safe_out(repo: Path, out: Path) -> Path:
     """Reject --out when it, or any parent of it, is the repo on disk (samefile: case-insensitive volumes)."""
+    if os.path.lexists(out):  # includes a symlink, even a dangling one: open("x") would follow it
+        raise SystemExit(f"--out {out} already exists; choose a new path")
     target = out.resolve()
     for q in (target, *target.parents):
         if q.exists() and os.path.samefile(q, repo):
@@ -198,8 +208,13 @@ def main(argv=None) -> int:
     if a.out:
         target = _safe_out(repo, Path(a.out))
         data = plan.encode("utf-8", "replace")  # encode first: a bad character must not leave an empty file behind
-        with target.open("xb") as f:  # never overwrite an existing file
-            f.write(data)
+        try:
+            with target.open("xb") as f:  # never overwrite an existing file
+                f.write(data)
+        except OSError:
+            if target.is_file() and target.stat().st_size < len(data):
+                target.unlink()  # a partial plan would block the retry with FileExistsError
+            raise
     else:
         print(plan)
     return 0
