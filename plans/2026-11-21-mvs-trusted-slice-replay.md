@@ -21,15 +21,15 @@ merge commit and cut a plain slice, or use a `hotfix/*` branch.
 
 ## Correct fix: a trusted replay
 
-The guard runs the trusted checkout's script and generator (the default branch's commit recorded when the run was created; see the slice opt-in plan) over fetched head objects. It never runs the
+The guard runs the BASE ref's script and generator over fetched head objects. It never runs the
 head's generator.
 
 Incumbent: a downstream `scripts/check-main-source.sh` already replays with `git merge-tree` and regenerates
 manifests. What is missing is trusted execution of that replay, so this plan extends the existing guard and keeps
 the detector, Review Gate and merge-time checks. It does not add a parallel mechanism.
 
-1. The trusted checkout (already in the guard) supplies the script and the generator. In `pull_request_target` that
-   checkout is the default branch's commit, which is main in a staging-default repo (see
+1. The trusted-base checkout (already in the guard) supplies the script and the generator from the
+   PR base. In `pull_request_target` that checkout is the base ref, which is main in a staging-default repo (see
    Bootstrap).
 2. The job fetches the head's git objects only, by the event's immutable head SHA (`github.event.pull_request.head.sha`),
    never by ref name, so a moved head ref cannot change what is evaluated. No checkout of head files into the working
@@ -43,7 +43,7 @@ the detector, Review Gate and merge-time checks. It does not add a parallel mech
    staging cuts fail closed. Same-repo ownership never authorizes replay inputs. (Departure, stated: the downstream
    validator accepts any main ancestor; this guard is stricter on purpose, because the replay must describe the
    merge that will actually land.)
-4. The trusted checkout's script replays the slice from those authorized parents under the trusted generator contract below and
+4. The base script replays the slice from those authorized parents under the trusted generator contract below and
    compares the result to the head's tree by object id.
 5. A merge-with-main slice passes only when provenance holds and the replayed result equals the head's tree. Any
    difference, a missing object, a truncated fetch or an API error fails closed.
@@ -73,7 +73,7 @@ second is blocked as out of date after the first merges, rebuilt on M1 and re-ev
 
 ### Trusted generator contract
 
-- **Trusted code** is the trusted checkout's replay script and the downstream's own generator, whose runtime and entry
+- **Trusted code** is the base checkout's replay script and the downstream's own generator, whose runtime and entry
   point the downstream declares in base-controlled config (the canonical guard does not own a repo-specific
   generator). Today's downstream generator is a Node script (`scripts/verification-playwright/bootstrap-manifest.mjs`
   and its imports `sync-tests.js` and `lib/manifest.js`), so the whole base-side directory is the trusted dependency
@@ -88,14 +88,9 @@ second is blocked as out of date after the first merges, rebuilt on M1 and re-ev
 
 ### Bootstrap for a staging-default downstream repo
 
-Correction (slice opt-in review, 2026-12-17): GitHub documents `pull_request_target` as running in the context of the
-repository's DEFAULT branch, so `github.sha` is the default-branch commit recorded when the run was created: staging in a
-staging-default repo, not main. The two-step route below was written against the base-ref reading and is kept as the
-conservative path until the plan owner re-confirms it with live evidence in a staging-default repo.
-
-In a staging-default repo, a fresh `pull_request_target` run loads the guard workflow and its pinned scripts from the staging
-commit recorded for that run. Replay still reads the generator configuration and code from the PR base tree (`BASE_SHA`).
-Keep the two-step route below pending the plan owner's staging-default verification. The supported route is two steps:
+The guard workflow merged into staging activates immediately, but `pull_request_target` checks out the base ref,
+which is main. Main may not yet carry the replay script, the generator or their dependencies, so the slice meant to
+deliver them cannot use them. Re-vendoring the tag is therefore not activation. The supported route is two steps:
 (1) a scripts-first promotion lands the script, generator and dependencies on downstream main with the guard
 workflow unchanged; (2) only then is the guard workflow change activated. Each step carries its own live evidence:
 a staging-default first-promotion run and a main-default activation run. aec is main-default, so an aec promotion
