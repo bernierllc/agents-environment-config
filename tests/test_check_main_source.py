@@ -296,8 +296,8 @@ def _pins():
     return {path: want for want, path in (line.split() for line in body.splitlines())}
 
 
-def test_missing_guard_script_on_base_fails_with_a_clear_message_before_running_them():
-    # Bootstrap artifact: workflow on the base branch before its scripts (was a silent exit 127).
+def test_missing_guard_script_in_trusted_checkout_fails_with_a_clear_message_before_running_them():
+    # Bootstrap artifact: workflow present before its scripts in the trusted checkout (was a silent exit 127).
     missing = WORKFLOW.index("guard script missing in trusted checkout")
     assert missing < WORKFLOW.index("scripts/check-forged-gate-names.py 2>&1")
 

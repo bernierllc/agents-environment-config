@@ -20,7 +20,7 @@ is a second path into `main` besides `staging`, so it should exist only where a 
 - Missing file or missing key: off. Unreadable, not an object, duplicate keys or a non-boolean value: reject, fail
   closed. `staging` needs no file.
 - A symlink or other non-regular file at that path fails closed (a missing file or key, or an explicit `false`, is off).
-- The file is read from the repository's default branch tip (`main` here), not the PR head and not necessarily the PR's
+- The file is read from the default-branch commit recorded when the run was created (`main` here), not the PR head and not necessarily the PR's
   base. A repo whose default branch is not `main` reads it from that branch. In this repo (default branch `main`) a change to it lands on `main`, and main's strict
   up-to-date rule then forces every open slice to be rebuilt and re-evaluated, so no earlier green decision outlives it.
   In a repo whose default branch is `staging`, the policy can change on `staging` while `main` stays at the same commit, so
