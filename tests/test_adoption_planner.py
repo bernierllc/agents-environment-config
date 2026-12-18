@@ -126,6 +126,41 @@ def test_check_ignores_fenced_map_and_requires_delimiter(tmp_path):
     assert inventory.check(nodelim)
 
 
+def test_check_rejects_short_delimiter_and_mismatched_fence(tmp_path):
+    short = tmp_path / "s.md"
+    short.write_text("## Capability map\n\n| Capability | Evidence in repo | Catalog service | Status | Seam |\n|---|\n| email | a | gap | gap | y |\n")
+    assert inventory.check(short)
+    mixed = tmp_path / "m.md"
+    mixed.write_text("## Capability map\n\n~~~\n```\n| Capability | Evidence in repo | Catalog service | Status | Seam |\n|---|---|---|---|---|\n| email | a | gap | gap | y |\n~~~\n")
+    assert inventory.check(mixed)
+
+
+def test_any_catalog_entry_for_a_capability_is_a_valid_pick(tmp_path):
+    catalog = [
+        {"capability": "email", "service": "planned-mail", "status": "planned"},
+        {"capability": "email", "service": "live-mail", "status": "live"},
+    ]
+    assert inventory.check(_plan(tmp_path, "| email | a | live-mail | live | y |"), catalog) == []
+    assert inventory.check(_plan(tmp_path, "| email | a | live-mail | planned | y |"), catalog)
+
+
+def test_empty_repo_plan_passes_its_own_check(tmp_path):
+    repo = tmp_path / "my-app"
+    repo.mkdir()
+    out = tmp_path / "plan.md"
+    assert inventory.main([str(repo), "--out", str(out)]) == 0
+    assert inventory.check(out) == []
+
+
+def test_pipe_in_evidence_path_round_trips(tmp_path):
+    repo = tmp_path / "my-app"
+    repo.mkdir()
+    (repo / "mail|worker.py").write_text("import nodemailer")
+    out = tmp_path / "plan.md"
+    assert inventory.main([str(repo), "--out", str(out)]) == 0
+    assert inventory.check(out) == []
+
+
 def test_bad_catalog_entry_exits_with_message(tmp_path):
     cat = tmp_path / "c.json"
     cat.write_text('[{"capability": "email"}]')

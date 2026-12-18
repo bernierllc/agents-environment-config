@@ -12,7 +12,7 @@ Plan only. This skill never changes the target repo; it writes plan output where
 1. **Target repo** path (or "none": a new idea).
 2. **Goal prompt**: what the user wants the project to become.
 3. **Catalog source**: the service registry or docs the user's platform publishes (an MCP server, a JSON file, or a docs URL). Ask once if missing. Never answer from memory of what services exist.
-4. **Plan store**: where the plan is written (a plan service, or a plan-file directory). Never the target repo itself: if the user names none, ask once.
+4. **Plan store**: where the plan is written (a plan service, or a plan-file directory). Never the target repo itself: if the user names none, ask once. The read-only `adoption-planner` agent writes plan files only; a plan service is written by the calling session from the agent's file.
 
 ## Method
 
@@ -32,4 +32,4 @@ Plan only. This skill never changes the target repo; it writes plan output where
 
 ## Output check
 
-`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/inventory.py" --check <plan-file> [--catalog <catalog.json>]` fails when the capability map is missing, its columns are not Capability, Evidence in repo, Catalog service, Status, Seam, or a row names no service and does not say `gap`. With `--catalog`, a named service must be in the catalog.
+`python3 "${CLAUDE_PLUGIN_ROOT}/scripts/inventory.py" --check <plan-file> [--catalog <catalog.json>]` fails when the capability map is missing, its columns are not Capability, Evidence in repo, Catalog service, Status, Seam, or a row names no service and does not say `gap`. With `--catalog`, a named service and status must be one of the catalog's entries for that capability, and a capability the catalog lacks must be `gap`.
