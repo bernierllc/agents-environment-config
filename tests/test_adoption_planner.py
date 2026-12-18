@@ -237,3 +237,20 @@ def test_load_catalog_rejects_newline_in_service(tmp_path):
     c.write_text('[{"capability": "email", "service": "Mail\\nRelay", "status": "staging"}]')
     with pytest.raises(SystemExit):
         inventory.load_catalog(str(c))
+
+
+def test_check_rejects_renderer_disagreements(tmp_path):
+    ok = "| email | a | mail-service | staging | y |"
+    good = f"{H}\n|---|---|---|---|---|\n{ok}\n"
+    assert inventory.check(_raw(tmp_path, good), CAT) == []
+    extra = "|| email | made-up | mail-service | staging | y |"
+    assert inventory.check(_raw(tmp_path, f"{H}\n|---|---|---|---|---|\n{extra}\n"), CAT)
+    fenced = tmp_path / "f.md"
+    fenced.write_text("```\n    ```\n## Capability map\n" + good + "## Slices\n```\n")
+    assert inventory.check(fenced, CAT)
+    split = tmp_path / "s.md"
+    split.write_text(f"## Capability map\n{H}\n## Capability map\n|---|---|---|---|---|\n{ok}\n")
+    assert inventory.check(split, CAT)
+    commented = tmp_path / "c.md"
+    commented.write_text("<!--\n## Capability map\n" + good + "## Slices\n-->\n")
+    assert inventory.check(commented, CAT)
