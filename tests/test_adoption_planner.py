@@ -40,7 +40,7 @@ def test_catalog_row_is_cited(tmp_path):
 
 def test_check_fails_on_row_without_service(tmp_path):
     errs = inventory.check(_plan(tmp_path, "| auth | a.ts |  | x | y |"))
-    assert errs and "names no catalog service" in errs[0]
+    assert errs and "needs a capability, a service and a status" in errs[0]
 
 
 def test_detects_exact_capabilities(tmp_path):
