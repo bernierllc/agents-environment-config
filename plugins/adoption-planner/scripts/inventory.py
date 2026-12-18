@@ -133,6 +133,8 @@ def load_catalog(path: str) -> list:
                 raise SystemExit(f"catalog entry {i} has a character that cannot be written as UTF-8")
         if any(r[k] != " ".join(r[k].split()) for k in ("capability", "service", "status")):
             raise SystemExit(f"catalog entry {i} has a newline, tab or repeated space; a table cell cannot hold it")
+        if r["capability"] == "none detected":  # the empty-inventory placeholder row's name
+            raise SystemExit(f"catalog entry {i}: 'none detected' is reserved for the empty-inventory row")
         if (r["service"] == "gap") != (r["status"] == "gap"):  # the same pairing rule `check` enforces on rows
             raise SystemExit(f"catalog entry {i}: gap must be in both the service and the status, or in neither")
     return rows
@@ -213,8 +215,9 @@ def main(argv=None) -> int:
         try:
             with target.open("xb") as f:  # never overwrite an existing file
                 f.write(data)
-        except FileExistsError:
-            raise  # another writer made it; it is not ours to remove
+        except (FileExistsError, FileNotFoundError) as e:
+            # FileExistsError: another writer made it, so it is not ours to remove
+            raise SystemExit(f"--out {a.out} cannot be created: {e.strerror}")
         except OSError:
             if target.is_file() and target.stat().st_size < len(data):
                 target.unlink()  # a partial plan would block the retry with FileExistsError

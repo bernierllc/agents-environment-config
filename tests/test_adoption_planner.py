@@ -351,3 +351,13 @@ def test_catalog_with_a_lone_gap_is_rejected_so_generated_plans_always_pass_chec
             inventory.load_catalog(str(cat))
     cat.write_text(json.dumps([{"capability": "auth", "service": "gap", "status": "gap"}]))
     assert inventory.load_catalog(str(cat))
+
+
+def test_reserved_catalog_name_and_missing_out_parent_exit_cleanly(tmp_path):
+    cat = tmp_path / "cat.json"
+    cat.write_text(json.dumps([{"capability": "none detected", "service": "svc", "status": "live"}]))
+    with pytest.raises(SystemExit, match="reserved"):
+        inventory.load_catalog(str(cat))
+    repo = _tiny_repo(tmp_path)
+    with pytest.raises(SystemExit, match="cannot be created"):
+        inventory.main([str(repo), "--out", str(tmp_path / "no-such-dir" / "plan.md")])
