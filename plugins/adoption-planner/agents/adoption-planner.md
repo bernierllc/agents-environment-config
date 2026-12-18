@@ -1,6 +1,6 @@
 ---
 name: adoption-planner
-description: Read-only planner. Given a repository path and a goal, inventories the repo, maps capabilities to a service catalog or a gap, and writes slices as a plan. Use when the user asks how to move an existing project onto a service platform.
+description: Plan-only agent that never edits the target repo (by instruction, not by tool restriction: it needs Bash for the inventory script and Write for the plan file). Given a repository path and a goal, inventories the repo, maps capabilities to a service catalog or a gap, and writes slices as a plan. Use when the user asks how to move an existing project onto a service platform.
 tools: Read, Grep, Glob, Bash, Write
 skills:
   - adoption-planner:adoption-planner
