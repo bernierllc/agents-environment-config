@@ -92,7 +92,7 @@ def capability_map(inv: dict, catalog: list) -> str:
 def render_plan(repo: Path, inv: dict, catalog: list) -> str:
     steps = "\n".join(f"- Slice {i}: move {cap} behind one adapter; dual-run, cut over, keep rollback." for i, cap in enumerate(inv, 1))
     return (
-        f"# Adoption plan: {repo.name}\n\n## Capability map\n\n{capability_map(inv, catalog)}\n\n"
+        f"# Adoption plan: {_plain(repo.name)}\n\n## Capability map\n\n{capability_map(inv, catalog)}\n\n"
         f"## Slices\n\n{steps or '- none found'}\n\n## Not inspected\n\n"
         "Everything beyond file names and dependency strings; the agent reads call sites to confirm.\n"
     )
@@ -128,9 +128,11 @@ def check(plan: Path, catalog: list | None = None) -> list:
         return ["the plan contains a line separator other than a newline"]
     lines = text.split("\n")
     heading = re.compile(r" {0,3}#{1,6}(?: |$)")
-    named = [ln for ln in lines if heading.match(ln) and ln.strip("# \t").lower() == "capability map"]
+    # The phrase may appear on one line only, and that line is the exact heading. This closes every
+    # heading spelling (tab, closing hashes, Setext) without a Markdown parser.
+    named = [ln for ln in lines if "capability map" in " ".join(ln.lower().split())]
     if named != ["## Capability map"]:
-        return ["the plan needs exactly one heading named Capability map, written exactly '## Capability map'"]
+        return ["the phrase 'capability map' must appear on exactly one line of the plan: the heading '## Capability map'"]
     body, in_map = [], False
     for n, raw in enumerate(lines, 1):
         # No Markdown parsing: a fence or HTML comment anywhere up to the end of the map section

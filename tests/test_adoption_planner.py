@@ -275,3 +275,24 @@ def test_generated_plan_with_comment_opener_passes_check(tmp_path):
     plan = tmp_path / "g.md"
     plan.write_text("## Capability map\n" + table + "\n")
     assert inventory.check(plan, cat) == []
+
+
+def test_check_round8_inputs(tmp_path):
+    ok = "| email | a | mail-service | staging | y |"
+    good = f"{H}\n|---|---|---|---|---|\n{ok}\n"
+    bad = f"{H}\n|---|---|---|---|---|\n| email | a | invented | live | y |\n"
+    tab = tmp_path / "t.md"
+    tab.write_text(f"##\tCapability map\n{bad}\n## Capability map\n{good}")
+    assert inventory.check(tab, CAT)
+    setext = tmp_path / "x.md"
+    setext.write_text(f"Capability map\n--------------\n{bad}\n## Capability map\n{good}")
+    assert inventory.check(setext, CAT)
+
+
+def test_generated_plan_with_odd_directory_name_passes_check(tmp_path):
+    repo = tmp_path / "my<!--app\u2028x"
+    repo.mkdir()
+    text = inventory.render_plan(repo, {"email": ["mail.txt"]}, CAT)
+    plan = tmp_path / "o.md"
+    plan.write_text(text)
+    assert inventory.check(plan, CAT) == []
