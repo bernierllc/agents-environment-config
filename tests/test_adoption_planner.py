@@ -98,7 +98,7 @@ def test_check_rejects_invented_service_blank_indented_and_missing_map(tmp_path)
     assert inventory.check(_plan(tmp_path, "| email | a | made-up | x | y |"), catalog)
     assert inventory.check(_plan(tmp_path, "  | email | a |  | x | y |"))
     assert inventory.check(_plan(tmp_path, "| email | a | mail-service | staging | y |"), catalog) == []
-    assert inventory.check(_plan(tmp_path, "| email | a | gap | gap | y |"), catalog) == []
+    assert inventory.check(_plan(tmp_path, "| email | a | gap | gap | y |"), catalog)  # covered capability cannot be gap
     none = tmp_path / "none.md"
     none.write_text("# plan\n")
     assert inventory.check(none)
