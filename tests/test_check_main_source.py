@@ -298,7 +298,7 @@ def _pins():
 
 def test_missing_guard_script_on_base_fails_with_a_clear_message_before_running_them():
     # Bootstrap artifact: workflow on the base branch before its scripts (was a silent exit 127).
-    missing = WORKFLOW.index("guard script missing on base")
+    missing = WORKFLOW.index("guard script missing in trusted checkout")
     assert missing < WORKFLOW.index("scripts/check-forged-gate-names.py 2>&1")
 
 
@@ -426,8 +426,8 @@ def test_a_symlinked_config_fails_closed_not_off(tmp_path, target):
     assert p.returncode == 1 and "malformed, failing closed" in p.stdout + p.stderr
 
 
-def test_the_policy_file_comes_from_the_trusted_github_sha_checkout_never_the_pr_head():
-    # The opt-in is read from the cwd, which is this checkout; it must be github.sha (the default branch tip), never the PR head.
+def test_every_checkout_step_pins_ref_to_github_sha_never_the_pr_head():
+    # The opt-in is read from the cwd, which is this checkout; every checkout ref must be github.sha (the default-branch commit recorded when the run was created), never the PR head.
     steps = [s for j in DOC["jobs"].values() for s in j["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
     assert steps and all(s["with"]["ref"] == "${{ github.sha }}" for s in steps)
 
@@ -481,7 +481,7 @@ def test_a_forged_same_name_job_fails_the_job_even_from_staging(tmp_path):
 def test_a_missing_guard_script_fails_the_job_with_a_message_not_127(tmp_path, script):
     code, out = _run_workflow_step(tmp_path, "staging", drop_script=script)
     assert code == 1
-    assert f"guard script missing on base: scripts/{script}" in out
+    assert f"guard script missing in trusted checkout: scripts/{script}" in out
 
 
 @pytest.mark.parametrize("script", GUARD_SCRIPTS)
@@ -489,6 +489,6 @@ def test_a_stale_guard_script_fails_the_job_until_the_copy_set_is_revendored(tmp
     # An older replay beside this workflow must not judge slices; even staging is refused until the set matches.
     code, out = _run_workflow_step(tmp_path / "stale", "staging", stale_script=script)
     assert code == 1
-    assert f"guard script stale on base: scripts/{script}" in out and "Re-vendor" in out
+    assert f"guard script stale in trusted checkout: scripts/{script}" in out and "Re-vendor" in out
     code, out = _run_workflow_step(tmp_path / "revendored", "staging")
     assert code == 0, out

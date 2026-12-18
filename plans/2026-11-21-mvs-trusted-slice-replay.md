@@ -21,15 +21,15 @@ merge commit and cut a plain slice, or use a `hotfix/*` branch.
 
 ## Correct fix: a trusted replay
 
-The guard runs the BASE ref's script and generator over fetched head objects. It never runs the
+The guard runs the trusted checkout's script and generator (the default branch's commit recorded when the run was created; see the slice opt-in plan) over fetched head objects. It never runs the
 head's generator.
 
 Incumbent: a downstream `scripts/check-main-source.sh` already replays with `git merge-tree` and regenerates
 manifests. What is missing is trusted execution of that replay, so this plan extends the existing guard and keeps
 the detector, Review Gate and merge-time checks. It does not add a parallel mechanism.
 
-1. The trusted-base checkout (already in the guard) supplies the script and the generator from the
-   PR base. In `pull_request_target` that checkout is the base ref, which is main in a staging-default repo (see
+1. The trusted checkout (already in the guard) supplies the script and the generator. In `pull_request_target` that
+   checkout is the default branch's commit, which is main in a staging-default repo (see
    Bootstrap).
 2. The job fetches the head's git objects only, by the event's immutable head SHA (`github.event.pull_request.head.sha`),
    never by ref name, so a moved head ref cannot change what is evaluated. No checkout of head files into the working

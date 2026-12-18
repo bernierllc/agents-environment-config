@@ -146,18 +146,18 @@ jobs:
           pins_ok=1
           while read -r want guard_script; do
             if [ ! -f "$guard_script" ]; then
-              echo "::error::guard script missing on base: $guard_script. Land the scripts and this workflow together."
+              echo "::error::guard script missing in trusted checkout: $guard_script. Land the scripts and this workflow together."
               pins_ok=0
               continue
             fi
             got=$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$guard_script")
             if [ "$got" != "$want" ]; then
-              echo "::error::guard script stale on base: $guard_script (sha256 $got, pinned $want). Re-vendor the complete released copy set."
+              echo "::error::guard script stale in trusted checkout: $guard_script (sha256 $got, pinned $want). Re-vendor the complete released copy set."
               pins_ok=0
             fi
           done <<'PINS'
           291e639cd7cf78d3c8f573e304f6728ae71fa20d87d17eb77d2f3453d3f53b41  scripts/check-forged-gate-names.py
-          178f1662caa5640b27b2d8e30afe39279f572fc24575dccf2623ca5023e11aa4  scripts/check-main-source.sh
+          588c1f80ec19bc0aeb0205e4e6c4702d417ca90209cc434b9cc32122159fc856  scripts/check-main-source.sh
           37d0d031fb0742b7d1d23e418ec4f75d235fbe3d13a198b7d0d2eea7edb39659  scripts/check-slice-provenance.sh
           581e905e253299b7cd2aea781a53e149e88156d9e59e6976c30035472389a32b  scripts/replay-promote-slice.py
           PINS

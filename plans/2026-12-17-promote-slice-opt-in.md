@@ -15,17 +15,18 @@ is a second path into `main` besides `staging`, so it should exist only where a 
 ## Fix
 
 - `.github/promotion-guard.json`, key `allow_promote_slices` (boolean), read from the trusted checkout (the workflow
-  checks out `github.sha`, the default branch's tip under `pull_request_target`, never the PR head). Same file and trust model as the extra-protected-checks
-  opt-in.
+  checks out `github.sha`, the default-branch commit recorded when the run was created, never the PR head). Same trust model as the proposed shared extra-protected-checks
+  file (today the detector reads `EXTRA_PROTECTED_CHECKS`).
 - Missing file or missing key: off. Unreadable, not an object, duplicate keys or a non-boolean value: reject, fail
   closed. `staging` needs no file.
-- A symlink or other non-regular file at that path fails closed; only an absent path means off.
+- A symlink or other non-regular file at that path fails closed (a missing file or key, or an explicit `false`, is off).
 - The file is read from the repository's default branch tip (`main` here), not the PR head and not necessarily the PR's
   base. A repo whose default branch is not `main` reads it from that branch. In this repo (default branch `main`) a change to it lands on `main`, and main's strict
   up-to-date rule then forces every open slice to be rebuilt and re-evaluated, so no earlier green decision outlives it.
   In a repo whose default branch is `staging`, the policy can change on `staging` while `main` stays at the same commit, so
-  main's up-to-date rule alone does not force a fresh evaluation; that repo must re-run the guard on its open slices after
-  changing the file.
+  main's up-to-date rule alone does not force a fresh evaluation; that repo must fire a fresh `pull_request_target` event on each open slice after changing the file (edit the PR title)
+  and check its result before merging: GitHub's Re-run jobs reuses the original `github.sha`, so a rerun can re-read the old
+  policy and publish a new green check.
   This assumes `main` advances by a merge commit (the protected promotion path). A repo that lets `main` fast-forward to a
   commit already carrying the opt-out can keep an earlier green slice up to date, because the freshness check keys on
   PR, head SHA and run attempt, not on the base it evaluated; such a repo must not fast-forward `main`.
