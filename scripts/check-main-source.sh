@@ -50,7 +50,7 @@ def obj(kv):
     return dict(kv)
 def bad(c): raise ValueError(c)'
   # Slice admission is a per-repo opt-in, default off: .github/promotion-guard.json {"allow_promote_slices": true},
-  # read from the trusted checkout (the workflow checks out the base's github.sha, never the PR head; cwd is its root).
+  # read from the trusted checkout (the workflow checks out github.sha, the default branch's tip, never the PR head; cwd is its root).
   # A missing file means off; an unreadable, malformed or non-boolean one fails closed.
   rc=0
   python3 -I -c "$strict_json_py"'
