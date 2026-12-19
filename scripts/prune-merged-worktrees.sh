@@ -285,7 +285,7 @@ idle_hours() {
 # Returns 0 with the reason in NESTED_WHY when the worktree is kept, or 1 when it may be removed; NESTED_FORCE is then
 # --force when it holds submodules (git refuses to remove a worktree that contains submodules without it).
 nested_checkout_reason() { # path
-  local p="$1" subs g d rel line gd mods tips remote url out c ok tip m seen="" found=0
+  local p="$1" subs g d rel line gd mods tips remote url out c ok tip m hold_why seen="" found=0
   NESTED_WHY="" NESTED_FORCE=""
   gd="$(git -C "$p" rev-parse --absolute-git-dir 2>/dev/null)"
   # node_modules is searched too: a git dependency or linked checkout there can hold uncommitted work
@@ -298,6 +298,10 @@ nested_checkout_reason() { # path
     # a find that failed part-way ends the list with an empty record: keep the tree (fails closed, as env_data_reason)
     [ -n "$g" ] || { NESTED_WHY="holds a nested checkout and the tree could not be fully searched"; return 0; }
     found=1; d="${g%/.git}"; rel="${d#"$p"/}"
+    # a hold on the submodule checkout (its path or its checked-out branch) keeps the parent, as a hold on the parent does
+    if hold_why="$(held_reason "$d" "$(git -C "$d" branch --show-current 2>/dev/null)")"; then
+      NESTED_WHY="submodule $rel is held ($hold_why)"; return 0
+    fi
     # shortcut: a submodule path with spaces never matches here, so its worktree is kept (fails closed)
     # field 2 of each status line is the path; compared as a string (awk -v would unescape and compare numerically)
     line="$(while IFS= read -r l; do read -r _ sp _ <<<"$l"; [ "$sp" = "$rel" ] && printf '%s\n' "$l"; done <<<"$subs")"
