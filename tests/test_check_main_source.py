@@ -296,9 +296,9 @@ def _pins():
     return {path: want for want, path in (line.split() for line in body.splitlines())}
 
 
-def test_missing_guard_script_on_base_fails_with_a_clear_message_before_running_them():
-    # Bootstrap artifact: workflow on the base branch before its scripts (was a silent exit 127).
-    missing = WORKFLOW.index("guard script missing on base")
+def test_missing_guard_script_in_trusted_checkout_fails_with_a_clear_message_before_running_them():
+    # Bootstrap artifact: workflow present before its scripts in the trusted checkout (was a silent exit 127).
+    missing = WORKFLOW.index("guard script missing in trusted checkout")
     assert missing < WORKFLOW.index("scripts/check-forged-gate-names.py 2>&1")
 
 
@@ -330,7 +330,7 @@ OWN_JOB_ONLY = json.dumps({"total_count": 1, "check_runs": [{
 
 def _run_workflow_step(tmp_path, head_ref, list_fails=False, list_json=OWN_JOB_ONLY,
                        run_path_event=".github/workflows/main-via-staging.yml\tpull_request_target",
-                       head_repo="my-org/my-repo", drop_script=None, stale_script=None):
+                       head_repo="my-org/my-repo", drop_script=None, stale_script=None, guard_config=None):
     """Run the guard step's shell body with a fake `gh`; return (exit code, combined output)."""
     step = _step("decide")
     root = Path(__file__).resolve().parent.parent
@@ -340,6 +340,9 @@ def _run_workflow_step(tmp_path, head_ref, list_fails=False, list_json=OWN_JOB_O
         if name != drop_script:
             data = (root / "scripts" / name).read_bytes()
             (work / "scripts" / name).write_bytes(data + b"\n# an older copy\n" if name == stale_script else data)
+    if guard_config is not None:
+        (work / ".github").mkdir()
+        (work / ".github" / "promotion-guard.json").write_text(guard_config)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True)
     gh = bin_dir / "gh"
@@ -381,9 +384,71 @@ def test_a_disallowed_branch_fails_the_job_naming_the_head(tmp_path):
     assert "feat/x" in out and "staging" in out
 
 
+OPT_IN = '{"allow_promote_slices": true}'
+SLICE = "promote/2026-11-22-1"
+
+
+def _slice(tmp_path, config):
+    """Run the script itself on a slice head from a checkout holding `config` (None: no file)."""
+    if config is not None:
+        (tmp_path / ".github").mkdir()
+        (tmp_path / ".github" / "promotion-guard.json").write_text(config)
+    env = {**os.environ, "HEAD_REF": SLICE, "HEAD_REPO": "o/r", "REPO": "o/r", "HEAD_SHA": "deadbeef"}
+    p = subprocess.run(["bash", str(SCRIPT)], cwd=tmp_path, env=env, capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+def test_slice_admission_is_off_by_default_when_the_repo_has_no_config(tmp_path):
+    code, out = _slice(tmp_path, None)
+    assert code == 1 and "has not opted in" in out
+
+
+@pytest.mark.parametrize("config", ["{}", '{"allow_promote_slices": false}'])
+def test_slice_admission_stays_off_unless_the_flag_is_true(tmp_path, config):
+    code, out = _slice(tmp_path, config)
+    assert code == 1 and "has not opted in" in out
+
+
+@pytest.mark.parametrize("config", ["", "not json", "[]", '{"allow_promote_slices": "true"}',
+                                    '{"allow_promote_slices": 1}', '{"allow_promote_slices": true, "allow_promote_slices": true}'])
+def test_a_malformed_config_fails_closed(tmp_path, config):
+    code, out = _slice(tmp_path, config)
+    assert code == 1 and "malformed, failing closed" in out
+
+
+@pytest.mark.parametrize("target", ["real.json", "missing.json"])
+def test_a_symlinked_config_fails_closed_not_off(tmp_path, target):
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "real.json").write_text(OPT_IN)
+    (tmp_path / ".github" / "promotion-guard.json").symlink_to(target)
+    env = {**os.environ, "HEAD_REF": SLICE, "HEAD_REPO": "o/r", "REPO": "o/r", "HEAD_SHA": "deadbeef"}
+    p = subprocess.run(["bash", str(SCRIPT)], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert p.returncode == 1 and "malformed, failing closed" in p.stdout + p.stderr
+
+
+def test_every_checkout_step_pins_ref_to_github_sha_never_the_pr_head():
+    # The opt-in is read from the cwd, which is this checkout; every checkout ref must be github.sha (the default-branch commit recorded when the run was created), never the PR head.
+    steps = [s for j in DOC["jobs"].values() for s in j["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert steps and all(s["with"]["ref"] == "${{ github.sha }}" for s in steps)
+
+
+def test_an_opted_in_repo_reaches_the_trusted_replay(tmp_path):
+    code, out = _slice(tmp_path, OPT_IN)
+    assert code == 1 and "trusted replay does not hold" in out
+
+
+def test_staging_needs_no_config(tmp_path):
+    assert _run("staging") == 0
+
+
+def test_this_repo_ships_slice_admission_off():
+    cfg = json.loads((SCRIPT.parent.parent / ".github" / "promotion-guard.json").read_text())
+    assert cfg == {"allow_promote_slices": False}
+
+
 def test_a_promote_slice_whose_replay_cannot_run_fails_the_job(tmp_path):
     # HEAD_SHA is not a commit here, so the replay rejects before any fetch or API call.
-    code, out = _run_workflow_step(tmp_path, "promote/2026-11-22-1")
+    code, out = _run_workflow_step(tmp_path, "promote/2026-11-22-1", guard_config=OPT_IN)
     assert code == 1
     assert "trusted replay does not hold" in out and "or a promote slice whose trusted replay holds" in out
 
@@ -416,7 +481,7 @@ def test_a_forged_same_name_job_fails_the_job_even_from_staging(tmp_path):
 def test_a_missing_guard_script_fails_the_job_with_a_message_not_127(tmp_path, script):
     code, out = _run_workflow_step(tmp_path, "staging", drop_script=script)
     assert code == 1
-    assert f"guard script missing on base: scripts/{script}" in out
+    assert f"guard script missing in trusted checkout: scripts/{script}" in out
 
 
 @pytest.mark.parametrize("script", GUARD_SCRIPTS)
@@ -424,6 +489,6 @@ def test_a_stale_guard_script_fails_the_job_until_the_copy_set_is_revendored(tmp
     # An older replay beside this workflow must not judge slices; even staging is refused until the set matches.
     code, out = _run_workflow_step(tmp_path / "stale", "staging", stale_script=script)
     assert code == 1
-    assert f"guard script stale on base: scripts/{script}" in out and "Re-vendor" in out
+    assert f"guard script stale in trusted checkout: scripts/{script}" in out and "Re-vendor" in out
     code, out = _run_workflow_step(tmp_path / "revendored", "staging")
     assert code == 0, out

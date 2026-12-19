@@ -5,6 +5,7 @@ which stay, and when node_modules is stripped. `gh` is the only fake (third part
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "prune-merged-worktrees.sh"
+NET = "https://example.invalid/"
 OLD = time.time() - 10 * 86400  # 10 days ago: past both the remove and the strip thresholds
 
 
@@ -28,7 +30,12 @@ def age(worktree: Path) -> None:
 
 
 @pytest.fixture
-def env(tmp_path: Path):
+def env(tmp_path: Path, monkeypatch):
+    # https://example.invalid/<x> reaches <tmp_path>/<x>: submodule remotes look like network remotes (a local path
+    # never proves a push) while staying on disk. Set for the tests' own git calls and the script alike.
+    cfg = tmp_path / "gitconfig"
+    cfg.write_text(f'[url "file://{tmp_path}/"]\n\tinsteadOf = {NET}\n[protocol "file"]\n\tallow = always\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
     root = tmp_path / "projects"
     remote = tmp_path / "remote.git"
     repo = root / "app"
@@ -79,7 +86,8 @@ def add_worktree(repo: Path, name: str, *, push: bool, commit: bool = True, deta
 
 
 def run(env: dict, **extra: str) -> str:
-    r = subprocess.run(["bash", str(SCRIPT)], env={**env["env"], **extra}, capture_output=True, text=True, timeout=60)
+    # /bin/bash: the bash macOS ships (3.2) is the one the script must run under
+    r = subprocess.run(["/bin/bash", str(SCRIPT)], env={**env["env"], **extra}, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     return r.stdout
 
@@ -258,6 +266,177 @@ def test_worktree_holding_a_nested_checkout_is_kept(env):
     out = run(env)
     assert (outer / "nested" / "wip.txt").read_text() == "uncommitted", out
     assert "nested worktree" in out
+
+
+def with_submodule(env, tmp_path: Path, name: str) -> tuple[Path, Path]:
+    """A worktree whose branch carries a pushed submodule `lib`, initialised: (worktree, its lib checkout)."""
+    lib_remote, lib = tmp_path / "lib.git", tmp_path / "lib-src"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(lib_remote)], check=True)
+    lib.mkdir()
+    git(lib, "init", "-q", "-b", "main")
+    git(lib, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "lib")
+    git(lib, "push", "-q", str(lib_remote), "main")
+    wt = add_worktree(env["repo"], name, push=False, commit=False)
+    git(wt, "submodule", "add", "-q", NET + "lib.git", "lib")
+    git(wt, "commit", "-qm", "add lib")
+    git(wt, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
+    git(env["repo"], "fetch", "-q", "origin")
+    sub = wt / "lib"
+    git(sub, "config", "user.email", "t@example.com")
+    git(sub, "config", "user.name", "t")
+    return wt, sub
+
+
+def test_worktree_whose_submodules_are_clean_and_pushed_is_removed(env, tmp_path):
+    wt, _ = with_submodule(env, tmp_path, "subclean")
+    age(wt)
+    out = run(env)
+    assert not wt.exists(), out
+    assert "removed" in out
+
+
+def record_submodule(env, wt: Path, name: str) -> None:
+    """The superproject records (and pushes) the submodule's current commit, so the outer worktree is clean again."""
+    git(wt, "add", "lib")
+    git(wt, "commit", "-qm", "bump lib")
+    git(wt, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
+    git(env["repo"], "fetch", "-q", "origin")
+
+
+# Each state is invisible to the outer worktree's own status (or made so), so only the submodule check can keep it:
+# a linked worktree's submodule repo lives in that worktree's git dir and `worktree remove --force` deletes all of it.
+@pytest.mark.parametrize("state, reason", [
+    ("moved", "submodule lib is not at the recorded commit"),
+    ("unpushed", "submodule lib has a commit no live remote branch contains"),
+    ("hidden_untracked", "submodule lib has uncommitted changes or untracked files"),
+    ("stash", "submodule lib has a stash"),
+    ("local_branch", "submodule lib has a commit no live remote branch contains"),
+    ("stale_remote_ref", "submodule lib has a commit no live remote branch contains"),
+    ("foreign_clone", "lib is a separate clone or worktree"),
+    ("tag", "submodule lib has a commit no live remote branch contains"),
+    ("linked_worktree", "submodule lib has other worktrees"),
+    ("local_remote", "submodule lib has a commit no live remote branch contains"),
+    ("deinit", "holds submodule repo old with no checked checkout"),
+])
+def test_worktree_with_an_unsafe_submodule_is_kept(env, tmp_path, state, reason):
+    name = f"sub{state.replace('_', '')}"
+    wt, sub = with_submodule(env, tmp_path, name)
+    lib_remote = tmp_path / "lib.git"
+    if state == "moved":  # ignore=all hides the moved gitlink from the outer status
+        git(wt, "config", "submodule.lib.ignore", "all")
+        git(sub, "commit", "-q", "--allow-empty", "-m", "local only")
+    elif state == "unpushed":
+        git(sub, "commit", "-q", "--allow-empty", "-m", "local only")
+        record_submodule(env, wt, name)
+    elif state == "hidden_untracked":  # ignore=all hides it from the outer status, showUntrackedFiles=no from a plain one
+        git(wt, "config", "submodule.lib.ignore", "all")
+        git(sub, "config", "status.showUntrackedFiles", "no")
+        (sub / "notes.txt").write_text("uncommitted")
+    elif state == "stash":
+        (sub / "f.txt").write_text("work")
+        git(sub, "add", "f.txt")
+        git(sub, "stash", "-q")
+    elif state == "local_branch":
+        git(sub, "checkout", "-qb", "side")
+        git(sub, "commit", "-q", "--allow-empty", "-m", "side only")
+        git(sub, "checkout", "-q", "-")
+    elif state == "stale_remote_ref":  # pushed, recorded, then the branch is deleted remotely (a squash-merge cleanup)
+        git(sub, "commit", "-q", "--allow-empty", "-m", "feat")
+        git(sub, "push", "-q", "origin", "HEAD:refs/heads/feat")
+        record_submodule(env, wt, name)
+        subprocess.run(["git", "-C", str(lib_remote), "update-ref", "-d", "refs/heads/feat"], check=True)
+        assert git(sub, "branch", "-r", "--contains", "HEAD")  # the stale origin/feat still claims it
+    elif state == "foreign_clone":  # a plain clone at the submodule path, at the recorded commit
+        head = git(sub, "rev-parse", "HEAD")
+        shutil.rmtree(sub)
+        subprocess.run(["git", "clone", "-q", str(lib_remote), str(sub)], check=True)
+        git(sub, "checkout", "-q", head)
+    elif state == "tag":  # an annotated tag is the only ref left on an unpushed commit
+        git(sub, "commit", "-q", "--allow-empty", "-m", "tagged only")
+        git(sub, "tag", "-a", "v9", "-m", "v9")
+        git(sub, "reset", "-q", "--hard", "HEAD~1")
+    elif state == "linked_worktree":  # its HEAD lives in modules/lib/worktrees/, invisible to the submodule checkout
+        git(sub, "worktree", "add", "-q", "--detach", str(tmp_path / "elsewhere"))
+        git(tmp_path / "elsewhere", "commit", "-q", "--allow-empty", "-m", "elsewhere only")
+    elif state == "local_remote":  # a local path remote proves nothing, even one that really holds the commit
+        subprocess.run(["git", "init", "-q", "--bare", str(tmp_path / "mirror.git")], check=True)
+        git(sub, "remote", "add", "mirror", str(tmp_path / "mirror.git"))
+        git(sub, "checkout", "-qb", "side")
+        git(sub, "commit", "-q", "--allow-empty", "-m", "side only")
+        git(sub, "push", "-q", "mirror", "side")
+        git(sub, "checkout", "-q", "-")
+    elif state == "deinit":  # a second submodule with an unpushed branch, deinitialised: its repo stays in modules/
+        git(wt, "submodule", "add", "-q", NET + "lib.git", "old")
+        git(wt / "old", "config", "user.email", "t@example.com")
+        git(wt / "old", "config", "user.name", "t")
+        git(wt / "old", "checkout", "-q", "-b", "mywork")
+        git(wt / "old", "commit", "-q", "--allow-empty", "-m", "unpushed")
+        git(wt, "add", "old")
+        git(wt, "commit", "-q", "-m", "add old")
+        git(wt, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
+        git(env["repo"], "fetch", "-q", "origin")
+        git(wt, "submodule", "deinit", "-q", "-f", "old")
+    age(wt)
+    out = run(env)
+    assert wt.exists() and (sub / ".git").exists(), out
+    assert reason in out, out
+
+
+def test_a_submodule_branch_behind_a_live_tip_is_removed(env, tmp_path):
+    """The recorded commit need not be a tip: reachable from one the remote advertises is pushed."""
+    wt, sub = with_submodule(env, tmp_path, "subbehind")
+    lib = tmp_path / "lib-src"
+    git(lib, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "later")
+    git(lib, "push", "-q", str(tmp_path / "lib.git"), "main")
+    git(sub, "fetch", "-q", "origin")
+    age(wt)
+    out = run(env)
+    assert not wt.exists(), out
+
+
+def test_a_submodule_commit_pushed_elsewhere_and_built_on_is_removed_without_a_prior_fetch(env, tmp_path):
+    """The remote's tip is not in the submodule repo yet: the script fetches it before deciding."""
+    wt, sub = with_submodule(env, tmp_path, "submoved")
+    git(sub, "commit", "-q", "--allow-empty", "-m", "mine")
+    record_submodule(env, wt, "submoved")
+    lib = tmp_path / "lib-src"
+    git(lib, "fetch", "-q", str(sub), "HEAD")
+    git(lib, "merge", "-q", "--ff-only", "FETCH_HEAD")
+    git(lib, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "later")
+    git(lib, "push", "-q", str(tmp_path / "lib.git"), "main")
+    age(wt)
+    out = run(env)
+    assert not wt.exists(), out
+
+
+@pytest.mark.parametrize("setup", ["first_url_is_self", "set_url_add"])
+def test_a_remote_with_a_local_url_among_several_proves_nothing(env, tmp_path, setup):
+    """git reads a remote's first URL; `config --get` returns the last. Any local URL disqualifies the remote."""
+    name = "submulti" + setup.replace("_", "")
+    wt, sub = with_submodule(env, tmp_path, name)
+    gd = git(sub, "rev-parse", "--absolute-git-dir")
+    if setup == "first_url_is_self":
+        git(sub, "config", "--unset-all", "remote.origin.url")
+        git(sub, "config", "--add", "remote.origin.url", gd)
+        git(sub, "config", "--add", "remote.origin.url", NET + "lib.git")
+    else:  # created on a local path, then a network URL added: a usual push-to-several setup
+        git(sub, "remote", "add", "backup", gd)
+        git(sub, "remote", "set-url", "--add", "backup", NET + "lib.git")
+        git(sub, "remote", "remove", "origin")
+    git(sub, "commit", "-q", "--allow-empty", "-m", "recorded but never pushed")
+    record_submodule(env, wt, name)
+    age(wt)
+    out = run(env)
+    assert wt.exists() and (sub / ".git").exists(), out
+    assert "submodule lib has a commit no live remote branch contains" in out, out
+
+
+def test_a_submodule_branch_named_config_is_not_taken_for_a_module_repo(env, tmp_path):
+    wt, sub = with_submodule(env, tmp_path, "subcfg")
+    git(sub, "branch", "config")  # refs/heads/config: a file named config inside modules/lib
+    age(wt)
+    out = run(env)
+    assert not wt.exists(), out
 
 
 def test_main_checkout_is_never_stripped_through_a_symlinked_root(env, tmp_path):
@@ -639,6 +818,15 @@ def test_held_idle_worktree_keeps_its_dependencies(env, tmp_path, low_disk):
     out = run(env, **extra)
     assert wt.exists() and (wt / "node_modules" / "pkg" / "index.js").exists(), out
     assert "stripped" not in out
+
+
+def test_hold_on_a_submodule_checkout_keeps_its_parent_worktree(env, tmp_path):
+    # contrast: test_worktree_whose_submodules_are_clean_and_pushed_is_removed, same fixture with no hold
+    wt, sub = with_submodule(env, tmp_path, "subheld")
+    age(wt)
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(sub))))
+    assert wt.exists() and sub.exists(), out
+    assert "is held" in out, out
 
 
 def test_hold_by_real_path_matches_when_the_scan_root_is_a_symlink(env, tmp_path):
@@ -1145,3 +1333,289 @@ def test_an_idle_worktree_whose_name_has_a_newline_is_stripped_without_hanging(e
     env["open"].write_text(f"oldfrag {git(wt, 'rev-parse', 'HEAD')}\n")  # an open PR keeps the worktree, so only the strip pass touches it
     out = run(env)  # a regression hangs here until run_raw's 60s timeout raises
     assert wt.exists() and not (wt / "node_modules").exists(), out
+
+
+# --- defects found in the 2026-12-09 thread sweep ---------------------------------------------------------------
+
+
+def run_args(env: dict, *args: str, **extra: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", str(SCRIPT), *args], env={**env["env"], **extra}, capture_output=True, text=True, timeout=60)
+
+
+def test_help_prints_usage_and_cleans_nothing(env):
+    wt = add_worktree(env["repo"], "done", push=True)
+    env["merged"].write_text(f"done {git(wt, 'rev-parse', 'HEAD')}\n")
+    r = run_args(env, "--help", DRY_RUN="0")
+    assert r.returncode == 0 and "Usage:" in r.stdout
+    assert wt.exists(), "--help must not run a cleanup"
+
+
+def test_unknown_argument_is_refused_before_any_cleanup(env):
+    wt = add_worktree(env["repo"], "done", push=True)
+    env["merged"].write_text(f"done {git(wt, 'rev-parse', 'HEAD')}\n")
+    r = run_args(env, "--bogus")
+    assert r.returncode == 2 and "unknown argument" in r.stderr
+    assert wt.exists()
+
+
+def test_projects_root_that_is_not_a_directory_fails_loudly(env, tmp_path):
+    r = run_args(env, PROJECTS_ROOT=str(tmp_path / "missing"))
+    assert r.returncode == 2 and "not a directory" in r.stderr
+
+
+def test_projects_root_without_repositories_fails_loudly(env, tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    r = run_args(env, PROJECTS_ROOT=str(empty))
+    assert r.returncode == 2 and "no repository found" in r.stderr
+
+
+def test_every_kept_worktree_says_why(env):
+    dirty = add_worktree(env["repo"], "dirty", push=True)
+    (dirty / "dirty.txt").write_text("edited")
+    unmerged = add_worktree(env["repo"], "unmerged", push=False)
+    for wt in (dirty, unmerged):
+        age(wt)
+    out = run(env)
+    assert f"keep    {dirty}" in out and "uncommitted" in out
+    assert f"keep    {unmerged}" in out and "no merged PR" in out
+
+
+def test_branch_is_reported_removed_only_when_it_is_gone(env, tmp_path):
+    repo = env["repo"]
+    wt = add_worktree(repo, "done", push=True)
+    tip = git(wt, "rev-parse", "HEAD")
+    env["merged"].write_text(f"done {tip}\n")
+    # a second worktree on the same commit (detached) does not hold the branch; make git refuse the delete instead
+    # by pointing the branch's ref file at a read-only path is brittle, so use a wrapper that makes `branch -D` fail
+    real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    (shim / "git").write_text(
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = "-D" ] && exit 1; done\nexec {real_git} "$@"\n'
+    )
+    (shim / "git").chmod(0o755)
+    out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
+    assert not wt.exists(), out
+    assert "removed branch done" not in out, out
+    assert "keep    branch done" in out and "git refused" in out
+    assert git(repo, "branch", "--list", "done")
+
+
+def _plain_run(*args, root, **extra):
+    return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True,
+                          env={**os.environ, "PROJECTS_ROOT": str(root), **extra})
+
+
+def test_help_with_extra_argument_and_empty_argument_exit_2(tmp_path):
+    (tmp_path / "proj").mkdir()
+    subprocess.run(["git", "init", "-q", str(tmp_path / "proj")], check=True)  # a root that scans fine
+    for args in (["--help", "--bogus"], [""]):
+        r = _plain_run(*args, root=tmp_path, DRY_RUN="1")
+        assert r.returncode == 2, (args, r.stdout, r.stderr)
+
+
+def test_invalid_git_dir_inside_a_checkout_is_not_counted_as_scanned(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)  # git resolves broken/.git to this checkout
+    (tmp_path / "broken" / ".git").mkdir(parents=True)
+    r = _plain_run(root=tmp_path, DRY_RUN="1")
+    assert "scanned 0 repositories" in r.stdout and r.returncode == 2, (r.stdout, r.stderr)
+
+
+def test_ref_lookup_error_is_not_reported_as_branch_removed(env, tmp_path):
+    repo = env["repo"]
+    wt = add_worktree(repo, "lookup", push=True)
+    env["merged"].write_text(f"lookup {git(wt, 'rev-parse', 'HEAD')}\n")
+    real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    # show-ref --exists exits 1 (lookup error), not 2 (missing)
+    (shim / "git").write_text(
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = "--exists" ] && exit 1; done\nexec {real_git} "$@"\n')
+    (shim / "git").chmod(0o755)
+    out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
+    assert "removed branch lookup" not in out, out
+    assert "git refused" not in out and "unverified" in out, out
+
+
+def test_dry_run_keeps_stale_worktree_registrations(env, tmp_path):
+    repo = env["repo"]
+    wt = add_worktree(repo, "gone", push=True)
+    admin = Path(git(wt, "rev-parse", "--absolute-git-dir"))
+    wt.rename(tmp_path / "moved")
+    run(env, DRY_RUN="1")
+    assert admin.exists()
+
+
+def test_scan_root_through_symlinked_parent_and_bare_dot_git(tmp_path):
+    slot = tmp_path / "external" / "slot"
+    (tmp_path / "external" / "projects" / "app").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(tmp_path / "external" / "projects" / "app")], check=True)
+    slot.mkdir(parents=True)
+    (tmp_path / "jump").symlink_to(slot)
+    r = _plain_run(root=f"{tmp_path}/jump/../projects", DRY_RUN="1")
+    assert r.returncode == 0 and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+    bare = tmp_path / "root2" / "app" / ".git"
+    bare.parent.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    r = _plain_run(root=tmp_path / "root2", DRY_RUN="1")
+    assert r.returncode == 0 and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_relative_root_with_cdpath_is_scanned_once_and_resolved_physically(tmp_path):
+    (tmp_path / "a" / "projects" / "app").mkdir(parents=True)
+    (tmp_path / "b" / "projects" / "app").mkdir(parents=True)
+    for d in ("a", "b"):
+        subprocess.run(["git", "init", "-q", str(tmp_path / d / "projects" / "app")], check=True)
+    r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, cwd=tmp_path / "a",
+                       env={**os.environ, "PROJECTS_ROOT": "projects", "CDPATH": f"{tmp_path / 'b'}:.", "DRY_RUN": "1"})
+    assert r.returncode == 0 and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+    assert f"under {(tmp_path / 'a' / 'projects').resolve()}" in r.stdout
+
+
+def test_core_worktree_pointing_outside_the_root_is_not_scanned(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    subprocess.run(["git", "init", "-q", str(outside)], check=True)
+    app = tmp_path / "root" / "app"
+    app.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(app)], check=True)
+    subprocess.run(["git", "-C", str(app), "config", "core.worktree", str(outside)], check=True)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
+    assert "scanned 0 repositories" in r.stdout and r.returncode == 2, (r.stdout, r.stderr)
+
+
+def test_recreated_branch_after_delete_is_reported_as_still_existing(env, tmp_path):
+    repo = env["repo"]
+    wt = add_worktree(repo, "again", push=True)
+    tip = git(wt, "rev-parse", "HEAD")
+    env["merged"].write_text(f"again {tip}\n")
+    real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
+    shim = tmp_path / "shim"
+    shim.mkdir()
+    # status 0 from show-ref --exists: the ref is present again after branch -D
+    (shim / "git").write_text(
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = "--exists" ] && exit 0; done\nexec {real_git} "$@"\n')
+    (shim / "git").chmod(0o755)
+    out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
+    assert "removed branch again" not in out and "still exists after branch -D" in out, out
+
+
+def test_root_named_dash_or_with_trailing_newline_never_widens_the_scan(tmp_path):
+    (tmp_path / "-").mkdir()
+    r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, cwd=tmp_path,
+                       env={**os.environ, "PROJECTS_ROOT": "-", "DRY_RUN": "1"})
+    assert "under /\n" not in r.stdout and "ROOT=/," not in r.stdout, (r.stdout, r.stderr)
+    sib = tmp_path / "sib"
+    (sib / "app").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(sib / "app")], check=True)
+    (tmp_path / "sib\n").mkdir()
+    r = _plain_run(root=f"{tmp_path}/sib\n", DRY_RUN="1")
+    assert r.returncode == 2 and "scanned 0 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_gitfile_with_core_worktree_outside_the_root_is_not_scanned(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    subprocess.run(["git", "init", "-q", str(outside)], check=True)
+    app = tmp_path / "root" / "app"
+    app.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "--separate-git-dir", str(tmp_path / "gd"), str(app)], check=True)
+    subprocess.run(["git", "--git-dir", str(tmp_path / "gd"), "config", "core.worktree", str(outside)], check=True)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
+    assert "scanned 0 repositories" in r.stdout and r.returncode == 2, (r.stdout, r.stderr)
+
+
+def test_symlink_alias_of_a_checkout_is_counted_once(tmp_path):
+    app = tmp_path / "root" / "app"
+    app.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(app)], check=True)
+    (tmp_path / "root" / "alias").symlink_to(app)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
+    assert "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_child_symlink_leaving_the_root_is_skipped(tmp_path):
+    out_repo = tmp_path / "elsewhere" / "app"
+    out_repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(out_repo)], check=True)
+    (tmp_path / "root").mkdir()
+    (tmp_path / "root" / "alias").symlink_to(out_repo)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
+    assert "resolves outside" in r.stdout and "scanned 0 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_inherited_git_dir_does_not_redirect_the_scan(tmp_path):
+    for n in ("root/app", "other"):
+        (tmp_path / n).mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(tmp_path / n)], check=True)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1", GIT_DIR=str(tmp_path / "other" / ".git"),
+                   GIT_WORK_TREE=str(tmp_path / "other"))
+    assert "scanned 1 repositories" in r.stdout and "other" not in r.stdout.split("scanned")[0], (r.stdout, r.stderr)
+
+
+def test_checkout_path_with_trailing_newline_is_refused(tmp_path):
+    for n in ("root/app", "root/app\n"):
+        (tmp_path / n).mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(tmp_path / n)], check=True)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
+    assert "contains a newline" in r.stdout and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_relative_root_named_dash_resolves_to_that_directory(tmp_path):
+    (tmp_path / "-" / "app").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(tmp_path / "-" / "app")], check=True)
+    r = subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, cwd=tmp_path,
+                       env={**os.environ, "PROJECTS_ROOT": "-", "DRY_RUN": "1"})
+    assert r.returncode == 0 and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def _commit_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "-c", "user.email=t@example.com", "-c", "user.name=t",
+                    "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+
+
+def test_hold_branch_seen_only_through_an_outside_alias_is_rejected(tmp_path):
+    (tmp_path / "root" / "app").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(tmp_path / "root" / "app")], check=True)
+    outside = tmp_path / "elsewhere" / "app"
+    _commit_repo(outside)
+    subprocess.run(["git", "-C", str(outside), "branch", "outside-only"], check=True)
+    (tmp_path / "root" / "alias").symlink_to(outside)
+    holds = tmp_path / "holds.txt"
+    holds.write_text("outside-only\n")
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1", PRUNE_HOLD_FILE=str(holds))
+    assert r.returncode == 2 and "scanned" not in r.stdout, (r.stdout, r.stderr)
+
+
+def test_root_ending_in_a_newline_still_scans_its_checkouts(tmp_path):
+    root = tmp_path / "root\n"
+    (root / "app").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(root / "app")], check=True)
+    r = _plain_run(root=root, DRY_RUN="1")
+    assert r.returncode == 0 and "scanned 1 repositories" in r.stdout, (r.stdout, r.stderr)
+
+
+def test_a_linked_checkout_alone_is_not_a_scanned_repository(tmp_path):
+    main = tmp_path / "elsewhere" / "main"
+    _commit_repo(main)
+    (tmp_path / "root").mkdir()
+    subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "wt", str(tmp_path / "root" / "wt")], check=True)
+    r = _plain_run(root=tmp_path / "root", DRY_RUN="1")
+    assert "scanned 0 repositories" in r.stdout and r.returncode == 2, (r.stdout, r.stderr)
+
+
+def test_hold_branch_in_a_submodule_the_scan_rejects_stops_the_run(submodule_env, tmp_path):
+    env, sub = submodule_env, submodule_env["sub"]
+    git(sub, "branch", "sub-only")
+    holds = hold_file(tmp_path, "sub-only")
+    ok = run_raw(env, DRY_RUN="1", PRUNE_HOLD_FILE=str(holds))
+    assert ok.returncode == 0, (ok.stdout, ok.stderr)  # a visited submodule's branch is a valid hold
+    moved = tmp_path / "moved-checkout"
+    moved.mkdir()
+    gitdir = git(sub, "rev-parse", "--absolute-git-dir")
+    subprocess.run(["git", f"--git-dir={gitdir}", "config", "core.worktree", str(moved)], check=True)
+    r = run_raw(env, DRY_RUN="1", PRUNE_HOLD_FILE=str(holds))
+    assert r.returncode == 2, (r.stdout, r.stderr)  # the scan rejects it, so the hold must not validate against it

@@ -30,6 +30,290 @@ def _check(name: str, condition: bool, success_msg: str, failure_msg: str) -> bo
         return False
 
 
+GUARD_HOOK_NAME = "gh-api-write-guard"
+GUARD_INSTALL_KEYS = ("doppler_project", "doppler_config", "owner", "ask_repository", "authority_key")
+
+
+def _account_home():
+    """The account's home directory from the user database, as the guard resolves it (never $HOME)."""
+    import os
+    from pathlib import Path
+
+    try:
+        import pwd
+    except ImportError:  # no user database (Windows): the guard cannot run there either, so use Path.home()
+        return Path.home()
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:  # a UID with no account record: same fallback as no user database
+        return Path.home()
+
+
+def _is_regular_file(path) -> bool:
+    """True for a regular file; a FIFO or device would block a read, so it is never opened."""
+    import stat
+
+    try:
+        return stat.S_ISREG(path.stat().st_mode)
+    except OSError:
+        return False
+
+
+_GUARD_TOKEN = r"(?:(?:~|\$HOME)/)?[A-Za-z0-9_./-]+"  # a plain path word: no quotes, no shell syntax
+# The guard's own value rules (its load_config), so a value it would refuse is never reported as fine.
+_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+_INSTALL_RULES = {
+    "doppler_project": _NAME,
+    "doppler_config": _NAME,
+    "owner": _NAME,
+    "ask_repository": rf"{_NAME}/{_NAME}",
+    "authority_key": r"[A-Za-z0-9][A-Za-z0-9._:-]*",
+}
+
+
+def _valid_timeout(value) -> bool:
+    """A hook timeout Claude Code accepts: a finite number above zero (never a bool or a string)."""
+    import math
+
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value) and value > 0
+    except OverflowError:  # an integer too large for a float
+        return False
+
+
+def _settings_hook_shape_ok(data) -> bool:
+    """True when every hook setting has a shape Claude Code accepts.
+
+    Claude Code validates the settings file as one unit and loads no hooks from a file with
+    an invalid part, so a guard entry is only live when the rest of the hook settings are valid too.
+    """
+    if not isinstance(data, dict):
+        return False
+    if "disableAllHooks" in data and not isinstance(data["disableAllHooks"], bool):
+        return False
+    hooks = data.get("hooks", {})
+    if not isinstance(hooks, dict):
+        return False
+    for entries in hooks.values():
+        if not isinstance(entries, list):
+            continue  # Claude Code skips an unknown event; a non-list value of a known one is not checked here
+        for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("matcher", ""), str):
+                return False
+            if not isinstance(entry.get("hooks"), list):
+                return False
+            for hook in entry["hooks"]:
+                if not isinstance(hook, dict) or not isinstance(hook.get("type"), str):
+                    return False
+                if hook["type"] == "command" and not isinstance(hook.get("command"), str):
+                    return False
+                if "timeout" in hook and not _valid_timeout(hook["timeout"]):
+                    return False
+                if "async" in hook and not isinstance(hook["async"], bool):
+                    return False
+    return True
+
+
+def _wired_guard_argv(settings_path):
+    """-> (argv list per supported wiring, count of unsupported wirings, disableAllHooks is true,
+    some hook setting has a shape Claude Code rejects).
+
+    Only a `command` hook whose matcher lists `Bash` counts. The command must be the script
+    alone or an interpreter plus the script, as plain path words, with the script named
+    gh-api-write-guard.py; a leading `~/` or `$HOME/` is the user's home. A command naming the
+    script in any other form (quotes, shell syntax) is counted as unsupported, because doctor
+    cannot say what the shell would run.
+    """
+    import json
+    import os
+    import re
+    from pathlib import Path
+
+    data = json.loads(settings_path.read_text())
+    disabled = isinstance(data, dict) and data.get("disableAllHooks") is True
+    invalid = not _settings_hook_shape_ok(data)
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    entries = hooks.get("PreToolUse") if isinstance(hooks, dict) else None
+    found, unsupported = [], 0
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        matcher = entry.get("matcher")
+        if isinstance(matcher, str) and "Bash" not in matcher.split("|"):
+            continue
+        for hook in entry.get("hooks") if isinstance(entry.get("hooks"), list) else []:
+            command = hook.get("command") if isinstance(hook, dict) and hook.get("type") == "command" else None
+            if not isinstance(command, str) or f"{GUARD_HOOK_NAME}.py" not in command:
+                continue
+            # Only type, command and a numeric timeout are known to leave the hook blocking (an `async`
+            # option would not), and Claude Code rejects a non-string matcher or non-numeric timeout.
+            timeout = hook.get("timeout", 0)
+            if (
+                set(hook) - {"type", "command", "timeout"}
+                or not isinstance(matcher, str)
+                or ("timeout" in hook and not _valid_timeout(timeout))
+            ):
+                unsupported += 1
+                continue
+            # The whole string, single spaces only: a newline or tab is a shell separator.
+            if not re.fullmatch(rf"(?:{_GUARD_TOKEN} )?{_GUARD_TOKEN}", command):
+                unsupported += 1
+                continue
+            words = command.split(" ")
+            # Bash splits and globs an unquoted $HOME; a home path that is not a plain word would run
+            # something other than what doctor probes, so such a command is not verifiable.
+            # Bash reads the HOME variable (not the user database), so an unset HOME is also not verifiable.
+            shell_home = os.environ.get("HOME", "")
+            if any(w.startswith("$HOME") for w in words) and not re.fullmatch(r"[A-Za-z0-9_./-]+", shell_home):
+                unsupported += 1
+                continue
+            argv = [
+                shell_home + w[5:] if w.startswith("$HOME") else os.path.expanduser(w) if w.startswith("~") else w
+                for w in words
+            ]
+            # A user-wide hook runs from any directory: the script and any path-like interpreter must be absolute.
+            if any("/" in w and not os.path.isabs(w) for w in argv) or not os.path.isabs(argv[-1]):
+                unsupported += 1
+                continue
+            # A bare interpreter is looked up on PATH: allow only python/python3, and only when no PATH
+            # entry is relative (an empty or relative entry resolves against the working directory).
+            bare = [w for w in argv[:-1] if "/" not in w]
+            if bare and (
+                bare[0] not in ("python", "python3")
+                or any(not os.path.isabs(p) for p in os.environ.get("PATH", "").split(os.pathsep))
+            ):
+                unsupported += 1
+                continue
+            if Path(argv[-1]).name == f"{GUARD_HOOK_NAME}.py":
+                found.append(argv)
+            else:
+                unsupported += 1
+    return found, unsupported, disabled, invalid
+
+
+def _installation_problems(values) -> list:
+    """Field names that are missing or malformed, never their values."""
+    import os
+    import re
+
+    if not isinstance(values, dict):
+        return ["the file is not a JSON object"]
+    problems = [
+        key
+        for key in GUARD_INSTALL_KEYS
+        if not (isinstance(values.get(key), str) and re.fullmatch(_INSTALL_RULES[key], values[key]))
+    ]
+    for key in ("gh_path", "aec_path"):
+        if key in values and not (isinstance(values[key], str) and os.path.isabs(values[key])):
+            problems.append(key)
+    return problems
+
+
+def _check_gh_api_write_guard() -> list:
+    """Report the version of the hand-wired gh-api-write-guard hook.
+
+    The version is what the executable the user settings call prints for --version,
+    never a manifest or a skill directory. Nothing is reported when no settings entry
+    wires the hook (the hook is opt-in). Messages are fixed text: a command line or the
+    child's output is never echoed, only a validated version string.
+    """
+    import json
+    import re
+    import subprocess
+    from pathlib import Path
+
+    Console.subheader("gh-api-write-guard hook")
+    settings_path = Path.home() / ".claude" / "settings.json"
+    issues = []
+
+    def fail(message: str) -> None:
+        message = f"gh-api-write-guard: {message}"
+        Console.error(message)
+        issues.append(message)
+
+    def presence(path) -> str:
+        """'present', 'absent' or 'unreadable' (Path.exists raises PermissionError on Python 3.9)."""
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return "absent"
+        except OSError:
+            return "unreadable"
+        return "present"
+
+    state = presence(settings_path)
+    if state == "absent":
+        Console.info("No user settings file; hook not wired")
+        return []
+    if state == "unreadable":
+        fail("user settings cannot be accessed")
+        return issues
+
+    if not _is_regular_file(settings_path):
+        fail("user settings is not a regular file")
+        return issues
+    try:
+        wired, unsupported, disabled, invalid = _wired_guard_argv(settings_path)
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        fail("cannot read user settings as JSON")
+        return issues
+    if (wired or unsupported) and disabled:
+        fail('user settings set "disableAllHooks": Claude Code runs no hooks, so the guard is not active')
+    if (wired or unsupported) and invalid:
+        fail("user settings have a hook setting Claude Code rejects, and it loads no hooks from a rejected file")
+    if unsupported:
+        fail(f"{unsupported} wired hook(s) use a command form doctor cannot verify (see the docs for the supported form)")
+    if not wired and not unsupported:
+        Console.info("Not wired in user settings (optional; see the gh-api-write-guard skill)")
+        return []
+
+    for number, argv in enumerate(wired, 1):
+        label = f"wired hook {number}"
+        try:
+            result = subprocess.run(
+                argv + ["--version"], capture_output=True, timeout=10, stdin=subprocess.DEVNULL
+            )
+        except subprocess.TimeoutExpired:
+            fail(f"{label} timed out reporting its version")
+            continue
+        except OSError:
+            fail(f"{label} cannot run")
+            continue
+        version = result.stdout.decode("utf-8", "replace").strip()
+        if result.returncode != 0 or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            fail(f"{label} did not report a version")
+        else:
+            Console.success(f"hook version {version} ({label})")
+
+    install_path = _account_home() / ".config" / GUARD_HOOK_NAME / "install.json"
+    if wired:
+        # Claude Code rejects the whole settings file for a bad value in any setting, not only in hooks.
+        Console.info("Settings outside the hook entries are not checked: run `claude doctor` for Claude Code's own validation")
+
+    install_state = presence(install_path)
+    if install_state == "absent":
+        Console.info("No installation file: the one allowed ruleset create is off")
+        return issues
+    if install_state == "unreadable":
+        fail("installation file is not a regular file or cannot be accessed")
+        return issues
+    if not _is_regular_file(install_path):
+        fail("installation file is not a regular file or cannot be accessed")
+        return issues
+    try:
+        problems = _installation_problems(json.loads(install_path.read_text()))
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+        fail("installation file cannot be read as JSON")
+        return issues
+    if problems:
+        fail(f"installation file has missing or malformed: {', '.join(problems)}")
+    else:
+        Console.success("Installation file has all five values")
+    return issues
+
+
 def _check_required_mcp_servers() -> list:
     """Fail loudly when a required MCP server is missing from an installed agent client."""
     from pathlib import Path
@@ -575,6 +859,8 @@ def run_doctor() -> Tuple[bool, List[str]]:
 
     # Required MCP servers (opt-in: settings.required_mcp_servers; empty means no check)
     issues.extend(_check_required_mcp_servers())
+
+    issues.extend(_check_gh_api_write_guard())
 
     # Org configurations (Phase 1: 0 or 1 enrolled org)
     issues.extend(_check_org_configurations())
