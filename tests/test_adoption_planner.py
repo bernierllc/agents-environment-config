@@ -219,10 +219,8 @@ def test_check_rejects_non_generated_table_shapes(tmp_path):
 
 
 def test_capability_map_escapes_pipes_and_newlines(tmp_path):
-    rows = [{"capability": "email", "evidence": ["a\nb.py"], "service": "Mail | Relay", "status": "staging"}]
-    cat = [{"capability": "email", "service": "Mail | Relay", "status": "staging"}]
-    text = inventory._esc("Mail | Relay")
-    assert text == "Mail \\| Relay" and "\n" not in inventory._esc("a\nb")
+    assert inventory._esc("Mail | Relay") == "Mail \\| Relay"
+    assert "\n" not in inventory._esc("a\nb")
 
 
 def test_check_rejects_fence_and_indented_delimiter_in_map(tmp_path):

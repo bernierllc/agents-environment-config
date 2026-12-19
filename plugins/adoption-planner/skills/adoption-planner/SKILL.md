@@ -20,9 +20,9 @@ Plan only. This skill never changes the target repo; it writes plan output where
 2. **Inventory the repo.** Run `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/inventory.py" <repo>` for the first pass (stack, datastore, auth, email, storage, jobs, deploy, secrets), then read the code to find every call site of each capability, not only the config. Add what the script cannot see.
 3. **Take the prompt as the goal.** Separate **Track A, re-platform** (same product on the platform) from **Track B, productize** (new tenancy, onboarding, surfaces). Label each slice.
 4. **Capability map.** One table with exactly the columns Capability, Evidence in repo, Catalog service, Status, Seam (put fit notes in the Seam cell, or after a blank line below the table). List alternatives when more than one service fits and give the pick with a reason. Every row cites a catalog entry or says `gap`.
-5. **Slices.** Each slice moves one capability behind one seam: adapter, dual-run, cutover, rollback. A service that is not ready becomes an interim behind one seam with a handover record, never a silent local substitute.
+5. **Slices.** Each slice moves one capability behind one seam: adapter, dual-run, cutover, rollback. A service that is not ready becomes a temporary stand-in behind that same seam, with a recorded follow-up to replace it, never a silent local substitute.
 6. **Data and risk.** Migration approach per datastore, what breaks for current users, what needs notice.
-7. **Output.** A plan with steps, dependencies, gaps and one dispatchable unit per slice. Gap requests go to the owning service's owner, not to the user.
+7. **Output.** A plan with steps, dependencies, gaps and one dispatchable unit per slice. List each gap as a request for whoever maintains that service or the catalog, not as a task for the user.
 
 ## Rules
 
