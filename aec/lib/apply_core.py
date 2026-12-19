@@ -138,8 +138,14 @@ def execute_apply(
     available_by_type: dict,
     manifest_path: Path,
     install_hooks: bool = True,
+    allow_custom_check: bool = False,
 ) -> ApplyResult:
-    """Execute a plan, mutating the filesystem and the install-state manifest."""
+    """Execute a plan, mutating the filesystem and the install-state manifest.
+
+    Applies run without a per-hook prompt, so a hooks.json ``when.custom_check``
+    (arbitrary shell) is refused unless the caller passes ``allow_custom_check``
+    or the repo already recorded consent for that item.
+    """
     from ..commands.install_cmd import _install_single_item
 
     result = ApplyResult()
@@ -181,6 +187,7 @@ def execute_apply(
                     manifest_file=manifest_path,
                     item_info=item_info,
                     yes=True,
+                    allow_custom_check=allow_custom_check,
                     install_hooks=install_hooks,
                     source=source,
                 )

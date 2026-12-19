@@ -325,8 +325,12 @@ def _install_single_item(
     yes: bool = False,
     install_hooks: bool = True,
     source: Optional[str] = None,
+    allow_custom_check: Optional[bool] = None,
 ) -> None:
     """Copy ``src`` to ``dst`` and record the install in the manifest.
+
+    ``allow_custom_check`` defaults to ``yes``: ``aec install --yes`` consents to
+    custom_check shell, an apply (which shows no hook contents) does not.
 
     Non-interactive: callers are responsible for any overwrite prompts before
     calling this function.
@@ -340,7 +344,8 @@ def _install_single_item(
                 item_type=item_type, item_key=name,
                 item_version=item_info.get("version", "0.0.0"),
                 item_dir=dst, repo_root=Path(scope_key),
-                allow_custom_check=yes, assume_yes=yes,
+                allow_custom_check=yes if allow_custom_check is None else allow_custom_check,
+                assume_yes=yes,
             )
         except Exception as exc:
             Console.error(f"{name} files installed, but hook setup failed: {exc}")
