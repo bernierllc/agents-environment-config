@@ -820,6 +820,15 @@ def test_held_idle_worktree_keeps_its_dependencies(env, tmp_path, low_disk):
     assert "stripped" not in out
 
 
+def test_hold_on_a_submodule_checkout_keeps_its_parent_worktree(env, tmp_path):
+    # contrast: test_worktree_whose_submodules_are_clean_and_pushed_is_removed, same fixture with no hold
+    wt, sub = with_submodule(env, tmp_path, "subheld")
+    age(wt)
+    out = run(env, PRUNE_HOLD_FILE=str(hold_file(tmp_path, str(sub))))
+    assert wt.exists() and sub.exists(), out
+    assert "is held" in out, out
+
+
 def test_hold_by_real_path_matches_when_the_scan_root_is_a_symlink(env, tmp_path):
     held = merged_worktree(env, "via-root-link")
     root_link = tmp_path / "root-link"
