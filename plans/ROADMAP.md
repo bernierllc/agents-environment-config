@@ -290,3 +290,6 @@ Legacy `plans/` files marked shipped or superseded in-place:
   should keep (assume-unchanged edits, a branch-delete race, a remote pointing at the repo itself). Found by the PR 252 review. Not started.
 
 - [Org precedence: unversioned entry vs version cap](2026-12-11-org-precedence-version-cap.md): an unversioned `required` entry in one org is dropped from the version comparison, so it does not conflict with another org's cap. Failing test (xfail strict) in the PR. Not started.
+
+- [prune: a leftover submodule repo always keeps the worktree](2026-12-24-prune-leftover-module-refs.md): a deinited
+  submodule's module repo is kept with no ancestry proof, so merged worktrees are never cleaned up. Not started.
