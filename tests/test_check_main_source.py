@@ -437,8 +437,10 @@ def test_an_opted_in_repo_reaches_the_trusted_replay(tmp_path):
     assert code == 1 and "trusted replay does not hold" in out
 
 
-def test_staging_needs_no_config(tmp_path):
-    assert _run("staging") == 0
+def test_staging_passes_the_workflow_step_with_the_shipped_off_config(tmp_path):
+    # Isolated work dir, so the result cannot depend on the policy file in pytest's cwd.
+    code, out = _run_workflow_step(tmp_path, "staging", guard_config='{"allow_promote_slices": false}')
+    assert code == 0, out
 
 
 def test_this_repo_ships_slice_admission_off():
