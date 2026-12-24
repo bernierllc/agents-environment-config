@@ -293,3 +293,8 @@ Legacy `plans/` files marked shipped or superseded in-place:
 
 - [prune: a leftover submodule repo always keeps the worktree](2026-12-24-prune-leftover-module-refs.md): a deinited
   submodule's module repo is kept with no ancestry proof, so merged worktrees are never cleaned up. Not started.
+
+- [prune: delete a branch its owner declared done and superseded](2026-12-24-prune-owner-declaration.md): the script
+  proves deletion only through a merged PR for the branch's own tip, so superseded or abandoned branches stay forever
+  and agents cannot hand-delete them. Adds an opt-in `PRUNE_DECLARATIONS_FILE` proof (tip sha match, linked PR merged
+  or closed, 30-day archive pin). Not started.
