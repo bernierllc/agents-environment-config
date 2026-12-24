@@ -23,13 +23,21 @@ A third proof: an owner declaration file, read through a new `PRUNE_DECLARATIONS
 5. **Stale lines are fine.** Once the script deletes a declared branch its line is stale. A line whose branch no longer exists is skipped quietly (unlike a hold entry, which exits 2), so a finished declaration never wedges later runs. The script never rewrites the file; the owner prunes it.
 6. **Scope.** Local branches and their worktrees (same removal checks as pass 1, including a clean tree). A remote branch is not deleted by this proof.
 
+## Further gaps reported by a repo owner (same script, same removal path)
+
+A repo owner who ran the script after a stack of squash-merged PRs reported three more cases it left behind. They share the removal path with the declaration proof, so they ship with it, each as its own slice with its own tests.
+
+7. **Squash-merged or restacked PR whose content is on the base.** Today a merged PR proves deletion only when the branch tip equals the merged head. A squash merge, or a GitHub restack of a stacked PR, can leave a tip that differs from the merged head while every change is already on the base. Add a proof: the PR for the branch is `MERGED` (read live with `gh`) and the branch's diff against the base is empty or already contained in the base (`git cherry` shows no unique patch, or `git diff <base>...<tip>` applies as a no-op). A failed read, a non-empty remainder, or any commit absent from the base keeps the branch. A declaration (1 to 6 above) is not required for this proof.
+8. **Remote head of a proven-merged branch.** Pass 2 removes only local branches, so the remote head of a merged PR stays on origin and agents are tempted to delete it by hand. Delete the remote head only when the same proof that removes the local branch holds (merged PR, the remote tip equals the proven tip, no open PR names it, not a protected or default branch, no `PRUNE_HOLD_FILE` entry). Opt-in through a setting (default off) because it changes shared state, and `DRY_RUN=1` lists what it would delete. This supersedes the "remote branch is not deleted" line in item 6 for branches under this proof.
+9. **Idle clock versus live process.** Pass 1 skips a worktree whose last activity is recent. Once an owner declaration (items 1 to 6) names the branch, only a live process in the worktree (cwd or open file under it) keeps it; the idle clock does not apply. Without a declaration the idle clock stays as it is.
+
 ## Affected surfaces
 
 `scripts/prune-merged-worktrees.sh` (new proof, shared worktree and branch deletion helpers), `tests/` for the script (declaration matches, sha mismatch, open PR, closed-only PR, PR in another repo, held branch beating a declaration, missing file, NUL byte, stale line, same branch name in another repo, failed `gh` read, archive pin, 30-day expiry by tag date), the README and `AGENTINFO.md` Scripts entry, and `scripts/cleanup-hung-processes.sh` only if it passes the setting through.
 
 ## Order
 
-Follows `2026-12-24-prune-leftover-module-refs.md` because both edit the script's removal path. Slice one: the declaration proof with the archive pin and tests. Slice two, only if wanted: delete a remote branch under the same proof.
+Follows `2026-12-24-prune-leftover-module-refs.md` because both edit the script's removal path. Slice one: the declaration proof with the archive pin and tests. Slice two: item 7 (content-on-base proof). Slice three: item 8 (remote head deletion, opt-in) and item 9 (declared-done skips the idle clock).
 
 ## Done when
 
