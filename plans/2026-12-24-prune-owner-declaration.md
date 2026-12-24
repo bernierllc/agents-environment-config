@@ -1,0 +1,36 @@
+# prune-merged-worktrees: delete a branch its owner declared done and superseded
+
+**Status:** not started.
+**Priority:** P2. Finished work is kept, not lost (the script fails closed), but a superseded branch that never merged is never removed, and agents are blocked from hand-deleting it.
+**Owner:** AEC maintainers.
+
+## Root cause
+
+`scripts/prune-merged-worktrees.sh` proves a branch is safe to delete through a merged PR whose head equals the branch tip, or (pass 1, idle worktrees only) a tip that is a live remote head. Work that was abandoned or superseded by a different PR, and that was never pushed, has neither proof, so the script keeps it forever. Extending the pushed-idle proof to pass 2 would not help: an unpushed branch has no remote head to match, and pushing it only to delete it is the wrong cure. The only other deleter is a hand-run `git branch -D`, which the destructive guard blocks by design. The result is leftover branches and worktrees that every session has to re-report.
+
+## Fix
+
+A third proof: an owner declaration file, read through a new `PRUNE_DECLARATIONS_FILE` setting (unset means the proof is off, so a first-time user sees no change).
+
+1. **Format.** One tab-separated line per branch: `<repo-path>\t<branch>\t<full 40-hex tip sha>\t<superseding PR url>`, `#` comments and blank lines ignored. Tabs, not spaces, so a repo path with spaces parses. The repo path must be the exact real path of a scanned main checkout; a line matching no scanned checkout is skipped and reported. One PR url per line: the PR that superseded the work, which must be `MERGED` (see 2). The same branch name in another repo is never touched. Written by whoever owns the branch.
+2. **Delete only when all hold:**
+   - the branch tip equals the declared sha (a commit added after the declaration keeps the branch);
+   - the PR url belongs to the same GitHub repo as the checkout, and the PR is `MERGED`, read live with `gh`. A `CLOSED` PR proves nothing about where the work went, so it never qualifies; the owner of closed-unmerged work has no merged successor to name and keeps the branch (a later plan can add a second proof if that case matters). A failed `gh` read keeps the branch, as `can_remove` does. A declaration naming the branch's own merged PR gets no shortcut: the existing "tip is not the merged head" keep still applies to it;
+   - no process or open PR holds the branch, and any worktree on it is idle and clean by the same checks as pass 1 (it is then removed with the branch), and no `PRUNE_HOLD_FILE` entry names it (a hold beats a declaration);
+   - the branch is not main, master, staging, develop or the default branch. The default branch is read before pass 1 so the guard applies to worktree removal too.
+3. **Reversible, with a clock.** Before deleting, pin the tip under `refs/prune-archive/<tip sha>` (keyed by sha, so branch names that collide as ref paths, such as `a` and `a/b`, or differ only by case on APFS, never overwrite each other). The pin is an annotated tag object created with an explicit tagger identity (so it works under cron with no git identity configured); its tagger date is the pin date and its message names the repo and branch. A later run drops pins whose tagger date is over 30 days old. The delete runs only after the pin is created and `git rev-parse` of the pin resolves to the tip; a failed pin keeps the branch. Nothing is lost for a month, and a tip authored long ago is not dropped early.
+4. **Fail closed.** A declaration file that is set but missing, unreadable or containing a NUL byte removes nothing and exits 2 before any removal, like `PRUNE_HOLD_FILE`. A malformed line names its line number and is skipped with that error reported; the run exits 2 at the end but still processes valid lines, because a declaration only grants permission, so skipping one is safe (unlike a hold, which restricts). If the default branch cannot be read, pass 1 skips only declaration-based removal and keeps its existing behavior.
+5. **Stale lines are fine.** Once the script deletes a declared branch its line is stale. A line whose branch no longer exists is skipped quietly (unlike a hold entry, which exits 2), so a finished declaration never wedges later runs. The script never rewrites the file; the owner prunes it.
+6. **Scope.** Local branches and their worktrees (same removal checks as pass 1, including a clean tree). A remote branch is not deleted by this proof.
+
+## Affected surfaces
+
+`scripts/prune-merged-worktrees.sh` (new proof, shared worktree and branch deletion helpers), `tests/` for the script (declaration matches, sha mismatch, open PR, closed-only PR, PR in another repo, held branch beating a declaration, missing file, NUL byte, stale line, same branch name in another repo, failed `gh` read, archive pin, 30-day expiry by tag date), the README and `AGENTINFO.md` Scripts entry, and `scripts/cleanup-hung-processes.sh` only if it passes the setting through.
+
+## Order
+
+Follows `2026-12-24-prune-leftover-module-refs.md` because both edit the script's removal path. Slice one: the declaration proof with the archive pin and tests. Slice two, only if wanted: delete a remote branch under the same proof.
+
+## Done when
+
+A branch declared done with a merged superseding PR is removed by the script on its next run, the tip is recoverable from `refs/prune-archive/` for 30 days, a tip that moved after the declaration is kept, and the full test suite passes.
