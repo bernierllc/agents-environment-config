@@ -303,3 +303,8 @@ Legacy `plans/` files marked shipped or superseded in-place:
   the only merger today. Close four gaps (registry fence, clobber check and merge order, live review recheck at merge,
   promotions into the long-lived branch), add a `/trunk merge` guard, then let authors merge feature PRs themselves and
   enqueue where a merge queue is installed. No cutover until each gap is closed or waived in words. Not started.
+
+- [Vendored workflows: bump action pins upstream](2026-12-25-vendored-workflow-action-pins.md): consumers' Dependabot
+  edits generated `main-via-staging.yml` and `review-gate` refresh workflows (`actions/create-github-app-token`
+  v2.1.4, now v3.5.0), turning their doctor check red. Bump once upstream after a live proof, then re-vendor, and
+  ship the `exclude-paths:` entry in the dependabot template and the review-gate docs. Not started.
