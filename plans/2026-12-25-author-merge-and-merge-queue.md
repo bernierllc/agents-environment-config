@@ -2,7 +2,7 @@
 
 **Status:** not started. No repo cuts over until its four gaps are closed, or the maintainer waives named gaps in their own words.
 **Priority:** P1. Every PR waits on the repo's traffic cop, and the cop is one serial merger.
-**Owner:** the skills repo's maintainers (guard, helpers, `pr-merge-flow` SKILL.md; target 2026-12-29), each repo's platform owner (queue install, ruleset; pilot target 2027-01-05), AEC maintainers (any shipped rule text, the `merge_mode` setting).
+**Owner:** the skills repo's maintainers (guard, helpers, `pr-merge-flow` SKILL.md; target 2026-12-29), each repo's platform owner (queue install, ruleset; pilot starts 2026-12-25), AEC maintainers (any shipped rule text, the `merge_mode` setting).
 
 ## Decision and root cause
 
@@ -14,7 +14,7 @@ The answer to the maintainer's question is four things the cop does that the ski
 
 ## Setting, not a flip
 
-A per-repo setting in the repo's project instruction file, `merge_mode: cop | author`, default `cop`, one line in a fixed format that step 1 defines. The guard reads it from the **base branch**, never from the PR's own head, and a change to that line needs the repo owner's review (CODEOWNERS or the ruleset's required reviewers), so an author cannot switch the mode in the PR they then merge. A repo moves to `author` only when its four gaps are marked closed or waived in words (links). Rolling back is setting it to `cop`; nothing else has to change. A consumer repo running an older vendored guard keeps working because the default is the old behavior.
+A per-repo setting in the repo's project instruction file, `merge_mode: cop | author`, default `cop`, one line in a fixed format that step 1 defines. The guard reads it from the **base branch**, never from the PR's own head, and a change to that line needs the repo owner's review (CODEOWNERS or the ruleset's required reviewers), so an author cannot switch the mode in the PR they then merge. A repo moves to `author` only when its four gaps are marked closed or waived in words (links); the one exception is the pilot repo's phase B, which sets `author` to produce the evidence that closes gap 2 and the queue-window measurement, and whose cutover still waits on all four. Rolling back is setting it to `cop`; nothing else has to change. A consumer repo running an older vendored guard keeps working because the default is the old behavior.
 
 ## The four gaps
 
@@ -24,6 +24,8 @@ A per-repo setting in the repo's project instruction file, `merge_mode: cop | au
 4. **Promotions into the long-lived branch.** A promotion shares its head with the base's history, depends on guard freshness (`check-guard-freshness.py` exit 0) and has a first-promotion rule. Closure: **the cop runs promotions** for every repo, in either mode, until a repo's project file names a different owner and its guard-freshness script exits 0 in CI. Promotions are not enqueued unless the pilot shows the queue preserves the shared head and `--merge` semantics; until then they stay a cop `gh pr merge --merge`. A cop's direct merge and the queue coexist because the ruleset is the shared gate.
 
 ## Merge queue (pilot)
+
+- **Pilot timing and what gates it.** The maintainer decided no waiting period is needed, so the pilot starts 2026-12-25 in two phases. **Phase A (cop-run, starts 2026-12-25):** the pilot repo's cop enqueues PRs with `/trunk merge`. It needs step 1 (pilot repo chosen, the ruleset prerequisite requested with an owner and date, merger identity and who-may-merge recorded) and the queue installed (step 3), but none of step 2's guard changes. The first enqueue waits for the administrator's ruleset edit, not for a calendar date. Until the guard hooks `gh pr comment`, nothing checks an enqueue comment, so the cop checks by hand before each enqueue what the guard will later check: no red required check, no forged check, no unresolved thread, no blocking review. **Phase B (author mode, after step 2, target 2026-12-29):** `merge_mode: author` and the same-file test. The guard changes gate phase B and the cutover, not phase A. Phase A answers the bot-bypass question below; no cutover happens before every gap is closed or waived in words.
 
 - Authors enqueue (`/trunk merge` comment or the queue's UI) instead of `gh pr merge`. The queue merges after a green run on its own temporary branch; the required checks for that run are listed in the queue config (the exact key and branch prefixes come from the queue vendor's docs; verify them, the request named `trunk-merge/**` only).
 - **Review Gate is an admission check.** It runs on `pull_request_target`, so it does not run on the queue's temporary branches; it must be green on the PR before enqueue.
@@ -35,9 +37,9 @@ A per-repo setting in the repo's project instruction file, `merge_mode: cop | au
 ## Order of work
 
 1. Pilot repo chosen by its platform owner; ruleset prerequisite requested (issue with owner and date); who GitHub records as the merger (one shared token or several) and whether a ruleset restricts who may merge are checked and recorded. The `merge_mode` line format and where the guard reads it (base branch) are fixed here, so step 2's tests and step 3's pilot use one definition.
-2. Skills repo: live-recheck helper, `gh pr comment` hook, SKILL.md step 2 reworded ("the author merges a PR they own in a repo set to `author`; the cop merges promotions, orphans and any PR it is handed"), with tests: refuses on an unresolved thread, refuses on a blocking review, refuses an enqueue comment with a red required check, accepts an author enqueue with no registry receipt in `author` mode, refuses an author's direct `gh pr merge` in `author` mode, still requires a receipt in `cop` mode, ignores a `merge_mode` change made in the PR's own head. One PR there; its cop merges.
-3. Pilot: `merge_mode: author` set on its base branch, queue installed with required statuses, the bypass question answered and recorded, the two same-file PRs run.
-4. Rule text, only after the pilot passes: the cop reference and any global merge rule are reworded in their own places (personal global rule files are outside this repo and are updated by their owner); AEC ships the `merge_mode` documentation and any template text.
+2. Skills repo: live-recheck helper, `gh pr comment` hook, SKILL.md step 2 reworded ("the author merges a PR they own in a repo set to `author`; the cop merges promotions, orphans and any PR it is handed"), with tests: refuses on an unresolved thread, refuses on a blocking review, refuses an enqueue comment with a red required check, accepts an author enqueue with no registry receipt in `author` mode, refuses an author's direct `gh pr merge` in `author` mode, refuses an author's promotion merge or promotion enqueue in either mode, still requires a receipt in `cop` mode, ignores a `merge_mode` change made in the PR's own head. One PR there; its cop merges.
+3. Pilot. Phase A (starts 2026-12-25, needs step 1 and none of step 2): queue installed with required statuses, cop-run enqueues, the bypass question answered and recorded. Phase B (after step 2): `merge_mode: author` set on its base branch, the two same-file PRs run.
+4. Rule text, only after both pilot phases pass: the cop reference and any global merge rule are reworded in their own places (personal global rule files are outside this repo and are updated by their owner); AEC ships the `merge_mode` documentation and any template text.
 5. Per-repo cutover when that repo's gaps are closed or waived in words.
 
 ## Affected surfaces
@@ -50,9 +52,9 @@ A per-repo setting in the repo's project instruction file, `merge_mode: cop | au
 ## Done when
 
 - Gap 1: an author enqueue in a queue repo is accepted with no registry receipt; an author's direct merge is refused in `author` mode; a receipt is still required in `cop` mode (tests). Whether a ruleset can restrict direct merges is recorded.
-- Gap 2: of the pilot's two same-file PRs, the second is rebuilt on the first by the queue; it merges only if its required checks pass on that combination, and a conflicting change fails its run (both outcomes observed).
-- Gap 3: the helper's refusal tests pass; the queue-path window is measured and written down.
+- Gap 2: of phase B's two same-file PRs, the second is rebuilt on the first by the queue; it merges only if its required checks pass on that combination, and a conflicting change fails its run (both outcomes observed).
+- Gap 3: the helper's refusal tests pass; the queue-path window is measured (phase B) and written down.
 - Gap 4: the guard refuses an author's promotion merge in either mode unless the project file names the promotion owner and the guard-freshness script exits 0 (test); each cut-over repo's project file names its owner.
-- The bypass question's answer is recorded, with the added ruleset layer if the queue bot bypasses protections.
-- The queue merges one PR as its bot after a green temporary-branch run, and for 24 hours with at least five feature PRs merged, none by a human `gh pr merge` into the feature base (promotions excluded).
+- Phase A: the bypass question's answer is recorded, with the added ruleset layer if the queue bot bypasses protections.
+- Phase A, then again in phase B: the queue merges one PR as its bot after a green temporary-branch run, and for 24 hours with at least five feature PRs merged, none by a human `gh pr merge` into the feature base (promotions excluded).
 - Each gap is marked closed or waived in words, with a link, in the repo's cutover note.
