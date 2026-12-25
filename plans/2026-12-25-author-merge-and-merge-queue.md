@@ -2,7 +2,7 @@
 
 **Status:** not started. No repo cuts over until its four gaps are closed, or the maintainer waives named gaps in their own words.
 **Priority:** P1. Every PR waits on the repo's traffic cop, and the cop is one serial merger.
-**Owner:** the skills repo's maintainers (guard, helpers, `pr-merge-flow` SKILL.md; target 2026-12-29), each repo's platform owner (queue install, ruleset; pilot target 2027-01-05), AEC maintainers (any shipped rule text, the `merge_mode` setting).
+**Owner:** the skills repo's maintainers (guard, helpers, `pr-merge-flow` SKILL.md; target 2026-12-29), each repo's platform owner (queue install, ruleset; pilot starts 2026-12-25), AEC maintainers (any shipped rule text, the `merge_mode` setting).
 
 ## Decision and root cause
 
@@ -24,6 +24,8 @@ A per-repo setting in the repo's project instruction file, `merge_mode: cop | au
 4. **Promotions into the long-lived branch.** A promotion shares its head with the base's history, depends on guard freshness (`check-guard-freshness.py` exit 0) and has a first-promotion rule. Closure: **the cop runs promotions** for every repo, in either mode, until a repo's project file names a different owner and its guard-freshness script exits 0 in CI. Promotions are not enqueued unless the pilot shows the queue preserves the shared head and `--merge` semantics; until then they stay a cop `gh pr merge --merge`. A cop's direct merge and the queue coexist because the ruleset is the shared gate.
 
 ## Merge queue (pilot)
+
+- **Pilot timing and what gates it.** The maintainer decided no waiting period is needed: the pilot starts 2026-12-25, and the repo's cop enqueues the first PR with `/trunk merge`. The skills repo's guard changes (target 2026-12-29) gate only the author-merge cutover, not the pilot: a cop-run enqueue needs none of them. The pilot still has to answer the open questions below (bot bypass, who may merge, same-file PRs) before any cutover.
 
 - Authors enqueue (`/trunk merge` comment or the queue's UI) instead of `gh pr merge`. The queue merges after a green run on its own temporary branch; the required checks for that run are listed in the queue config (the exact key and branch prefixes come from the queue vendor's docs; verify them, the request named `trunk-merge/**` only).
 - **Review Gate is an admission check.** It runs on `pull_request_target`, so it does not run on the queue's temporary branches; it must be green on the PR before enqueue.
