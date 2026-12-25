@@ -299,6 +299,11 @@ Legacy `plans/` files marked shipped or superseded in-place:
   and agents cannot hand-delete them. Adds an opt-in `PRUNE_DECLARATIONS_FILE` proof (tip sha match, superseding PR
   merged in the same repo, 30-day archive pin). Not started.
 
+- [Authors merge their own PRs, through a merge queue](2026-12-25-author-merge-and-merge-queue.md): the repo's traffic cop is
+  the only merger today. Close four gaps (registry fence, clobber check and merge order, live review recheck at merge,
+  promotions into the long-lived branch), add a `/trunk merge` guard, then let authors merge feature PRs themselves and
+  enqueue where a merge queue is installed. No cutover until each gap is closed or waived in words. Not started.
+
 - [Vendored workflows: bump action pins upstream](2026-12-25-vendored-workflow-action-pins.md): consumers' Dependabot
   edits generated `main-via-staging.yml` and `review-gate` refresh workflows (`actions/create-github-app-token`
   v2.1.4, now v3.5.0), turning their doctor check red. Bump once upstream after a live proof, then re-vendor, and
