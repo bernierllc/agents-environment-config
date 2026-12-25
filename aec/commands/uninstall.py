@@ -234,6 +234,17 @@ def _purge_scope(item_type: str, name: str, plural: str, scope: Scope,
     remove_install(manifest, scope_key, plural, name)
 
 
+def uninstall_from_repo(item_type: str, name: str, repo_path: Path) -> None:
+    """Remove one item, its wired hooks and its manifest entry from one repo, without prompting
+    (org apply's removal of a blocked item; ``run_uninstall`` resolves its repo from the cwd)."""
+    plural = TYPE_TO_PLURAL[item_type]
+    mp = _manifest_path()
+    manifest = load_manifest(mp)
+    _purge_scope(item_type, name, plural, Scope(False, Path(repo_path)), manifest)
+    save_manifest(manifest, mp)
+    Console.success(f"Uninstalled {name} from {repo_path}")
+
+
 def run_uninstall(
     item_type: str,
     name: str,

@@ -478,6 +478,7 @@ def place_installed_item(
     remove_installed_item(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if src.is_dir():
-        shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".*"))
+        # Bytecode is a by-product of running a script, not part of the item (and must never be vendored).
+        shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".*", "__pycache__", "*.pyc"))
     else:
         shutil.copy2(src, dst)

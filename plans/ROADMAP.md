@@ -17,6 +17,11 @@ unit of impact lives — not a contract.
 
 ## Review follow-ups awaiting prioritization
 
+- [Repo hooks: ownership read from the tracked files](2026-12-09-repo-hook-ownership-in-tracked-files.md): repo
+  hook entries are owned through gitignored state, so an older command template stays wired twice (nevar-mail),
+  tracked `core.hooksPath` hooks are edited but not committed, gemini hooks are written when gemini is disabled, and
+  a fresh clone's wired hooks fail open. Fix: ownership marker in the written entry, enabled agents only, a stated
+  rule for tracked git hooks, doctor reports missing scripts. Found in #250's nevar rollout. Proposed.
 - [Catalog-link ownership](2026-12-06-catalog-link-ownership.md): setup, migration, rollback, doctor and the
   ownership record decide which `agents-environment-config` links are AEC's by substring or by a marker file, so
   they can adopt, overwrite or delete a user's link or files under `~/.agent-tools/`. Fix: one per-slot table of

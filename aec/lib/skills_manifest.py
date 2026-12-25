@@ -293,11 +293,16 @@ def version_satisfies(version: str, spec) -> bool:
 
 
 def hash_skill_directory(path: Path) -> str:
-    """Compute SHA-256 hash of all non-hidden files in a skill directory."""
+    """Compute SHA-256 hash of a skill directory's files, skipping hidden files and Python bytecode.
+
+    Bytecode is skipped because running a vendored hook script writes ``__pycache__``
+    next to it; that must not make an unedited copy look edited.
+    """
     hasher = hashlib.sha256()
     for filepath in sorted(path.rglob("*")):
-        if filepath.is_file() and not any(
-            part.startswith(".") for part in filepath.relative_to(path).parts
+        parts = filepath.relative_to(path).parts
+        if filepath.is_file() and filepath.suffix != ".pyc" and not any(
+            part.startswith(".") or part == "__pycache__" for part in parts
         ):
             hasher.update(str(filepath.relative_to(path)).encode())
             hasher.update(filepath.read_bytes())

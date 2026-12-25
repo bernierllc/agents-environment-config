@@ -170,14 +170,26 @@ def plan_items(
     available_by_type: dict,
     manifest_path,
     source_commits: Optional[dict] = None,
+    source_dirs: Optional[dict] = None,
+    repo_path: Optional[Path] = None,
 ) -> list:
     """Plan the install-intent items (pure; ``execute_apply`` runs the plan).
     Blocked removals are not planned: they run after the commit point
     (``remove_blocked_items``). ``source_commits`` maps a custom source key
-    (``"<org_id>/<id>"``) to the commit being applied."""
+    (``"<org_id>/<id>"``) to the commit being applied.
+
+    With ``repo_path``, every item whose source ships a hooks.json is also planned
+    at that repo's scope: hooks are repo-scoped, so a global copy alone leaves
+    them dormant, and the repo-scope install is what wires them. An item the repo
+    already holds as a symlink (e.g. into a skills submodule) is left alone, and so is
+    a repo that is the item's own source (the aec catalog, or a checkout of the org's
+    custom source by git remote URL): replacing either would break that repo's wiring
+    or overwrite the source. Any other repo copy, recorded or not, is vendored."""
     import dataclasses
 
-    from ..apply_core import plan_apply
+    from ..apply_core import TYPE_TO_PLURAL, _scope_from_key, _source_key, plan_apply
+    from ..console import Console
+    from ..hooks.dormant import count_item_hooks
     from ..manifest_v2 import load_manifest
 
     commits = source_commits or {}
@@ -185,7 +197,84 @@ def plan_items(
         dataclasses.replace(i, source_commit=commits.get(i.source_id, ""))
         for i in compile_desired_items(policy, scope)
     ]
-    return plan_apply(desired, manifest=load_manifest(manifest_path), available_by_type=available_by_type)
+    manifest = load_manifest(manifest_path)
+    if repo_path is not None:
+        repo_key = str(Path(repo_path).resolve())
+        repo_scope = _scope_from_key(repo_key)
+        for i in list(desired):
+            plural = TYPE_TO_PLURAL[i.item_type]
+            key = _source_key(i, plural)
+            info = available_by_type.get(key, {}).get(i.name)
+            src_dir = (source_dirs or {}).get(key)
+            if not (info and src_dir and count_item_hooks(Path(src_dir) / info.get("path", i.name)) > 0):
+                continue
+            target_dir = getattr(repo_scope, f"{plural}_dir", None)
+            target = target_dir / i.name if target_dir is not None else None
+            if target is not None and target.is_symlink():
+                Console.warning(f"{plural}/{i.name} is a symlink in {repo_key}: the repo manages it; not vendored.")
+                continue
+            if _repo_is_item_source(Path(repo_key), i, policy):
+                Console.warning(f"{repo_key} is the source of {plural}/{i.name}: its files are the source; not vendored.")
+                continue
+            # A copy without a record (a fresh clone of a repo that commits it, or a crash
+            # after the copy) is adopted: plan_apply/the installer compare hashes before replacing.
+            desired.append(dataclasses.replace(i, scope=repo_key))
+    return plan_apply(desired, manifest=manifest, available_by_type=available_by_type)
+
+
+def _normalize_git_url(url: str) -> str:
+    """``host/owner/repo`` (lowercase, no scheme, user or ``.git``) for comparing remotes."""
+    from urllib.parse import urlsplit
+
+    u = url.strip()
+    if "://" in u:
+        parts = urlsplit(u)
+        host, path = parts.hostname or "", parts.path
+    else:  # scp-like: git@host:owner/repo
+        host, _, path = u.rpartition("@")[2].partition(":")
+    path = path.strip("/").removesuffix(".git")
+    return f"{host.lower()}/{path.lower()}"
+
+
+def _repo_remote_urls(repo: Path) -> set[str]:
+    import subprocess
+
+    r = subprocess.run(
+        ["git", "-C", str(repo), "config", "--get-regexp", r"^remote\..*\.url$"],
+        capture_output=True, text=True, check=False,
+    )
+    # exit 1 = no remotes configured; anything else is a real failure
+    if r.returncode not in (0, 1):
+        raise OrgConfigError(f"cannot read git remotes of {repo}: {r.stderr.strip()}")
+    return {_normalize_git_url(line.split(None, 1)[1]) for line in r.stdout.splitlines() if " " in line}
+
+
+def _repo_is_item_source(repo: Path, item, policy: EffectivePolicy) -> bool:
+    """True when ``repo`` is where ``item`` comes from: the aec catalog for a reserved
+    source, else a checkout of the org custom source (matched by git remote URL)."""
+    from ..scope import is_catalog_repo
+
+    if not item.source_id:
+        return is_catalog_repo(repo)
+    cs_id = item.source_id.partition("/")[2]
+    urls = [cs.url for cs in policy.custom_sources if cs.id == cs_id]
+    return bool(urls) and bool({_normalize_git_url(u) for u in urls} & _repo_remote_urls(repo))
+
+
+def _repo_copy_was_edited(manifest: dict, where: str, item_type: str, name: str) -> bool:
+    """True when the repo copy no longer hashes to what aec recorded installing."""
+    from ..apply_core import TYPE_TO_PLURAL, _scope_from_key
+    from ..filesystem import resolve_installed_path
+    from ..manifest_v2 import get_installed
+    from ..skills_manifest import hash_skill_directory
+
+    plural = TYPE_TO_PLURAL[item_type]
+    recorded = get_installed(manifest, where, plural).get(name, {}).get("contentHash", "")
+    target_dir = getattr(_scope_from_key(where), f"{plural}_dir", None)
+    if not recorded or target_dir is None:
+        return False
+    path = resolve_installed_path(target_dir, name)
+    return path.is_dir() and hash_skill_directory(path) != recorded
 
 
 def _failure(exc: BaseException) -> str:
@@ -195,24 +284,57 @@ def _failure(exc: BaseException) -> str:
 def remove_blocked_items(
     policy: EffectivePolicy, scope: str, *, manifest_path
 ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """Uninstall blocked items still in the manifest (so a retry skips finished ones).
+    """Uninstall blocked items still in the manifest (so a retry skips finished ones),
+    from ``scope`` and from every repo the manifest records them in (files, wired hooks,
+    manifest entry). Org apply vendors into repos, so a block must reach all of them,
+    also from the unattended refresh, which runs in no repo. A recorded repo that no
+    longer exists on disk is skipped with a warning. A repo copy that no longer hashes
+    to the recorded install holds someone's edits: its hooks are removed, its files and
+    record kept, and an error reported on every apply until a person settles it.
 
-    Returns ``(removed_keys, errors)``; ``errors`` holds ``(subject, message)`` per
-    failed item and the loop continues past one. ``SystemExit`` is caught because
-    the uninstall command exits on some failures; it is reported, not swallowed.
+    Returns ``(removed_keys, errors)``. ``removed_keys`` holds each item once, however
+    many scopes it left; ``errors`` holds ``(subject, message)`` per failed scope and the
+    loop continues past one. ``SystemExit`` is caught because the uninstall command exits
+    on some failures; it is reported, not swallowed.
     """
-    from ..manifest_v2 import get_installed, load_manifest
+    from ..console import Console
+    from ..manifest_v2 import get_all_repo_scopes, get_installed, load_manifest
 
     removed: list[tuple[str, str]] = []
     errors: list[tuple[str, str]] = []
     for item_type, name in blocked_item_keys(policy):
-        if name not in get_installed(load_manifest(manifest_path), scope, item_type + "s"):
-            continue
-        try:
-            _uninstall_blocked(item_type, name, scope)
-        except (Exception, SystemExit) as exc:
-            errors.append((f"{item_type}s/{name}", _failure(exc)))
-        else:
+        scopes = [scope] + [r for r in get_all_repo_scopes(load_manifest(manifest_path)) if r != scope]
+        hit = False
+        for where in scopes:
+            if name not in get_installed(load_manifest(manifest_path), where, item_type + "s"):
+                continue
+            if where != "global" and not Path(where).is_dir():
+                Console.warning(f"{item_type}s/{name} is blocked; recorded in {where}, which no longer exists: skipped.")
+                continue
+            try:
+                if where == "global":
+                    _uninstall_blocked(item_type, name, where)
+                elif _repo_copy_was_edited(load_manifest(manifest_path), where, item_type, name):
+                    from ..catalog_hooks import unwire
+
+                    unwire(Path(where), item_type, name)
+                    errors.append((
+                        f"{item_type}s/{name}",
+                        (f"in {where}: blocked, but its files differ from what aec installed; "
+                         "hooks removed, files kept for you to delete or commit"),
+                    ))
+                    continue
+                else:
+                    from ...commands.uninstall import uninstall_from_repo
+
+                    uninstall_from_repo(item_type, name, Path(where))
+            except (Exception, SystemExit) as exc:
+                # the subject is the retry key (pending apply_failed items): the scope goes in the message
+                msg = _failure(exc) if where == "global" else f"in {where}: {_failure(exc)}"
+                errors.append((f"{item_type}s/{name}", msg))
+            else:
+                hit = True
+        if hit:
             removed.append((item_type, name))
     return removed, errors
 
@@ -474,8 +596,12 @@ def apply_org_policy(
     now: Optional[str] = None,
     pubkey_fetcher=None,
     on_commit: Optional[Callable[[], None]] = None,
+    repo_path: Optional[Path] = None,
 ) -> ApplyOutcome:
     """Apply effective org policy to the environment.
+
+    ``repo_path`` also installs the hook-bearing items into that repo and wires
+    their hooks (see ``plan_items``).
 
     ``on_commit`` runs once, right after publish + stamp: the caller releases its
     undo state (a snapshot left on disk by a killed process is rolled back by the
@@ -498,6 +624,11 @@ def apply_org_policy(
     policy = effective_policy(paths)
     mode = mode_override or policy.install_mode or "guided"
 
+    if repo_path is not None:
+        Console.info(
+            f"Items that ship hooks are also installed into {repo_path} and their hooks wired there "
+            "(.claude/settings.json, .cursor/hooks.json, .gemini/settings.json, git hooks)."
+        )
     if dry_run:
         _print_policy_plan(policy)
         return ApplyOutcome(0, 0, policy.held, [], skipped_reason="dry-run")
@@ -521,6 +652,8 @@ def apply_org_policy(
         available_by_type=available_by_type,
         manifest_path=manifest_path,
         source_commits={s.key: s.commit for s in synced},
+        source_dirs=source_dirs,
+        repo_path=repo_path,
     )
     # A required or pinned item the source cannot provide (unsatisfiable, or missing from
     # the catalog) must never be approved; only a merely recommended one may be skipped.
@@ -530,6 +663,8 @@ def apply_org_policy(
         or (e.action == "skip-missing" and _mandatory(policy, e.item))
     ]
     if unsatisfiable:
+        # an item's repo-scope copy fails for the same reason as its global one: report it once
+        unsatisfiable = list({(e.item.item_type, e.item.name): e for e in unsatisfiable}.values())
         for entry in unsatisfiable:
             Console.error(f"org-config apply: {entry.item.item_type} '{entry.item.name}' failed: {entry.reason}")
         Console.error("org-config apply failed; source commits and pending reviews were not approved.")
@@ -552,7 +687,7 @@ def apply_org_policy(
     try:
         if on_commit is not None:
             on_commit()  # the caller's undo is void from here; a kill must not trigger it either
-        return _apply_committed(paths, policy, scope, plan, synced)
+        return _apply_committed(paths, policy, scope, plan, synced, repo_path)
     except BaseException as exc:  # incl. Ctrl-C/SystemExit: the commit stands either way
         raise OrgApplyCommittedError(
             f"org-config apply was committed but did not finish ({type(exc).__name__}: {exc}); "
@@ -560,7 +695,9 @@ def apply_org_policy(
         ) from exc
 
 
-def _apply_committed(paths, policy: EffectivePolicy, scope: str, plan, synced: list[SyncedSource]) -> ApplyOutcome:
+def _apply_committed(
+    paths, policy: EffectivePolicy, scope: str, plan, synced: list[SyncedSource], repo_path: Optional[Path] = None
+) -> ApplyOutcome:
     """Everything after the commit point. Every failure is reported and recorded per
     item; the next apply recomputes the plan and retries what is still missing."""
     from ..apply_core import execute_apply
