@@ -298,3 +298,8 @@ Legacy `plans/` files marked shipped or superseded in-place:
   proves deletion only through a merged PR for the branch's own tip, so superseded or abandoned branches stay forever
   and agents cannot hand-delete them. Adds an opt-in `PRUNE_DECLARATIONS_FILE` proof (tip sha match, superseding PR
   merged in the same repo, 30-day archive pin). Not started.
+
+- [Vendored workflows: bump action pins upstream](2026-12-25-vendored-workflow-action-pins.md): consumers' Dependabot
+  edits generated `main-via-staging.yml` and `review-gate` refresh workflows (`actions/create-github-app-token`
+  v2.1.4, now v3.5.0), turning their doctor check red. Bump once upstream after a live proof, then re-vendor, and
+  ship the `exclude-paths:` entry in the dependabot template and the review-gate docs. Not started.
