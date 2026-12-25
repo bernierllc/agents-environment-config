@@ -21,7 +21,7 @@ Source: a consumer repo's maintainer reported it as a better-practice finding.
 ## Affected surfaces
 
 - This repo's own `.github/dependabot.yml` also covers `github-actions` against `staging` and will propose the same bump here. Close that PR with a pointer to this plan until step 2 passes, or add an `ignore` entry for the action, so the bump lands once, deliberately.
-- AEC: `.github/workflows/main-via-staging.yml`, `tests/test_check_main_source.py`, `pr-merge-flow` SKILL.md.
+- AEC: `.github/workflows/main-via-staging.yml`, the installed `.github/workflows/review-gate-refresh.yml` and `review-gate-security-refresh.yml` (same pin; they are copies of the templates), `tests/test_check_main_source.py`, `pr-merge-flow` SKILL.md.
 - claude-skills: `review-gate/templates/review-gate-refresh.yml`, `review-gate/templates/review-gate-security-refresh.yml`, `review-gate/SKILL.md`, its tests and version.
 - Every consumer repo's `dependabot.yml`.
 
