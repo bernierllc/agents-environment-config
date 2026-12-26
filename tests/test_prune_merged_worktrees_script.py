@@ -1653,7 +1653,7 @@ def test_a_leftover_module_repo_with_nothing_ahead_of_a_live_branch_is_removed(e
     ("non_commit_ref", "submodule repo old has a commit no live remote branch contains"),
     ("unreadable_remote", "could not read live refs of submodule repo old's remote origin"),
     ("no_network_remote", "submodule repo old has a commit no live remote branch contains"),
-    ("unreadable_repo", "submodule repo old has no readable refs"),
+    ("unreadable_repo", "submodule repo old has staged changes in its index (or the index could not be read)"),
     ("linked_worktree", "submodule repo old has other worktrees"),
     ("stash", "submodule repo old has a stash"),
     ("unreadable_ref", "submodule repo old has no readable refs"),
@@ -1697,3 +1697,53 @@ def test_a_checked_out_submodule_with_an_unreadable_ref_keeps_the_worktree(env, 
     out = run(env)
     assert wt.exists(), out
     assert "submodule lib has no readable refs" in out, out
+
+
+def test_a_leftover_module_repo_with_a_staged_blob_keeps_the_worktree(env, tmp_path):
+    """`submodule deinit -f` leaves the module's index, which can hold the only copy of a staged file."""
+    wt, mod = leftover_module(env, tmp_path, "leftstaged")
+    (tmp_path / "notes.txt").write_text("only copy")
+    subprocess.run(["git", f"--git-dir={mod}", f"--work-tree={tmp_path}", "add", "notes.txt"], check=True)
+    age(wt)
+    out = run(env)
+    assert wt.exists(), out
+    assert "submodule repo old has staged changes in its index" in out, out
+
+
+def test_a_graft_cannot_make_an_unpushed_commit_look_published(env, tmp_path):
+    wt, mod = leftover_module(env, tmp_path, "leftgraft")
+    g = ["git", f"--git-dir={mod}", "-c", "user.email=t@example.com", "-c", "user.name=t"]
+    tip = subprocess.run([*g, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    tree = subprocess.run([*g, "rev-parse", "HEAD^{tree}"], check=True, capture_output=True, text=True).stdout.strip()
+    local = subprocess.run([*g, "commit-tree", tree, "-m", "local only"], check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run([*g, "update-ref", "refs/heads/mywork", local], check=True)
+    (mod / "info").mkdir(exist_ok=True)
+    (mod / "info" / "grafts").write_text(f"{tip} {local}\n")  # the published tip now "descends" from the local commit
+    age(wt)
+    out = run(env)
+    assert wt.exists(), out
+    assert "info/grafts" in out, out
+
+
+@pytest.mark.parametrize("race, reason", [
+    ("linked_checkout", "submodule repo old has other worktrees"),
+    ("new_branch", "submodule repo old has a commit no live remote branch contains"),
+    ("parent_moves", "the branch moved off the proven head"),
+])
+def test_state_that_changes_during_the_remote_query_keeps_the_worktree(env, tmp_path, race, reason):
+    """A real upload-pack wrapper changes the repos while the script waits on the remote."""
+    wt, mod = leftover_module(env, tmp_path, f"race{race.replace('_', '')}")
+    g = f"git --git-dir={mod} -c user.email=t@example.com -c user.name=t"
+    changes = {
+        "linked_checkout": f"{g} worktree add -q --detach {tmp_path}/racewt && git -C {tmp_path}/racewt -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m unique",
+        "new_branch": f"{g} update-ref refs/heads/race $({g} commit-tree $({g} rev-parse 'HEAD^{{tree}}') -m local)",
+        "parent_moves": f"git -C {wt} -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m moved",
+    }
+    hook = tmp_path / "slow-upload-pack.sh"
+    hook.write_text(f"#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE\n{changes[race]} >/dev/null 2>&1\nexec git upload-pack \"$@\"\n")
+    hook.chmod(0o755)
+    subprocess.run(["git", f"--git-dir={mod}", "config", "remote.origin.uploadpack", str(hook)], check=True)
+    age(wt)
+    out = run(env)
+    assert wt.exists(), out
+    assert reason in out, out

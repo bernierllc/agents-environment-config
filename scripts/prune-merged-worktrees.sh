@@ -259,15 +259,25 @@ idle_hours() {
   echo $(( ($(date +%s) - newest) / 3600 ))
 }
 
+module_snapshot() { # gitdir -> a checksum of the local state module_repo_reason proved safe
+  { ls -A "$1/worktrees" 2>&1; [ ! -L "$1/worktrees" ] || echo "worktrees is a link"
+    GIT_NO_REPLACE_OBJECTS=1 git --git-dir="$1" rev-parse HEAD 2>&1
+    GIT_NO_REPLACE_OBJECTS=1 git --git-dir="$1" for-each-ref 2>&1
+    GIT_NO_REPLACE_OBJECTS=1 git --git-dir="$1" rev-parse -q --verify refs/stash 2>&1
+    cksum "$1/index" 2>&1; } | cksum
+}
+
 module_repo_reason() { # gitdir label -> returns 0 with NESTED_WHY set when the module repo may hold work no live remote branch has
   # The proof shared by a checked-out submodule and a leftover one: every ref the repo has must be an ancestor of a
-  # branch tip a network remote advertises right now. Fails closed: refs that cannot be enumerated, no network remote,
-  # an unreadable remote or an unfetchable tip all keep the worktree.
+  # branch tip a network remote advertises right now, with nothing else in the repo that removal would delete.
+  # Fails closed: refs that cannot be enumerated, no network remote, an unreadable remote or an unfetchable tip all
+  # keep the worktree. The remote round trips are slow and the repo can change meanwhile, so every local check runs
+  # after them, and the state it proved is snapshotted for nested_unchanged to re-check right before the delete.
+  # Ancestry is proved on the real graph: replace refs and grafts can make an unpushed commit look published.
   local m="$1" label="$2" tips="" remote url out c ok tip refs line errf
-  # a symlinked registry is not searched by find, and a linked checkout's HEAD and changes live outside this repo
-  { [ ! -L "$m/worktrees" ] && [ -z "$(ls -A "$m/worktrees" 2>/dev/null)" ]; } \
-    || { NESTED_WHY="$label has other worktrees (or they could not be listed)"; return 0; }
-  ! git --git-dir="$m" rev-parse -q --verify refs/stash >/dev/null 2>&1 || { NESTED_WHY="$label has a stash"; return 0; }
+  local GIT_NO_REPLACE_OBJECTS=1; export GIT_NO_REPLACE_OBJECTS
+  [ ! -e "$m/info/grafts" ] && [ ! -L "$m/info/grafts" ] \
+    || { NESTED_WHY="$label has info/grafts, which can fake ancestry"; return 0; }
   while IFS= read -r remote; do
     [ -n "$remote" ] || continue
     out="$(git --git-dir="$m" config --get-all "remote.$remote.url" 2>/dev/null)" || continue
@@ -289,14 +299,21 @@ module_repo_reason() { # gitdir label -> returns 0 with NESTED_WHY set when the 
       -- "$remote" $out </dev/null >/dev/null 2>&1 \
       || { NESTED_WHY="could not fetch the live branches of $label's remote $remote"; return 0; }
   done < <(git --git-dir="$m" remote)
-  # Refs are read after the remote round trips, so a branch made meanwhile is checked too. A repo git cannot read
-  # lists nothing, and git warns on stderr yet exits 0 when one ref is unreadable: either would pass with a ref
-  # unchecked, so any stderr output or an empty result keeps the tree.
+  # a symlinked registry is not searched by find, and a linked checkout's HEAD and changes live outside this repo
+  { [ ! -L "$m/worktrees" ] && [ -z "$(ls -A "$m/worktrees" 2>/dev/null)" ]; } \
+    || { NESTED_WHY="$label has other worktrees (or they could not be listed)"; return 0; }
+  ! git --git-dir="$m" rev-parse -q --verify refs/stash >/dev/null 2>&1 || { NESTED_WHY="$label has a stash"; return 0; }
+  # `submodule deinit -f` leaves the module's own index behind: staged blobs there exist nowhere else
+  git --git-dir="$m" diff-index --cached --quiet HEAD -- >/dev/null 2>&1 \
+    || { NESTED_WHY="$label has staged changes in its index (or the index could not be read)"; return 0; }
+  # A repo git cannot read lists nothing, and git warns on stderr yet exits 0 when one ref is unreadable: either would
+  # pass with a ref unchecked, so any stderr output or an empty result keeps the tree.
   errf="$(mktemp)" || { NESTED_WHY="$label's refs could not be checked (no temp file)"; return 0; }
   if refs="$(git --git-dir="$m" rev-parse HEAD 2>>"$errf")" && [ -n "$refs" ] \
     && out="$(git --git-dir="$m" for-each-ref --format='%(refname) %(objectname)' 2>>"$errf")" && [ ! -s "$errf" ]; then :
   else rm -f "$errf"; NESTED_WHY="$label has no readable refs"; return 0; fi
   rm -f "$errf"
+  NESTED_SNAPS="$NESTED_SNAPS$m"$'\t'"$(module_snapshot "$m")"$'\n'
   while IFS= read -r line; do
     case "$line" in refs/remotes/*|"") ;; *) refs="$refs"$'\n'"${line#* }" ;; esac
   done <<<"$out"
@@ -310,6 +327,14 @@ module_repo_reason() { # gitdir label -> returns 0 with NESTED_WHY set when the 
     [ "$ok" = 1 ] || { NESTED_WHY="$label has a commit no live remote branch contains (may be unpushed)"; return 0; }
   done <<<"$refs"
   return 1
+}
+
+nested_unchanged() { # returns 0 when every module repo is still in the state module_repo_reason proved safe
+  local m snap
+  while IFS=$'\t' read -r m snap; do
+    [ -n "$m" ] || continue
+    [ "$(module_snapshot "$m")" = "$snap" ] || return 1
+  done <<<"$NESTED_SNAPS"
 }
 
 # Another worktree, clone or submodule inside this one: `git worktree remove` deletes ignored
@@ -340,7 +365,7 @@ module_repo_reason() { # gitdir label -> returns 0 with NESTED_WHY set when the 
 # --force when it holds submodules (git refuses to remove a worktree that contains submodules without it).
 nested_checkout_reason() { # path
   local p="$1" subs g d rel line gd mods tips remote url out c ok tip m hold_why seen="" found=0
-  NESTED_WHY="" NESTED_FORCE=""
+  NESTED_WHY="" NESTED_FORCE="" NESTED_SNAPS=""
   gd="$(git -C "$p" rev-parse --absolute-git-dir 2>/dev/null)"
   # node_modules is searched too: a git dependency or linked checkout there can hold uncommitted work
   [ -n "$(find "$p" -mindepth 2 -name .git -print -quit 2>/dev/null)" ] || [ -d "$gd/modules" ] || return 1
@@ -467,11 +492,19 @@ report_branch_delete() {
   esac
 }
 
-remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules]
+remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules] [proven head]
   local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
   if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
-  # --force also skips git's own dirty check, so re-prove the tree clean at the last moment
+  # The proof used state read before slow remote calls. Re-read it all here, the last moment before the delete: the
+  # tree is clean (--force skips git's own check), the parent branch still sits on the proven head, and every module
+  # repo is exactly as proved.
   if [ -n "${5:-}" ] && ! tree_clean "$2"; then echo "keep    $2  ($3: changed while it was being checked)"; return; fi
+  if [ -n "${6:-}" ]; then
+    [ "$(git -C "$2" rev-parse HEAD 2>/dev/null)" = "$6" ] \
+      && { [ -z "$3" ] || [ "$(git -C "$1" rev-parse -q --verify "refs/heads/$3" 2>/dev/null)" = "$6" ]; } \
+      || { echo "keep    $2  ($3: the branch moved off the proven head while it was being checked)"; return; }
+  fi
+  nested_unchanged || { echo "keep    $2  ($3: a submodule repo changed while it was being checked)"; return; }
   if git -C "$1" worktree remove ${5:+"$5"} "$2"; then
     echo "removed $2  ($3, $4, ${mb}M)"
     if [ -n "$3" ]; then
@@ -608,7 +641,7 @@ scan_repo() { # main checkout of a repo or submodule
             elif nested_checkout_reason "$path"; then
               echo "keep    $path  ($label: $NESTED_WHY)"
             else
-              remove_worktree "$repo" "$path" "$branch" "$reason" "$NESTED_FORCE"; removed=1
+              remove_worktree "$repo" "$path" "$branch" "$reason" "$NESTED_FORCE" "$head"; removed=1
             fi
           fi
         fi
