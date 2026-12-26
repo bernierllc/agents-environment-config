@@ -51,47 +51,73 @@ Sources: three research agents' reports (cases A, D, E), linked from the PR desc
    expansions 23, command built at run time 33, graphql from file or variable 17). **This corrects the earlier claim that
    #246 fixes the false positive; it fixes one narrow case (a plain `grep -n xargs file`, which the installed hook already
    allowed).** The replay used a minimal environment, so it needs repeating with each command's real cwd before it is final.
-4. **railway-backup-guard reads the wrong token field.** `gql()` reads `user.accessToken` from the Railway CLI's config file.
-   The current CLI stores the login in `user.token` (with `refreshToken`, `tokenExpiresAt`) and leaves `accessToken` null.
-   `"Bearer " + None` raises a `TypeError` outside the try block, so `decide()` blocks every Railway delete from an agent
+4. **railway-backup-guard fails on a null credential.** `gql()` reads `user.accessToken` from the Railway CLI's config file.
+   On the observed machine it is null while the CLI reports a login (the legacy `user.token` is set; whether that is the
+   right field for the installed CLI version is open, see R5). `"Bearer " + None` raises a `TypeError` outside the try block, so `decide()` blocks every Railway delete from an agent
    with "internal error (TypeError ...)". It fails closed, but the cause is a stale field name and the message hides it.
    Seen 2026-12-26 when an agent tried to delete a stateless staging service.
 5. **No block log**, so every count above had to be rebuilt from transcripts, and two cases cannot be reproduced.
 
 ## Requirements
 
-R1. **Classify by the command actually run.** Parse the command (the guards already vendor a shell parser) and judge each
-    simple command it will execute. Heredoc bodies, quoted arguments and file-path arguments are data. A variable in
-    command position is classified by the values it can take: all read-only means allow, anything else or unknown means block.
-R2. **Never widen a destructive set.** No new command class, no wildcard. Every command the guards block today for a true
-    reason still blocks. A fixture file holds both sets: the 213 and the 575 as must-pass-allow or must-block, each with the
-    correct verdict beside it (hand-classified; the EEA sample is the seed). The test fails if a true positive is allowed.
-R3. **Log every block.** Each block appends one row: timestamp, guard, rule name, command class, the matched text, the command
-    with secrets redacted, cwd. Stored where the next count is a query (JSONL under the project's `.otto/`, or the session
-    log). A false-positive count then needs no transcript mining.
+R0. **Measure before assigning source changes.** Pin both builds (the installed copy and the skill source at one commit) and
+    replay the 213 against each. The installed destructive-guard has a "can run railway and is not plain" gate that the
+    pinned skill source does not; measure what remains blocked on the source before deciding which change is needed. The
+    counts 212 (strict, by rule) and 213 (replayed) are reconciled in the fixture file, one row per command.
+R1. **Classify by the command actually run.** Depends on the claude-skills shared-reader (parser split) plan, which owns the
+    parser migration and its parity table; this plan does not build a second parser. Judge each simple command that will
+    execute. A quoted argument, heredoc or file path is data only where the parser proves it is never executed (a heredoc
+    fed to an interpreter, or an argument an unresolved variable turns into a subcommand, is executable input and stays
+    blocked). A variable in command position is classified by the values it can take: all read-only means allow, anything
+    else or unknown means block.
+R2. **Never widen a destructive set.** No new command class, no wildcard. Evidence is two things, not the hand sample alone:
+    (a) the existing policy tests of each guard pass unchanged, and a rule-by-rule parity run against the pinned baseline
+    shows no rule newly allows anything, except cases listed one by one with a written justification; unknown behaviour
+    stays blocked. (b) A fixture file holds the 213 and the 575 as must-pass-allow or must-block with the correct verdict
+    beside each (hand-classified; the EEA sample is the seed), and the test fails if a true positive is allowed.
+R3. **Log every block, safely.** Each block appends one row to a generic, guard-owned log location chosen by the guard skill
+    (a per-user state directory, overridable by an environment variable; never a project-tracked path and not `.otto/`).
+    Fields: timestamp, guard, rule name, command class, the matched rule token, working directory, and a command with
+    secret-shaped values removed. Raw matched text is not stored. Fixtures built from the log are sanitised the same way
+    before they enter the repo. If the append fails, the original block still stands and the failure is reported on the
+    block message, not swallowed.
 R4. **A guard's own failure is not a policy block.** If a lookup, a file read or the guard itself fails, the guard still blocks
     (fail closed) but says which rule, which lookup, and what to do, never a raw exception text. Test: None, empty,
     non-string and expired values for every field read.
-R5. **railway-backup-guard**: read `user.token` as the CLI now stores it. One field, no fallback chain. Missing,
-    non-string or expired (`tokenExpiresAt`) is an Unreadable error naming the rule and "run railway whoami". Before it is
-    called done, verify `user.token` is accepted as the bearer for the Railway GraphQL API with a read-only project query
-    (the value is never printed). Keep the crude `railway` plus `delete` Bash rule only until R1 can classify the command
-    it matches; it blocked a plain grep of a hook file (G).
-R6. **Read-only Railway CLI calls** (`railway deployment list`, `railway status`) classify as read-only, not "not plain".
-R7. **Replay in CI, then on the real environment.** The fixture replay runs in the guard skill's tests. Before any install,
-    the same fixture runs against the real cwd and env of a sample of commands.
+R5. **railway-backup-guard**: a null or missing credential is a credential-state failure, reported as an Unreadable error
+    that names the rule and says "run railway whoami", never a raw TypeError. Which field holds the login is not settled:
+    one machine's config shows `user.accessToken` null with `user.token` set, while the CLI source for v5.91.2 is reported
+    to save OAuth credentials in `accessToken` and clear the legacy `token`. Before prescribing a field, record the CLI
+    version, read the CLI's config source and the CLI API docs, and verify the intended path; consider the CLI's own
+    authenticated `railway api` command instead of reading the file. One field or one path, no fallback chain. Policy
+    cases cover stateless and stateful targets (delete a stateless service allowed, a stateful one blocked), and None,
+    empty, non-string and expired values. No token value is ever printed. Keep the crude `railway` plus `delete` Bash rule
+    only until R1 can classify the command it matches; it blocked a plain grep of a hook file (G).
+R6. **Verified read-only Railway CLI calls** (`railway deployment list`, `railway status`) classify as read-only, not "not
+    plain", only when the subcommand and every argument are known read-only. An unresolved argument or unknown subcommand
+    stays blocked.
+R7. **Replay in CI, then on the real environment.** The replay feeds each command to the hook as input and reads its
+    decision; it never executes a submitted command. It runs in the guard skill's tests, then, before any install, against
+    the real cwd and env of a sample of commands.
 
 ## Order of work and dates
 
 1. **This plan** with root causes and requirements: 2026-12-26 23:00Z (effort about 3 h; no wait on this side).
-2. Source change to the guard skills in claude-skills (R1 to R6) behind one review loop, fixture and replay included.
-   Earliest merge 2026-12-27 12:00Z for R4/R5 (small); R1 and R3 are a larger change: effort about 8 h plus review rounds,
-   so a merge date will be set after the first review round.
-3. **Install is not part of this plan.** A changed installed hook is the machine owner's decision (it can loosen an
-   enforcement hook). The ASK carries the diff, the fixture result and the replay output.
+2. **R0 measurement and fixture file.** Kickoff 2026-12-26 23:00Z. Effort about 3 h. Wait: none on this side. Blocker for
+   an earlier date: none beyond the plan review. Earliest finish 2026-12-27 02:00Z.
+3. **R4/R5 source change** (claude-skills). Kickoff after the plan review is clean. Effort about 4.5 h including the CLI
+   auth-path check. Wait: one review loop, about 6 h. Blocker: the auth-path verification (R5). Earliest merge if cleared
+   2026-12-27 12:00Z.
+4. **R1/R3/R6 source change**, after the shared-reader plan lands the parser. Effort about 8 h. Wait: review rounds, set
+   after the first round; dependency wait on the shared-reader plan, owner to confirm its date. Earliest merge not before
+   the parser dependency; stated once the owner answers.
+5. **Source complete** means items 2 to 4 merged in the guard skill source with the fixture and replay results reported.
+   **Install and live verification are separate and belong to the machine owner**: a changed installed hook can loosen an
+   enforcement hook, so the ASK carries the diff, the fixture result and the replay output.
 
 ## Done when
 
 The fixture shows every old true positive still blocks and the measured false positives are allowed; the replay of the 213
-and 575 against the new source is reported with counts; every block writes a log row; railway-backup-guard deletes a
-stateless service once the owner installs the fix; a Codex round on the resulting head has no P1.
+and 575 against the new source is reported with counts; every block writes a log row; a Codex round on the resulting head
+has no P1. Source completion is this list. After the owner installs the change, railway-backup-guard allowing a stateless
+service delete is the live check, reported separately.
