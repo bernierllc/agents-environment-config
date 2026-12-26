@@ -1,7 +1,7 @@
 # prune-merged-worktrees: hardening requirements from five review rounds of PR #285
 
 **Status:** not started.
-**Priority:** P1 for the one bug that exists on `staging` today (it loses unpushed work); P2 for the rest.
+**Priority:** P1 for the known unpushed-submodule-commit loss paths on `staging` (they lose unpushed work); P2 for the rest.
 **Owner:** AEC maintainers.
 
 Continues [prune: a leftover submodule repo always keeps the worktree](2026-12-24-prune-leftover-module-refs.md). PR #285
@@ -10,20 +10,44 @@ found another window between a proof and an irreversible step, so PR #285 ships 
 the rounds found as requirements for one designed change, not a series of patches. The script and its tests on
 `staging` are untouched by the PR.
 
-## Bug that exists on staging today
+## Known loss paths on staging today (the list is not exhaustive)
 
 Reproduced on 2026-12-26 against the unmodified `scripts/prune-merged-worktrees.sh` on `staging` (git 2.56.1), in temporary
-repos with a stub `gh`. It is independent of the leftover-module feature and is the first thing to fix.
+repos with a stub `gh`. `staging` has known paths that lose an unpushed submodule commit; each round has found another, so
+treat these as examples of one class (the script proves a submodule commit is safe with a check that has gaps, then
+deletes) and not as a count. They are independent of the leftover-module feature and are the first things to fix.
 
-1. **P1: the existing prune pass deletes an unpushed submodule commit.** A deinitialised submodule with a local-only commit
-   sits in the worktree's private `.git/worktrees/<wt>/modules/<name>` repo. When the linked checkout is moved aside, the
-   script's `git worktree prune` deletes that private module repo, unreported. Repro: add a submodule to a linked
+L1. **P1: `git worktree prune` after a moved checkout deletes the private module repo.** A deinitialised submodule with a
+   local-only commit sits in the worktree's private `.git/worktrees/<wt>/modules/<name>` repo. When the linked checkout is
+   moved aside, the script's `git worktree prune` deletes that repo, unreported. Repro: add a submodule to a linked
    worktree and run `git submodule update --init` there; commit in the submodule without pushing; run
    `git submodule deinit -f <name>` (plain `deinit` exits 128 with "local modifications"); move the worktree directory
    away; run the script with `DRY_RUN=0`. Result: the script prints only "submodule is not initialised, its worktrees
    cannot be scanned" for the main repo, the module repo under the admin dir is gone, and `git cat-file -e <commit>`
-   fails. Requirement: before any `git worktree prune` or removal, enumerate the repo's `worktrees/*/modules/**` repos,
-   and report and keep a worktree admin dir whose module repo holds a commit no live remote branch contains.
+   fails. A hold on the worktree's branch does not prevent it: with the branch held the script keeps the branch
+   ("held: listed in the hold file") and the same `worktree prune` still deletes the module repo (repro run).
+L2. **P1: the reachability check is fooled by grafts.** `nested_checkout_reason` proves a submodule commit is safe with
+   `git merge-base --is-ancestor <commit> <advertised tip>`. A graft in the submodule's `info/grafts` that gives the
+   advertised tip the private commit as a parent makes the check pass, and the script removes the worktree and its module
+   repo. Repro: an initialised, clean submodule in a pushed worktree; make a parentless local commit in it, check it out
+   detached, record it in the superproject and push; write `<advertised tip> <private commit>` to the submodule's
+   `info/grafts`; age the worktree; run the script. Result: `removed ... (pushed, idle ...)` and the module repo is gone.
+   The same fixture without the graft is kept ("submodule lib has a commit no live remote branch contains"). Git honors
+   `info/grafts` even with `GIT_NO_REPLACE_OBJECTS=1`.
+L3. **P2: the submodule's worktree-count check is not fail-closed.** `nested_checkout_reason` runs
+   `[ "$(git -C "$d" worktree list --porcelain 2>/dev/null | grep -c '^worktree ')" = 1 ]` for each initialised submodule
+   (the nested check, not the top-level registry). The exit status of `git` is lost in the pipeline, so a listing that
+   prints its first record and exits 1 reads as one worktree. Repro (fault injection with a `git` shim on `PATH` that
+   prints the first record for `git -C <submodule> worktree list --porcelain` and exits 1): a submodule with a second
+   detached worktree holding a private commit. Without the shim the worktree is kept ("has other worktrees"); with it the
+   parent is removed and the module repo, and the second worktree's admin data, are deleted. The regression test must
+   exercise this nested check with a failing listing, not only the top-level registry.
+
+Requirement for all three: item 8 below (the ancestry proof) covers the existing deletion path in
+`nested_checkout_reason` and `git worktree prune`, not only a new one. Before any `git worktree prune`, removal or
+`--force`, every private module repo under `worktrees/*/modules/**` is enumerated, and a repo holding a commit no live
+remote branch contains (proven with grafts and replace refs disabled, and with every `git` call's exit status checked)
+keeps its admin dir and is reported.
 
 ## Branch-delete requirements (not staging bugs; they bind any new delete path)
 
@@ -58,9 +82,10 @@ against it and are **not bugs on `staging`**. They stay as requirements because 
    absolute path through a symlink fails the whole run. Requirement: either resolve the entry with the same `physical` helper
    the scan uses, or document the limit (the Scripts clause in CLAUDE.md, AGENTS.md, GEMINI.md and QWEN.md now says the
    path must be the exact real path).
-6. **P3: the initial worktree registry count is not fail-closed.** `[ "$(git worktree list --porcelain | grep -c ...)" = 1 ]`
-   treats a failed listing as a count the gate can pass for a repo with several branches. Requirement: capture the listing
-   with its exit status and keep on failure.
+6. **P3: the top-level worktree registry count is not fail-closed either.** The same `grep -c` over a captured listing
+   treats a failed listing as a count the gate can pass for a repo with several branches. Requirement: capture each
+   listing with its exit status and keep on failure. The nested check (L3) is the one with a reproduced
+   loss; its regression test must exercise it.
 7. **Quarantine move (for the leftover-module feature).** Move the worktree and its private git dir with `mv` on one
    volume (atomic rename, nothing deleted) into a quarantine directory. Round 4 found four P1s in the move itself, each
    a requirement with a real-git test:
@@ -75,7 +100,7 @@ against it and are **not bugs on `staging`**. They stay as requirements because 
    - **Cross-volume.** `mv` across volumes is copy-then-delete. Require one device for the worktree, its git dir and the
      quarantine directory (also through bind mounts and symlinked components), with a per-volume quarantine dir. Otherwise
      keep the tree.
-8. **Ancestry proof.** `info/grafts` is honored by git even with `GIT_NO_REPLACE_OBJECTS=1`, so any proof needs an
+8. **Ancestry proof, for the existing deletion path and any new one.** `nested_checkout_reason` proves safety with a check that grafts fool (L2), and `git worktree prune` deletes with no proof at all (L1), so the fix is not limited to the new feature. `info/grafts` is honored by git even with `GIT_NO_REPLACE_OBJECTS=1`, so any proof needs an
    explicit check; a replace ref is itself an unpublished ref and needs none. Enumeration of refs must fail closed (any
    stderr from `rev-parse` or `for-each-ref` means unreadable), and a staged index in a module repo keeps the tree.
 
@@ -86,5 +111,6 @@ move that can be undone. Do not add a recheck between a proof and a delete: roun
 
 ## Done when
 
-Item 1 is fixed first, with a real-git test that fails without its guard. Items 2 and 3 are tested as soon as a delete
-path without `git branch -D`'s checkout protection exists. Items 4 to 8 follow in the same design. A Codex round on the resulting head has no P1.
+The known loss paths (L1 to L3) are fixed first, each with a real-git test that fails without its guard, and the ancestry
+proof (item 8) covers the existing deletion path. Items 2 and 3 are tested as soon as a
+delete path without `git branch -D`'s checkout protection exists. Items 4 to 8 follow in the same design. A Codex round on the resulting head has no P1.
