@@ -61,7 +61,7 @@ hold is a best-effort keep list, not a guarantee. Reproduced 2026-12-26 on `stag
   worktree pass. Repro: a merged branch with a worktree mid-bisect, the checkout idle and at the tip of a live remote
   branch, `PRUNE_HOLD_FILE` listing the branch. Result: the worktree and its admin dir (including `BISECT_START`) are
   removed (`removed ... (, pushed, idle ...)`) and the branch is then reported "held: listed in the hold file". The same
-  applies to any operation that detaches HEAD (rebase, cherry-pick, `checkout --detach`). Requirement: resolve a hold by
+  applies to any operation that detaches HEAD (a paused rebase, `checkout --detach`; a conflicted cherry-pick on an attached branch keeps HEAD attached, so the branch hold still applies). Requirement: resolve a hold by
   every identity of a worktree (path, `HEAD`, and the branch recorded by an in-progress operation), and keep a worktree
   whose branch cannot be determined.
 - **H2. P2: the hold guarantee depends on an inherited environment variable.** The file is read with
@@ -114,8 +114,8 @@ against it and are **not bugs on `staging`**. They stay as requirements because 
    suffices.
 5. **P3: a symlinked absolute path in `PRUNE_HOLD_FILE` is rejected (exit 2).** The parser needs the physical root, so an
    absolute path through a symlink fails the whole run. Requirement: either resolve the entry with the same `physical` helper
-   the scan uses, or document the limit (the Scripts clause in CLAUDE.md, AGENTS.md, GEMINI.md and QWEN.md now says the
-   path must be the exact real path).
+   the scan uses, or document the limit (the Scripts clause in CLAUDE.md, AGENTS.md, GEMINI.md and QWEN.md does not
+   mention it yet: a hold entry naming a symlink to a valid worktree gives exit 2 with no cleanup).
 6. **P3: the top-level worktree listings are not fail-closed either (same mechanism as L3, so not a fourth loss path).**
    The scan gate uses `git worktree list | wc -l`, and the checked-out set comes from `git worktree list --porcelain`;
    both lose git's exit status. Reproduced on `staging` with a `git` shim that fails every `worktree list`: a merged
