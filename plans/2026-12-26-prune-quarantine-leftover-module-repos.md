@@ -63,6 +63,12 @@ against it and are **not bugs on `staging`**. They stay as requirements because 
    the worktree is also kept as dirty). Requirement for a new delete path that has no checkout protection: build the
    checked-out set also from each worktree's `HEAD` and from `rebase-merge/head-name` and `rebase-apply/head-name` in its
    admin dir; a worktree whose branch cannot be determined keeps every branch of the repo.
+   The same holds for a **bisect**: porcelain reports a detached HEAD and the original branch is only in `BISECT_START`.
+   On `staging` the branch survives (repro: a merged branch with a worktree mid-bisect keeps both the worktree and the
+   branch, "git refused to delete it", and `git bisect reset` succeeds). A compare-and-delete with `git update-ref -d`
+   removed it, and `git bisect reset` then failed ("could not check out original HEAD") (repro run). Requirement: a
+   replacement for `git branch -D` must give equivalent protection for every in-progress operation (rebase, bisect and any
+   other), proven by a real-git test per operation, before it replaces `git branch -D`.
    *Unreproduced:* a checkout added after the final listing leaving an unborn HEAD. `git branch -D` refuses a branch a
    worktree holds, so this only matters for a delete without that protection; verify it with a real-git test when such a
    path is built.
