@@ -1387,12 +1387,12 @@ def test_branch_is_reported_removed_only_when_it_is_gone(env, tmp_path):
     tip = git(wt, "rev-parse", "HEAD")
     env["merged"].write_text(f"done {tip}\n")
     # a second worktree on the same commit (detached) does not hold the branch; make git refuse the delete instead
-    # by pointing the branch's ref file at a read-only path is brittle, so use a wrapper that makes `update-ref` fail
+    # by pointing the branch's ref file at a read-only path is brittle, so use a wrapper that makes `branch -D` fail
     real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
     shim = tmp_path / "shim"
     shim.mkdir()
     (shim / "git").write_text(
-        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = update-ref ] && exit 1; done\nexec {real_git} "$@"\n'
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = "-D" ] && exit 1; done\nexec {real_git} "$@"\n'
     )
     (shim / "git").chmod(0o755)
     out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
@@ -1498,7 +1498,7 @@ def test_recreated_branch_after_delete_is_reported_as_still_existing(env, tmp_pa
         f'#!/bin/bash\nfor a in "$@"; do [ "$a" = "--exists" ] && exit 0; done\nexec {real_git} "$@"\n')
     (shim / "git").chmod(0o755)
     out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
-    assert "removed branch again" not in out and "still exists after the delete" in out, out
+    assert "removed branch again" not in out and "still exists after branch -D" in out, out
 
 
 def test_root_named_dash_or_with_trailing_newline_never_widens_the_scan(tmp_path):

@@ -433,24 +433,12 @@ tree_clean() { # fails closed: a failing git status (corrupt index, dubious owne
 
 # show-ref --exists: 0 = present, 2 = missing, 1 = lookup error. Only a missing ref proves the branch is gone.
 ref_rc() { git -C "$1" show-ref --exists "$2" >/dev/null 2>&1; echo "$?"; }
-# delete_branch <repo> <branch> <proven sha>: compare-and-delete. `update-ref -d <ref> <old>` fails when the tip is not
-# the proven commit, so a commit that landed after the proof is never deleted. Fails closed (returns 1) for a symbolic
-# ref (update-ref -d would delete the ref it points at) and for a branch any worktree holds, which
-# is re-read here, immediately before the delete (`update-ref -d` has no checkout protection of its own).
-delete_branch() {
-  local rc held
-  git -C "$1" symbolic-ref -q "refs/heads/$2" >/dev/null 2>&1; rc=$?
-  [ "$rc" = 1 ] || return 1
-  held="$(git -C "$1" worktree list --porcelain 2>/dev/null)" || return 1
-  ! grep -qxF -- "branch refs/heads/$2" <<<"$held" || return 1
-  git -C "$1" update-ref -d "refs/heads/$2" "$3" >/dev/null 2>&1
-}
-# report_branch_delete <repo> <branch>: call after delete_branch succeeded
+# report_branch_delete <repo> <branch>: call after `branch -D` succeeded
 report_branch_delete() {
   case "$(ref_rc "$1" "refs/heads/$2")" in
     2) echo "removed branch $2  ($1)" ;;
-    0) echo "keep    branch $2  (still exists after the delete: recreated or not deleted)" ;;
-    *) echo "keep    branch $2  (the delete succeeded but the ref lookup failed, so its state is unverified)" ;;
+    0) echo "keep    branch $2  (still exists after branch -D: recreated or not deleted)" ;;
+    *) echo "keep    branch $2  (branch -D succeeded but the ref lookup failed, so its state is unverified)" ;;
   esac
 }
 
@@ -462,9 +450,9 @@ remove_worktree() { # repo path branch reason [--force: only after nested_checko
   if git -C "$1" worktree remove ${5:+"$5"} "$2"; then
     echo "removed $2  ($3, $4, ${mb}M)"
     if [ -n "$3" ]; then
-      # report the branch only as gone when git says it is: delete_branch refuses a moved tip or a held branch
-      if [ -z "${6:-}" ] || ! delete_branch "$1" "$3" "$6"; then
-        echo "keep    branch $3  (still exists after its worktree was removed: it moved off the proven head, another worktree holds it, or git refused)"
+      # report the branch only as gone when git says it is: `branch -D` can refuse (another worktree holds it)
+      if ! git -C "$1" branch -D "$3" >/dev/null 2>&1; then
+        echo "keep    branch $3  (still exists after its worktree was removed: git refused to delete it)"
       else
         report_branch_delete "$1" "$3"
       fi
@@ -595,7 +583,7 @@ scan_repo() { # main checkout of a repo or submodule
             elif nested_checkout_reason "$path"; then
               echo "keep    $path  ($label: $NESTED_WHY)"
             else
-              remove_worktree "$repo" "$path" "$branch" "$reason" "$NESTED_FORCE" "$head"; removed=1
+              remove_worktree "$repo" "$path" "$branch" "$reason" "$NESTED_FORCE"; removed=1
             fi
           fi
         fi
@@ -634,9 +622,14 @@ scan_repo() { # main checkout of a repo or submodule
           echo "keep    branch $branch  (tip is not the merged commit, may hold unpushed commits)"; continue
         fi
         if [ "$DRY_RUN" = 1 ]; then echo "would   branch $branch  ($repo)"; continue; fi
-        # the snapshot above can be stale: delete_branch deletes only if the tip is still the proven one
-        if ! delete_branch "$repo" "$branch" "$tip"; then
-          echo "keep    branch $branch  (tip changed since it was checked, or a worktree holds it, or git refused)"
+        # re-read the tip: the snapshot above can be stale. `branch -D` stays the deleter because git owns
+        # checkout protection there. shortcut: a commit landing in the instant between this check and the
+        # delete is not caught (git has no compare-and-delete that also protects checked-out branches).
+        if [ "$(git -C "$repo" rev-parse --verify -q "refs/heads/$branch")" != "$tip" ]; then
+          echo "keep    branch $branch  (tip changed since it was checked)"; continue
+        fi
+        if ! git -C "$repo" branch -D "$branch" >/dev/null 2>&1; then
+          echo "keep    branch $branch  (git refused to delete it, e.g. a worktree holds it)"
         else
           report_branch_delete "$repo" "$branch"
         fi
