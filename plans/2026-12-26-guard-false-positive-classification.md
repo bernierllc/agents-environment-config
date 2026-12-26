@@ -65,7 +65,11 @@ R0. **Measure before assigning source changes, per guard.** Two corpora, two gua
     gh-api-write-guard, the 575 by destructive-guard. For each guard, pin the installed copy and the skill source at one
     commit, and replay its own corpus against both. The replay input is the command plus every other decision input,
     captured sanitised: working directory, environment names the guard reads, payload or heredoc files, approval state,
-    repository configuration, and Railway backup state. Lookups are controlled (fixed stubs), never live. The installed
+    repository configuration, and Railway backup state. Value-dependent inputs (for example the actor and temp-dir
+    variables) are recorded as safe equivalents. Each fixture row is marked faithful, reconstructed, or unreplayable
+    (original context lost); only faithful and reconstructed rows count toward the pass criteria, and the unreplayable
+    ones are listed with the count. The audit that produced the 213 and 575 is linked from the PR description. Lookups
+    are controlled (fixed stubs), never live. The installed
     destructive-guard has a "can run railway and is not plain" gate that the pinned skill source lacks; measure what
     remains blocked on the source before deciding which change is needed. The counts 212 (strict, by rule) and 213
     (replayed) are reconciled in the fixture file, one row per command, and the extra row is named there.
@@ -80,14 +84,19 @@ R1. **Classify by the command actually run.** Depends on the claude-skills share
     blocked). A variable in command position is classified by the values it can take: all read-only means allow, anything
     else or unknown means block.
 R2. **Never widen a destructive set.** No new command class, no wildcard. Evidence is two things, not the hand sample alone:
-    (a) the existing policy tests of each guard pass unchanged, and a rule-by-rule parity run against the pinned baseline
-    shows no rule newly allows anything, except cases listed one by one with a written justification; unknown behaviour
-    stays blocked. (b) A fixture file holds the 213 and the 575 as must-pass-allow or must-block with the correct verdict
+    (a) the existing policy tests of each guard pass unchanged, except tests on a named list of false-positive cases (for
+    example a quoted heredoc that only holds protected-operation text). A test may change only if its case is on that
+    list with a written justification and a fixture row marked must-allow; every other denial carries over unchanged.
+    A rule-by-rule parity run against the pinned baseline shows no rule newly allows anything outside that list; unknown
+    behaviour stays blocked. (b) A fixture file holds the 213 and the 575 as must-pass-allow or must-block with the correct verdict
     beside each (hand-classified; the EEA sample is the seed), and the test fails if a true positive is allowed.
 R3. **Log every block, safely.** Each block appends one row to a generic, guard-owned log location chosen by the guard skill
     (a per-user state directory, overridable by an environment variable; never a project-tracked path and not `.otto/`).
-    Fields are an allowlist: timestamp, guard, rule name, command class, the matched rule token, and the working directory.
-    The command text is omitted unless a field is classified safe; free-form values (arguments, heredoc bodies, URLs,
+    Fields are an allowlist: timestamp, guard, a fixed rule identifier, command class, and the event kind. The matched
+    text and the working directory are not stored (a path can hold an opaque credential); only fixed identifiers and
+    counts are logged. Replay output in any install ASK is structured verdicts and counts only, never the submitted
+    command (the pinned destructive guard echoes it in its denial, so the harness strips that field). The command text is
+    omitted unless a field is classified safe; free-form values (arguments, heredoc bodies, URLs,
     MCP inputs) are never stored, because removing only secret-shaped values leaves opaque credentials. Shell and MCP
     events each get their own safe-field list. Fixtures are built from the allowlisted fields plus hand-written commands.
     Tests cover redaction (an opaque token in an argument never reaches the log) and append failure. If the append fails,
@@ -103,8 +112,10 @@ R5. **railway-backup-guard**: a null or missing credential is a credential-state
     authenticated `railway api` command instead of reading the file. One field or one path, no fallback chain. Policy
     cases keep the guard's existing self-test unchanged: a stateless service delete is allowed; a stateful delete is
     allowed only with a verified backup and blocked without one. Both backup outcomes get a case, plus None, empty,
-    non-string and expired credential values. The live check uses the Railway MCP `list-service-backups` and
-    `describe-service` tools to read backup and statefulness. No token value is ever printed. Keep the crude `railway` plus `delete` Bash rule
+    non-string and expired credential values. The live check feeds a synthetic delete event for a known stateless target
+    directly to the installed hook, through its real credential and backup-read path, and reads the hook's decision; the
+    delete is never dispatched. The Railway MCP `list-service-backups` and `describe-service` tools are used only to
+    confirm the target is stateless beforehand. No token value is ever printed. Keep the crude `railway` plus `delete` Bash rule
     only until R1 can classify the command it matches; it blocked a plain grep of a hook file (G).
 R6. **Verified read-only Railway CLI calls** (`railway deployment list`, `railway status`) classify as read-only, not "not
     plain", only when the subcommand and every argument are known read-only. An unresolved argument or unknown subcommand
@@ -112,21 +123,26 @@ R6. **Verified read-only Railway CLI calls** (`railway deployment list`, `railwa
 R7. **Replay in CI, then on the real environment.** The replay feeds each command to the hook as input and reads its
     decision; it never executes a submitted command. It runs in the guard skill's tests, then, before any install, against
     the real cwd and env of a sample of commands. Delivery: the replay harness is built in step 2 (with R0) by the same
-    author, and its real-environment run is part of the install ASK evidence in step 5.
+    author. The real-environment run is done by the AEC project manager on the machine that holds the installed hooks,
+    and its structured result is part of the install ASK evidence in step 5.
 
 ## Order of work and dates
 
 1. **This plan** with root causes and requirements: 2026-12-26 23:00Z (effort about 3 h; no wait on this side).
 2. **R0 measurement and fixture file.** Kickoff 2026-12-26 23:00Z. Effort about 3 h. Wait: none on this side. Blocker for
    an earlier date: none beyond the plan review. Earliest finish 2026-12-27 02:00Z.
-3. **R4/R5 source change** (claude-skills). Kickoff after the plan review is clean. Effort about 4.5 h including the CLI
-   auth-path check. Wait: one review loop, about 6 h. Blocker: the auth-path verification (R5). Earliest merge if cleared
-   2026-12-27 12:00Z.
+3. **R4/R5 source change.** Repository: wherever the railway-backup-guard source owner names (R1); claude-skills only if
+   they confirm it there. Kickoff after the plan review is clean and the owner is named. Effort about 4.5 h including
+   the CLI auth-path check. Wait: one review loop, about 6 h, plus the owner answer. Blockers: the auth-path
+   verification (R5) and the owner answer. Earliest merge if both clear 2026-12-27 12:00Z.
 4. **R1/R3/R6 source change**, after the shared-reader plan lands the parser. Effort about 8 h. Wait (named separately):
    one review loop of about 6 h after the first push, plus the dependency wait on the shared-reader plan. Kickoff is the
    day the parser merges (call it P). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5
    working days. Blocker for an earlier date: the parser merge. Earliest date if that is removed: kickoff the same day.
-   The owner confirms P in the answer to the dependency question on the ACK log.
+   The owner confirms P in the answer to the dependency question on the ACK log. Railway-guard parser adoption belongs
+   to the same owner as R4/R5. The shared reader leaves variable expansion unresolved and its bindings do not cover a
+   loop variable in command position (case A); that case stays blocked until the reader's owner proves support, and the
+   fixture marks it must-block with that reason.
 5. **Source complete** means items 2 to 4 merged in the guard skill source with the fixture and replay results reported.
    **Install and live verification are separate and belong to the machine owner**: a changed installed hook can loosen an
    enforcement hook, so the ASK carries the diff, the fixture result and the replay output.
