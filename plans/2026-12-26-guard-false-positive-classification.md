@@ -87,6 +87,8 @@ R2. **Never widen a destructive set.** No new command class, no wildcard. Eviden
     (a) the existing policy tests of each guard pass unchanged, except tests on a named list of false-positive cases (for
     example a quoted heredoc that only holds protected-operation text). A test may change only if its case is on that
     list with a written justification and a fixture row marked must-allow; every other denial carries over unchanged.
+    The parser migration itself keeps the zero-change parity gate. The follow-on change that applies this plan's exceptions
+    applies the same reviewed list to the upstream parity test, so the two tests never disagree.
     A rule-by-rule parity run against the pinned baseline shows no rule newly allows anything outside that list; unknown
     behaviour stays blocked. (b) A fixture file holds the 213 and the 575 as must-pass-allow or must-block with the correct verdict
     beside each (hand-classified; the EEA sample is the seed), and the test fails if a true positive is allowed.
@@ -137,7 +139,7 @@ R7. **Replay in CI, then on the real environment.** The replay feeds each comman
    verification (R5) and the owner answer. Earliest merge if both clear 2026-12-27 12:00Z.
 4. **R1/R3/R6 source change**, after the shared-reader plan lands the parser. Effort about 8 h. Wait (named separately):
    one review loop of about 6 h after the first push, plus the dependency wait on the shared-reader plan. Kickoff is the
-   day the parser merges (call it P). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5
+   day the parser merges (call it P) and the Railway source owner is confirmed (R1). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5
    working days. Blocker for an earlier date: the parser merge. Earliest date if that is removed: kickoff the same day.
    The owner confirms P in the answer to the dependency question on the ACK log. Railway-guard parser adoption belongs
    to the same owner as R4/R5. The shared reader leaves variable expansion unresolved and its bindings do not cover a
@@ -149,8 +151,9 @@ R7. **Replay in CI, then on the real environment.** The replay feeds each comman
 
 ## Done when
 
-The fixture shows every old true positive still blocks and the measured false positives are allowed; the replay of the 213
-and 575 against the new source is reported with counts; every block writes a log row, or, when the append fails, the block
+The fixture shows every old true positive still blocks and the measured false positives are allowed; the replay of the
+faithful and reconstructed rows of the 213 and 575 against the new source is reported with counts, and the unreplayable
+rows are listed with their count; every block writes a log row, or, when the append fails, the block
 message reports that failure (the block itself still stands); a Codex round on the resulting head
 has no P1. Source completion is this list. After the owner installs the change, railway-backup-guard allowing a stateless
 service delete is the live check, reported separately.
