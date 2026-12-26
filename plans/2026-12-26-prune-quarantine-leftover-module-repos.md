@@ -51,6 +51,32 @@ Requirement for all three: item 8 below (the ancestry proof) covers the existing
 remote branch contains (proven with grafts and replace refs disabled, and with every `git` call's exit status checked)
 keeps its admin dir and is reported.
 
+## Known hold-file (`PRUNE_HOLD_FILE`) defects on staging (the list is not exhaustive)
+
+Behaviour that used to be described in the four agent files lives here, because each review round found another edge. A
+hold is a best-effort keep list, not a guarantee. Reproduced 2026-12-26 on `staging`'s script.
+
+- **H1. P1: a branch hold does not protect a detached worktree in an in-progress operation.** During a bisect the
+  worktree is listed detached (the branch is only in `BISECT_START`), so a hold keyed by the branch never matches in the
+  worktree pass. Repro: a merged branch with a worktree mid-bisect, the checkout idle and at the tip of a live remote
+  branch, `PRUNE_HOLD_FILE` listing the branch. Result: the worktree and its admin dir (including `BISECT_START`) are
+  removed (`removed ... (, pushed, idle ...)`) and the branch is then reported "held: listed in the hold file". The same
+  applies to any operation that detaches HEAD (rebase, cherry-pick, `checkout --detach`). Requirement: resolve a hold by
+  every identity of a worktree (path, `HEAD`, and the branch recorded by an in-progress operation), and keep a worktree
+  whose branch cannot be determined.
+- **H2. P2: the hold guarantee depends on an inherited environment variable.** The file is read with
+  `IFS= read -r -d '' hold_content <"$PRUNE_HOLD_FILE"`. If the redirect fails after validation (the file removed in
+  between), `read` leaves `hold_content` as it was, so an empty `hold_content` in the caller's environment is parsed as
+  an empty hold list and held worktrees are removed with exit 0 (the same line with `hold_content` unset exits 1 with
+  "unbound variable"; both shown with bash directly, the reviewer reproduced the removal). Requirement: initialise the
+  variable in the script before the read and treat a failed read as an error, whatever the environment holds.
+- **H3. Not a guarantee once loaded.** The entries are cached after the one read, so a file removed later does not stop
+  the run and entries stay held from the cached list; an unrelated eligible worktree or branch is still removed. A hold
+  also does not protect a checkout that is already gone (L1).
+- **H4. Scope of a hold.** A held entry bypasses worktree removal, branch deletion and idle `node_modules` stripping, also
+  under low disk. A nonempty value pointing at a missing or unreadable file exits 2 at validation and removes nothing;
+  `PRUNE_HOLD_FILE=""` disables holds.
+
 ## Branch-delete requirements (not staging bugs; they bind any new delete path)
 
 Staging deletes branches with `git branch -D`, which carries git's checkout protection. Two round-5 findings were checked
@@ -127,6 +153,6 @@ move that can be undone. Do not add a recheck between a proof and a delete: roun
 
 ## Done when
 
-The known loss paths (L1 to L3) are fixed first, each with a real-git test that fails without its guard, and the ancestry
+The known loss paths (L1 to L3) and hold defects (H1, H2) are fixed first, each with a real-git test that fails without its guard, and the ancestry
 proof (item 8) covers the existing deletion path. Items 2 and 3 are tested as soon as a
 delete path without `git branch -D`'s checkout protection exists. Items 4 to 8 follow in the same design. A Codex round on the resulting head has no P1.
