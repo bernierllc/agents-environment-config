@@ -1656,6 +1656,8 @@ def test_a_leftover_module_repo_with_nothing_ahead_of_a_live_branch_is_removed(e
     ("unreadable_repo", "submodule repo old has no readable refs"),
     ("linked_worktree", "submodule repo old has other worktrees"),
     ("stash", "submodule repo old has a stash"),
+    ("unreadable_ref", "submodule repo old has no readable refs"),
+    ("symlinked_worktrees", "submodule repo old has other worktrees"),
 ])
 def test_a_leftover_module_repo_that_may_hold_unique_work_keeps_the_worktree(env, tmp_path, state, reason):
     wt, mod = leftover_module(env, tmp_path, f"left{state.replace('_', '')}", branch="mywork" if state == "unpushed_branch" else None)
@@ -1673,18 +1675,25 @@ def test_a_leftover_module_repo_that_may_hold_unique_work_keeps_the_worktree(env
         subprocess.run([*g, "worktree", "add", "-q", "--detach", str(tmp_path / "elsewhere")], check=True)
     elif state == "stash":
         subprocess.run([*g, "update-ref", "refs/stash", "HEAD"], check=True)
+    elif state == "unreadable_ref":  # git warns and skips an unreadable loose ref yet exits 0
+        subprocess.run([*g, "update-ref", "refs/heads/side", "HEAD"], check=True)
+        (mod / "refs" / "heads" / "side").chmod(0)
+    elif state == "symlinked_worktrees":  # find does not follow the link; git still lists the linked checkout
+        subprocess.run([*g, "worktree", "add", "-q", "--detach", str(tmp_path / "elsewhere")], check=True)
+        (mod / "worktrees").rename(tmp_path / "registry")
+        (mod / "worktrees").symlink_to(tmp_path / "registry")
     age(wt)
     out = run(env)
     assert wt.exists(), out
     assert reason in out, out
 
 
-def test_a_checked_out_submodule_that_git_cannot_read_keeps_the_worktree(env, tmp_path):
+def test_a_checked_out_submodule_with_an_unreadable_ref_keeps_the_worktree(env, tmp_path):
     wt, sub = with_submodule(env, tmp_path, "subunreadable")
     mod = Path(git(sub, "rev-parse", "--absolute-git-dir"))
-    (mod / "refs" / "heads" / "main").unlink(missing_ok=True)
-    (mod / "packed-refs").unlink(missing_ok=True)
-    (mod / "HEAD").write_text("garbage\n")
+    git(sub, "update-ref", "refs/heads/side", "HEAD")
+    (mod / "refs" / "heads" / "side").chmod(0)
     age(wt)
     out = run(env)
     assert wt.exists(), out
+    assert "submodule lib has no readable refs" in out, out

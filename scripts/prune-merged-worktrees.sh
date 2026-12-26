@@ -263,17 +263,11 @@ module_repo_reason() { # gitdir label -> returns 0 with NESTED_WHY set when the 
   # The proof shared by a checked-out submodule and a leftover one: every ref the repo has must be an ancestor of a
   # branch tip a network remote advertises right now. Fails closed: refs that cannot be enumerated, no network remote,
   # an unreadable remote or an unfetchable tip all keep the worktree.
-  local m="$1" label="$2" tips="" remote url out c ok tip refs line
-  [ -z "$(find "$m/worktrees" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ] \
+  local m="$1" label="$2" tips="" remote url out c ok tip refs line errf
+  # a symlinked registry is not searched by find, and a linked checkout's HEAD and changes live outside this repo
+  { [ ! -L "$m/worktrees" ] && [ -z "$(ls -A "$m/worktrees" 2>/dev/null)" ]; } \
     || { NESTED_WHY="$label has other worktrees (or they could not be listed)"; return 0; }
   ! git --git-dir="$m" rev-parse -q --verify refs/stash >/dev/null 2>&1 || { NESTED_WHY="$label has a stash"; return 0; }
-  # a repo git cannot read lists nothing, which would pass the ancestry loop below with no ref checked
-  if refs="$(git --git-dir="$m" rev-parse HEAD 2>/dev/null)" && [ -n "$refs" ] \
-    && out="$(git --git-dir="$m" for-each-ref --format='%(refname) %(objectname)' 2>/dev/null)"; then :
-  else NESTED_WHY="$label has no readable refs"; return 0; fi
-  while IFS= read -r line; do
-    case "$line" in refs/remotes/*|"") ;; *) refs="$refs"$'\n'"${line#* }" ;; esac
-  done <<<"$out"
   while IFS= read -r remote; do
     [ -n "$remote" ] || continue
     out="$(git --git-dir="$m" config --get-all "remote.$remote.url" 2>/dev/null)" || continue
@@ -295,6 +289,17 @@ module_repo_reason() { # gitdir label -> returns 0 with NESTED_WHY set when the 
       -- "$remote" $out </dev/null >/dev/null 2>&1 \
       || { NESTED_WHY="could not fetch the live branches of $label's remote $remote"; return 0; }
   done < <(git --git-dir="$m" remote)
+  # Refs are read after the remote round trips, so a branch made meanwhile is checked too. A repo git cannot read
+  # lists nothing, and git warns on stderr yet exits 0 when one ref is unreadable: either would pass with a ref
+  # unchecked, so any stderr output or an empty result keeps the tree.
+  errf="$(mktemp)" || { NESTED_WHY="$label's refs could not be checked (no temp file)"; return 0; }
+  if refs="$(git --git-dir="$m" rev-parse HEAD 2>>"$errf")" && [ -n "$refs" ] \
+    && out="$(git --git-dir="$m" for-each-ref --format='%(refname) %(objectname)' 2>>"$errf")" && [ ! -s "$errf" ]; then :
+  else rm -f "$errf"; NESTED_WHY="$label has no readable refs"; return 0; fi
+  rm -f "$errf"
+  while IFS= read -r line; do
+    case "$line" in refs/remotes/*|"") ;; *) refs="$refs"$'\n'"${line#* }" ;; esac
+  done <<<"$out"
   while IFS= read -r c; do
     ok=0
     for tip in $tips; do
