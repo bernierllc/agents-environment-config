@@ -54,18 +54,27 @@ Sources: three research agents' reports (cases A, D, E), linked from the PR desc
 4. **railway-backup-guard fails on a null credential.** `gql()` reads `user.accessToken` from the Railway CLI's config file.
    On the observed machine it is null while the CLI reports a login (the legacy `user.token` is set; whether that is the
    right field for the installed CLI version is open, see R5). `"Bearer " + None` raises a `TypeError` outside the try block, so `decide()` blocks every Railway delete from an agent
-   with "internal error (TypeError ...)". It fails closed, but the cause is a stale field name and the message hides it.
+   with "internal error (TypeError ...)". It fails closed, but the message hides the real state (a null credential). Which
+   field should hold the login is not yet verified (R5).
    Seen 2026-12-26 when an agent tried to delete a stateless staging service.
 5. **No block log**, so every count above had to be rebuilt from transcripts, and two cases cannot be reproduced.
 
 ## Requirements
 
-R0. **Measure before assigning source changes.** Pin both builds (the installed copy and the skill source at one commit) and
-    replay the 213 against each. The installed destructive-guard has a "can run railway and is not plain" gate that the
-    pinned skill source does not; measure what remains blocked on the source before deciding which change is needed. The
-    counts 212 (strict, by rule) and 213 (replayed) are reconciled in the fixture file, one row per command.
+R0. **Measure before assigning source changes, per guard.** Two corpora, two guards: the 213 commands were blocked by
+    gh-api-write-guard, the 575 by destructive-guard. For each guard, pin the installed copy and the skill source at one
+    commit, and replay its own corpus against both. The replay input is the command plus every other decision input,
+    captured sanitised: working directory, environment names the guard reads, payload or heredoc files, approval state,
+    repository configuration, and Railway backup state. Lookups are controlled (fixed stubs), never live. The installed
+    destructive-guard has a "can run railway and is not plain" gate that the pinned skill source lacks; measure what
+    remains blocked on the source before deciding which change is needed. The counts 212 (strict, by rule) and 213
+    (replayed) are reconciled in the fixture file, one row per command, and the extra row is named there.
 R1. **Classify by the command actually run.** Depends on the claude-skills shared-reader (parser split) plan, which owns the
-    parser migration and its parity table; this plan does not build a second parser. Judge each simple command that will
+    parser migration and its parity table; this plan does not build a second parser. That plan covers destructive-guard
+    only today. Migrating gh-api-write-guard is assigned to the claude-skills maintainers as a step of this plan's R1
+    slice. railway-backup-guard has no source in the pinned claude-skills tree: its canonical source and owner are named
+    first (Platform Ops owns the installed copy; the source owner is confirmed in the R4/R5 ASK to the Program Manager),
+    and R4/R5 starts only after that. Judge each simple command that will
     execute. A quoted argument, heredoc or file path is data only where the parser proves it is never executed (a heredoc
     fed to an interpreter, or an argument an unresolved variable turns into a subcommand, is executable input and stays
     blocked). A variable in command position is classified by the values it can take: all read-only means allow, anything
@@ -77,10 +86,12 @@ R2. **Never widen a destructive set.** No new command class, no wildcard. Eviden
     beside each (hand-classified; the EEA sample is the seed), and the test fails if a true positive is allowed.
 R3. **Log every block, safely.** Each block appends one row to a generic, guard-owned log location chosen by the guard skill
     (a per-user state directory, overridable by an environment variable; never a project-tracked path and not `.otto/`).
-    Fields: timestamp, guard, rule name, command class, the matched rule token, working directory, and a command with
-    secret-shaped values removed. Raw matched text is not stored. Fixtures built from the log are sanitised the same way
-    before they enter the repo. If the append fails, the original block still stands and the failure is reported on the
-    block message, not swallowed.
+    Fields are an allowlist: timestamp, guard, rule name, command class, the matched rule token, and the working directory.
+    The command text is omitted unless a field is classified safe; free-form values (arguments, heredoc bodies, URLs,
+    MCP inputs) are never stored, because removing only secret-shaped values leaves opaque credentials. Shell and MCP
+    events each get their own safe-field list. Fixtures are built from the allowlisted fields plus hand-written commands.
+    Tests cover redaction (an opaque token in an argument never reaches the log) and append failure. If the append fails,
+    the original block still stands and the failure is reported on the block message, not swallowed.
 R4. **A guard's own failure is not a policy block.** If a lookup, a file read or the guard itself fails, the guard still blocks
     (fail closed) but says which rule, which lookup, and what to do, never a raw exception text. Test: None, empty,
     non-string and expired values for every field read.
@@ -90,15 +101,18 @@ R5. **railway-backup-guard**: a null or missing credential is a credential-state
     to save OAuth credentials in `accessToken` and clear the legacy `token`. Before prescribing a field, record the CLI
     version, read the CLI's config source and the CLI API docs, and verify the intended path; consider the CLI's own
     authenticated `railway api` command instead of reading the file. One field or one path, no fallback chain. Policy
-    cases cover stateless and stateful targets (delete a stateless service allowed, a stateful one blocked), and None,
-    empty, non-string and expired values. No token value is ever printed. Keep the crude `railway` plus `delete` Bash rule
+    cases keep the guard's existing self-test unchanged: a stateless service delete is allowed; a stateful delete is
+    allowed only with a verified backup and blocked without one. Both backup outcomes get a case, plus None, empty,
+    non-string and expired credential values. The live check uses the Railway MCP `list-service-backups` and
+    `describe-service` tools to read backup and statefulness. No token value is ever printed. Keep the crude `railway` plus `delete` Bash rule
     only until R1 can classify the command it matches; it blocked a plain grep of a hook file (G).
 R6. **Verified read-only Railway CLI calls** (`railway deployment list`, `railway status`) classify as read-only, not "not
     plain", only when the subcommand and every argument are known read-only. An unresolved argument or unknown subcommand
     stays blocked.
 R7. **Replay in CI, then on the real environment.** The replay feeds each command to the hook as input and reads its
     decision; it never executes a submitted command. It runs in the guard skill's tests, then, before any install, against
-    the real cwd and env of a sample of commands.
+    the real cwd and env of a sample of commands. Delivery: the replay harness is built in step 2 (with R0) by the same
+    author, and its real-environment run is part of the install ASK evidence in step 5.
 
 ## Order of work and dates
 
@@ -108,9 +122,11 @@ R7. **Replay in CI, then on the real environment.** The replay feeds each comman
 3. **R4/R5 source change** (claude-skills). Kickoff after the plan review is clean. Effort about 4.5 h including the CLI
    auth-path check. Wait: one review loop, about 6 h. Blocker: the auth-path verification (R5). Earliest merge if cleared
    2026-12-27 12:00Z.
-4. **R1/R3/R6 source change**, after the shared-reader plan lands the parser. Effort about 8 h. Wait: review rounds, set
-   after the first round; dependency wait on the shared-reader plan, owner to confirm its date. Earliest merge not before
-   the parser dependency; stated once the owner answers.
+4. **R1/R3/R6 source change**, after the shared-reader plan lands the parser. Effort about 8 h. Wait (named separately):
+   one review loop of about 6 h after the first push, plus the dependency wait on the shared-reader plan. Kickoff is the
+   day the parser merges (call it P). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5
+   working days. Blocker for an earlier date: the parser merge. Earliest date if that is removed: kickoff the same day.
+   The owner confirms P in the answer to the dependency question on the ACK log.
 5. **Source complete** means items 2 to 4 merged in the guard skill source with the fixture and replay results reported.
    **Install and live verification are separate and belong to the machine owner**: a changed installed hook can loosen an
    enforcement hook, so the ASK carries the diff, the fixture result and the replay output.
@@ -118,6 +134,7 @@ R7. **Replay in CI, then on the real environment.** The replay feeds each comman
 ## Done when
 
 The fixture shows every old true positive still blocks and the measured false positives are allowed; the replay of the 213
-and 575 against the new source is reported with counts; every block writes a log row; a Codex round on the resulting head
+and 575 against the new source is reported with counts; every block writes a log row, or, when the append fails, the block
+message reports that failure (the block itself still stands); a Codex round on the resulting head
 has no P1. Source completion is this list. After the owner installs the change, railway-backup-guard allowing a stateless
 service delete is the live check, reported separately.
