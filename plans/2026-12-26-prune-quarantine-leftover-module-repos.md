@@ -90,8 +90,12 @@ against it and are **not bugs on `staging`**. They stay as requirements because 
    branch with no worktree is deleted, the same as without the shim (the branch count admits the repo), and a merged
    branch held by a worktree is kept only because `git branch -D` refuses it. So no loss on `staging`; the gate is an
    optimisation and the checkout protection is what saves the held branch. Requirement: capture each listing with its
-   exit status and keep on failure, for any delete that lacks `git branch -D`'s protection. L3 is the nested check with a
-   reproduced loss; its regression test must exercise it.
+   exit status and keep on failure, for any delete that lacks `git branch -D`'s protection. The listing that feeds
+   removal (`git worktree list --porcelain -z`) is the same gap: with a `git` shim that prints the real, valid listing and
+   then exits 1, `staging` still removed the listed merged worktree and its branch, exactly as without the shim (repro
+   run). That shows a fail-closed gap, not a new loss path (the worktree met every other proof). Requirement: act on no
+   listed record until the whole listing succeeded, including when the branch is then deleted with `git branch -D`. L3 is
+   the nested check with a reproduced loss; its regression test must exercise it.
 7. **Quarantine (for the leftover-module feature), requirements only.** If the feature moves a worktree aside instead of
    deleting it, the design must satisfy these; how is left to the design:
    - **Atomic move.** The move must use a rename operation that fails rather than falling back to copy-and-delete. Equal
@@ -102,7 +106,10 @@ against it and are **not bugs on `staging`**. They stay as requirements because 
    - **Unique destination.** A destination is never reused.
    - **Restore puts back both halves.** Restoring only the checkout leaves a gitfile pointing at a missing admin directory
      (an invalid repository, branch ref intact); restoring both halves, and repairing the link, is required. A branch ref
-     still missing after both are restored is a separate failure. No branch is deleted before the move is verified.
+     still missing after both are restored is a separate failure. Restore must also bring back the original HEAD commit, not
+     only a branch of the same name: if the branch is deleted and recreated at a different commit, restoring both halves
+     opens the worktree at the replacement commit. Record the original HEAD commit when the move is made and verify it
+     after restore. No branch is deleted before the move is verified.
 8. **Ancestry proof, for the existing deletion path and any new one.** `nested_checkout_reason` proves safety with a check that grafts fool (L2), and `git worktree prune` deletes with no proof at all (L1), so the fix is not limited to the new feature. `info/grafts` is honored by git even with `GIT_NO_REPLACE_OBJECTS=1`, so any proof needs an
    explicit check; a replace ref is itself an unpublished ref and needs none. Enumeration of refs must fail closed (any
    stderr from `rev-parse` or `for-each-ref` means unreadable), and a staged index in a module repo keeps the tree.
