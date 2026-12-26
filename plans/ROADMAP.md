@@ -311,3 +311,5 @@ Legacy `plans/` files marked shipped or superseded in-place:
   edits generated `main-via-staging.yml` and `review-gate` refresh workflows (`actions/create-github-app-token`
   v2.1.4, now v3.5.0), turning their doctor check red. Bump once upstream after a live proof, then re-vendor, and
   ship the `exclude-paths:` entry in the dependabot template and the review-gate docs. Not started.
+
+- [pr-merge-flow skill follow-ups](2026-12-26-pr-merge-flow-skill-followups.md): five findings from the 1.11.6 skill review (waiver and admin scopes, Review Gate dependency, fork lookup failure, no manager thread, self-check directory), the deferred adversarial-review title edit and the merge-method read. Not started.
