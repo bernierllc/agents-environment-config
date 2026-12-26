@@ -259,6 +259,54 @@ idle_hours() {
   echo $(( ($(date +%s) - newest) / 3600 ))
 }
 
+module_repo_reason() { # gitdir label -> returns 0 with NESTED_WHY set when the module repo may hold work no live remote branch has
+  # The proof shared by a checked-out submodule and a leftover one: every ref the repo has must be an ancestor of a
+  # branch tip a network remote advertises right now. Fails closed: refs that cannot be enumerated, no network remote,
+  # an unreadable remote or an unfetchable tip all keep the worktree.
+  local m="$1" label="$2" tips="" remote url out c ok tip refs line
+  [ -z "$(find "$m/worktrees" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ] \
+    || { NESTED_WHY="$label has other worktrees (or they could not be listed)"; return 0; }
+  ! git --git-dir="$m" rev-parse -q --verify refs/stash >/dev/null 2>&1 || { NESTED_WHY="$label has a stash"; return 0; }
+  # a repo git cannot read lists nothing, which would pass the ancestry loop below with no ref checked
+  if refs="$(git --git-dir="$m" rev-parse HEAD 2>/dev/null)" && [ -n "$refs" ] \
+    && out="$(git --git-dir="$m" for-each-ref --format='%(refname) %(objectname)' 2>/dev/null)"; then :
+  else NESTED_WHY="$label has no readable refs"; return 0; fi
+  while IFS= read -r line; do
+    case "$line" in refs/remotes/*|"") ;; *) refs="$refs"$'\n'"${line#* }" ;; esac
+  done <<<"$out"
+  while IFS= read -r remote; do
+    [ -n "$remote" ] || continue
+    out="$(git --git-dir="$m" config --get-all "remote.$remote.url" 2>/dev/null)" || continue
+    # a local path proves nothing (it may be the submodule repo itself); only a remote whose every URL is network counts
+    url=net
+    while IFS= read -r c; do
+      case "$c" in file://*) url="" ;; *://*) ;; *) case "${c%%/*}" in *:*) ;; *) url="" ;; esac ;; esac
+    done <<<"$out"
+    [ -n "$url" ] || continue
+    out="$(GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git --git-dir="$m" ls-remote --heads -- "$remote" </dev/null 2>/dev/null)" \
+      || { NESTED_WHY="could not read live refs of $label's remote $remote"; return 0; }
+    out="$(cut -f1 <<<"$out" | tr '\n' ' ')"
+    tips="$tips $out"
+    # an advertised tip this repo has not fetched yet must still be able to prove ancestry: fetch it by id (objects
+    # only, no ref written; a pattern refspec cannot be fetched without a destination ref)
+    out="$(for tip in $out; do git --git-dir="$m" cat-file -e "$tip^{commit}" 2>/dev/null || printf '%s ' "$tip"; done)"
+    # shellcheck disable=SC2086 # one argument per missing tip id
+    [ -z "$out" ] || GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git --git-dir="$m" fetch -q --no-write-fetch-head \
+      -- "$remote" $out </dev/null >/dev/null 2>&1 \
+      || { NESTED_WHY="could not fetch the live branches of $label's remote $remote"; return 0; }
+  done < <(git --git-dir="$m" remote)
+  while IFS= read -r c; do
+    ok=0
+    for tip in $tips; do
+      # a tip whose object is not here cannot prove anything; another tip may
+      git --git-dir="$m" merge-base --is-ancestor "$c" "$tip" 2>/dev/null && { ok=1; break; }
+    done
+    # a ref that is not a commit (a tag of a tree, a notes commit) is never an ancestor of a tip, so it keeps the tree
+    [ "$ok" = 1 ] || { NESTED_WHY="$label has a commit no live remote branch contains (may be unpushed)"; return 0; }
+  done <<<"$refs"
+  return 1
+}
+
 # Another worktree, clone or submodule inside this one: `git worktree remove` deletes ignored
 # content, which would take that nested checkout and its uncommitted work with it. The one exception is the
 # worktree's own submodules when every one is provably safe to drop. A linked worktree's submodule keeps its whole
@@ -276,8 +324,9 @@ idle_hours() {
 # host (localhost:/path) that leads back to the submodule repo itself is trusted as written; neither is a normal setup.
 # The advertised heads are fetched (objects only, no refs written) before the ancestry check, so a remote that moved
 # on since the last fetch is not mistaken for one missing the commit.
-# Every module repo under modules/ (a dir holding config, HEAD and objects/) must be one of the checked checkouts:
-# `submodule deinit` and `git rm` leave the repo (and its local branches) there with no checkout. Commits reachable only from refs/remotes/* or a reflog are
+# Every module repo under modules/ (a dir holding config, HEAD and objects/) that is not one of the checked checkouts
+# (`submodule deinit` and `git rm` leave the repo and its local branches there) gets the same live-remote proof, in
+# module_repo_reason. Commits reachable only from refs/remotes/* or a reflog are
 # dropped with it (a remote branch deleted unmerged, a `reset --hard`), the same as for the worktree's own branch.
 # Ignored files inside a submodule are dropped with it, the same policy as the worktree itself; .env* data anywhere
 # in the tree was already kept by env_data_reason. Keeping every submodule worktree forever kept every worktree of a
@@ -321,38 +370,7 @@ nested_checkout_reason() { # path
     [ "$(git -C "$d" worktree list --porcelain 2>/dev/null | grep -c '^worktree ')" = 1 ] \
       || { NESTED_WHY="submodule $rel has other worktrees (or they could not be listed)"; return 0; }
     tree_clean "$d" || { NESTED_WHY="submodule $rel has uncommitted changes or untracked files"; return 0; }
-    ! git -C "$d" rev-parse -q --verify refs/stash >/dev/null 2>&1 || { NESTED_WHY="submodule $rel has a stash"; return 0; }
-    tips=""
-    while IFS= read -r remote; do
-      [ -n "$remote" ] || continue
-      out="$(git -C "$d" config --get-all "remote.$remote.url" 2>/dev/null)" || continue
-      # a local path proves nothing (it may be the submodule repo itself); only a remote whose every URL is network counts
-      url=net
-      while IFS= read -r c; do
-        case "$c" in file://*) url="" ;; *://*) ;; *) case "${c%%/*}" in *:*) ;; *) url="" ;; esac ;; esac
-      done <<<"$out"
-      [ -n "$url" ] || continue
-      out="$(GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git -C "$d" ls-remote --heads -- "$remote" </dev/null 2>/dev/null)" \
-        || { NESTED_WHY="could not read live refs of submodule $rel's remote $remote"; return 0; }
-      out="$(cut -f1 <<<"$out" | tr '\n' ' ')"
-      tips="$tips $out"
-      # an advertised tip this repo has not fetched yet must still be able to prove ancestry: fetch it by id (objects
-      # only, no ref written; a pattern refspec cannot be fetched without a destination ref)
-      out="$(for tip in $out; do git -C "$d" cat-file -e "$tip^{commit}" 2>/dev/null || printf '%s ' "$tip"; done)"
-      # shellcheck disable=SC2086 # one argument per missing tip id
-      [ -z "$out" ] || GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git -C "$d" fetch -q --no-write-fetch-head \
-        -- "$remote" $out </dev/null >/dev/null 2>&1 \
-        || { NESTED_WHY="could not fetch the live branches of submodule $rel's remote $remote"; return 0; }
-    done < <(git -C "$d" remote)
-    while IFS= read -r c; do
-      ok=0
-      for tip in $tips; do
-        # a tip whose object is not here cannot prove anything; another tip may
-        git -C "$d" merge-base --is-ancestor "$c" "$tip" 2>/dev/null && { ok=1; break; }
-      done
-      [ "$ok" = 1 ] || { NESTED_WHY="submodule $rel has a commit no live remote branch contains (may be unpushed)"; return 0; }
-    # a ref that is not a commit (a tag of a tree, a notes commit) is never an ancestor of a tip, so it keeps the tree
-    done < <(git -C "$d" rev-parse HEAD; git -C "$d" for-each-ref --format='%(refname) %(objectname)' | grep -v '^refs/remotes/' | cut -d' ' -f2)
+    ! module_repo_reason "$m" "submodule $rel" || return 0
   done < <(find "$p" -mindepth 2 -name .git -print0 2>/dev/null || printf '\0')
   if [ -d "$mods" ]; then
     # every module repo (each has its own config file; a linked worktree's admin dir has none) must be a checked one
@@ -363,8 +381,10 @@ nested_checkout_reason() { # path
       { [ -e "${m%/config}/HEAD" ] || [ -L "${m%/config}/HEAD" ]; } && [ -d "${m%/config}/objects" ] || continue
       rel="${m#"$mods"}"; rel="${rel%/config}"
       m="$(physical "${m%/config}")"
+      # a deinited or removed submodule leaves its repo here with no checkout: it gets the same proof as a checked one
       if [ -z "$m" ] || ! grep -qxF -- "$m" <<<"$seen"; then
-        NESTED_WHY="holds submodule repo $rel with no checked checkout (deinit or removed; its branches would be lost)"; return 0
+        [ -n "$m" ] || { NESTED_WHY="submodule repo $rel could not be resolved"; return 0; }
+        ! module_repo_reason "$m" "submodule repo $rel" || return 0
       fi
     done < <(find "$mods" \( -type f -o -type l \) -name config -print0 2>/dev/null || printf '\0')
     found=1

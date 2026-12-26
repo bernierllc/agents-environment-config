@@ -316,7 +316,7 @@ def record_submodule(env, wt: Path, name: str) -> None:
     ("tag", "submodule lib has a commit no live remote branch contains"),
     ("linked_worktree", "submodule lib has other worktrees"),
     ("local_remote", "submodule lib has a commit no live remote branch contains"),
-    ("deinit", "holds submodule repo old with no checked checkout"),
+    ("deinit", "submodule repo old has a commit no live remote branch contains"),
 ])
 def test_worktree_with_an_unsafe_submodule_is_kept(env, tmp_path, state, reason):
     name = f"sub{state.replace('_', '')}"
@@ -1619,3 +1619,72 @@ def test_hold_branch_in_a_submodule_the_scan_rejects_stops_the_run(submodule_env
     subprocess.run(["git", f"--git-dir={gitdir}", "config", "core.worktree", str(moved)], check=True)
     r = run_raw(env, DRY_RUN="1", PRUNE_HOLD_FILE=str(holds))
     assert r.returncode == 2, (r.stdout, r.stderr)  # the scan rejects it, so the hold must not validate against it
+
+
+def leftover_module(env, tmp_path: Path, name: str, *, branch: str | None = None) -> tuple[Path, Path]:
+    """A worktree whose submodule `old` was deinitialised: only its module repo is left under .git/worktrees/<wt>/modules."""
+    wt, sub = with_submodule(env, tmp_path, name)
+    git(wt, "submodule", "add", "-q", NET + "lib.git", "old")
+    old = wt / "old"
+    git(old, "config", "user.email", "t@example.com")
+    git(old, "config", "user.name", "t")
+    if branch:
+        git(old, "checkout", "-q", "-b", branch)
+        git(old, "commit", "-q", "--allow-empty", "-m", "unpushed")
+    git(wt, "add", "old")
+    git(wt, "commit", "-qm", "add old")
+    git(wt, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
+    git(env["repo"], "fetch", "-q", "origin")
+    git(wt, "submodule", "deinit", "-q", "-f", "old")
+    modules = Path(git(wt, "rev-parse", "--absolute-git-dir")) / "modules" / "old"
+    assert (modules / "objects").is_dir() and not (wt / "old" / ".git").exists()
+    return wt, modules
+
+
+def test_a_leftover_module_repo_with_nothing_ahead_of_a_live_branch_is_removed(env, tmp_path):
+    wt, _ = leftover_module(env, tmp_path, "leftsafe")
+    age(wt)
+    out = run(env)
+    assert not wt.exists(), out
+
+
+@pytest.mark.parametrize("state, reason", [
+    ("unpushed_branch", "submodule repo old has a commit no live remote branch contains"),
+    ("non_commit_ref", "submodule repo old has a commit no live remote branch contains"),
+    ("unreadable_remote", "could not read live refs of submodule repo old's remote origin"),
+    ("no_network_remote", "submodule repo old has a commit no live remote branch contains"),
+    ("unreadable_repo", "submodule repo old has no readable refs"),
+    ("linked_worktree", "submodule repo old has other worktrees"),
+    ("stash", "submodule repo old has a stash"),
+])
+def test_a_leftover_module_repo_that_may_hold_unique_work_keeps_the_worktree(env, tmp_path, state, reason):
+    wt, mod = leftover_module(env, tmp_path, f"left{state.replace('_', '')}", branch="mywork" if state == "unpushed_branch" else None)
+    g = ["git", f"--git-dir={mod}", "-c", "user.email=t@example.com", "-c", "user.name=t"]
+    if state == "non_commit_ref":  # a tag of a tree is never an ancestor of a tip
+        tree = subprocess.run([*g, "rev-parse", "HEAD^{tree}"], check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run([*g, "update-ref", "refs/tags/t", tree], check=True)
+    elif state == "unreadable_remote":
+        subprocess.run([*g, "config", "remote.origin.url", NET + "missing.git"], check=True)
+    elif state == "no_network_remote":
+        subprocess.run([*g, "remote", "remove", "origin"], check=True)
+    elif state == "unreadable_repo":  # git cannot read the repo, so no refs enumerate
+        (mod / "HEAD").write_text("garbage\n")
+    elif state == "linked_worktree":
+        subprocess.run([*g, "worktree", "add", "-q", "--detach", str(tmp_path / "elsewhere")], check=True)
+    elif state == "stash":
+        subprocess.run([*g, "update-ref", "refs/stash", "HEAD"], check=True)
+    age(wt)
+    out = run(env)
+    assert wt.exists(), out
+    assert reason in out, out
+
+
+def test_a_checked_out_submodule_that_git_cannot_read_keeps_the_worktree(env, tmp_path):
+    wt, sub = with_submodule(env, tmp_path, "subunreadable")
+    mod = Path(git(sub, "rev-parse", "--absolute-git-dir"))
+    (mod / "refs" / "heads" / "main").unlink(missing_ok=True)
+    (mod / "packed-refs").unlink(missing_ok=True)
+    (mod / "HEAD").write_text("garbage\n")
+    age(wt)
+    out = run(env)
+    assert wt.exists(), out
