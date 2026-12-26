@@ -1,7 +1,7 @@
 # prune-merged-worktrees: hardening requirements from five review rounds of PR #285
 
 **Status:** not started.
-**Priority:** P1 for the three bugs that exist on `staging` today (they can lose unpushed work); P2 for the rest.
+**Priority:** P1 for the one bug that exists on `staging` today (it loses unpushed work); P2 for the rest.
 **Owner:** AEC maintainers.
 
 Continues [prune: a leftover submodule repo always keeps the worktree](2026-12-24-prune-leftover-module-refs.md). PR #285
@@ -10,31 +10,43 @@ found another window between a proof and an irreversible step, so PR #285 ships 
 the rounds found as requirements for one designed change, not a series of patches. The script and its tests on
 `staging` are untouched by the PR.
 
-## Bugs that exist on staging today
+## Bug that exists on staging today
 
-Each reproduces against the unmodified `scripts/prune-merged-worktrees.sh` on `staging`. They are independent of the
-leftover-module feature and are the first things to fix.
+Reproduced on 2026-12-26 against the unmodified `scripts/prune-merged-worktrees.sh` on `staging` (git 2.56.1), in temporary
+repos with a stub `gh`. It is independent of the leftover-module feature and is the first thing to fix.
 
-1. **P1: a paused rebase reads as detached, so its branch is deleted.** `git worktree list --porcelain` prints a worktree
-   in a paused `git rebase` as `detached` with no `branch` line. The branch pass's checked-out set therefore lacks that
-   branch, and `branch -D` deletes it; `git rebase --continue` then fails. Repro: a merged branch with a worktree in a
-   stopped rebase of that branch. A checkout added after the final listing leaves an unborn HEAD the same way.
-   Requirement: the checked-out set must also come from each worktree's `HEAD` and from
-   `rebase-merge/head-name` and `rebase-apply/head-name` in its admin dir; any worktree whose branch cannot be
-   determined keeps every branch of the repo.
-2. **P1: a symbolic branch ref makes the delete hit the wrong ref.** A branch changed to a symbolic ref to `main` after the
-   check (or one that already was) makes a ref delete remove `main`'s ref, which a checkout holds. Repro: replace
-   `refs/heads/feat/x` with a symbolic ref to `refs/heads/main` between the tip read and the delete. Requirement: refuse any
-   branch for which `git symbolic-ref -q refs/heads/<b>` succeeds, and delete through a single compare-and-delete
-   (`git update-ref -d <ref> <proven sha>`) so a moved tip fails the delete. The symbolic-ref check and the delete are two
-   steps, so the check alone does not close this race: the design must make the delete itself refuse symbolic refs, or
-   delete through a transaction that verifies the ref is a regular ref at commit time.
-3. **P1: the existing prune pass deletes an unpushed submodule commit.** A deinitialised submodule with a local-only commit
-   sits in the worktree's private `modules/<name>` repo. When the linked checkout is moved aside, `git worktree prune`
-   (run by the script and by git itself) deletes that private module repo, unreported. Repro: add a submodule to a linked
-   worktree, commit in it without pushing, deinit it, move the worktree directory away, run the script. Requirement: before
-   any `git worktree prune` or removal, enumerate the repo's `worktrees/*/modules/**` repos, and report and keep a
-   worktree admin dir whose module repo holds a commit no live remote branch contains.
+1. **P1: the existing prune pass deletes an unpushed submodule commit.** A deinitialised submodule with a local-only commit
+   sits in the worktree's private `.git/worktrees/<wt>/modules/<name>` repo. When the linked checkout is moved aside, the
+   script's `git worktree prune` deletes that private module repo, unreported. Repro: add a submodule to a linked
+   worktree and run `git submodule update --init` there; commit in the submodule without pushing; run
+   `git submodule deinit -f <name>` (plain `deinit` exits 128 with "local modifications"); move the worktree directory
+   away; run the script with `DRY_RUN=0`. Result: the script prints only "submodule is not initialised, its worktrees
+   cannot be scanned" for the main repo, the module repo under the admin dir is gone, and `git cat-file -e <commit>`
+   fails. Requirement: before any `git worktree prune` or removal, enumerate the repo's `worktrees/*/modules/**` repos,
+   and report and keep a worktree admin dir whose module repo holds a commit no live remote branch contains.
+
+## Branch-delete requirements (not staging bugs; they bind any new delete path)
+
+Staging deletes branches with `git branch -D`, which carries git's checkout protection. Two round-5 findings were checked
+against it and are **not bugs on `staging`**. They stay as requirements because a design that deletes through
+`git update-ref -d <ref> <sha>` (the compare-and-delete rounds 3 and 4 used) loses that protection.
+
+2. **A paused rebase reads as detached in `git worktree list --porcelain`** (no `branch` line). On `staging` this is
+   harmless: the script's `git branch -D` is refused ("git refused to delete it, e.g. a worktree holds it"), the branch
+   stays, and `git rebase --continue` succeeds (repro: a merged branch whose worktree stopped in a conflicted rebase;
+   the worktree is also kept as dirty). Requirement for a new delete path that has no checkout protection: build the
+   checked-out set also from each worktree's `HEAD` and from `rebase-merge/head-name` and `rebase-apply/head-name` in its
+   admin dir; a worktree whose branch cannot be determined keeps every branch of the repo.
+   *Unreproduced:* a checkout added after the final listing leaving an unborn HEAD. `git branch -D` refuses a branch a
+   worktree holds, so this only matters for a delete without that protection; verify it with a real-git test when such a
+   path is built.
+3. **A branch that is a symbolic ref to another branch.** On `staging`, a branch `x` made a symbolic ref to
+   `refs/heads/main` and named by a merged PR at main's sha is deleted as the alias only (`removed branch x`); `main` and
+   its sha are intact (repro run). The race (the alias inserted after the tip check) was not reproduced here; Codex
+   reported that staging deletes only the alias in that case too. Requirement for a compare-and-delete design:
+   `update-ref -d` follows symbolic refs, so refuse any branch for which `git symbolic-ref -q refs/heads/<b>` succeeds,
+   and make the delete itself refuse a symbolic ref (or run it in a transaction that verifies the ref is a regular ref
+   at commit time); a check followed by a separate delete leaves a window.
 
 ## Requirements from the removed designs
 
@@ -74,5 +86,5 @@ move that can be undone. Do not add a recheck between a proof and a delete: roun
 
 ## Done when
 
-Items 1 to 3 are fixed first, each with a real-git test that fails without its guard. Items 4 to 8 follow in the same
-design. A Codex round on the resulting head has no P1.
+Item 1 is fixed first, with a real-git test that fails without its guard. Items 2 and 3 are tested as soon as a delete
+path without `git branch -D`'s checkout protection exists. Items 4 to 8 follow in the same design. A Codex round on the resulting head has no P1.
