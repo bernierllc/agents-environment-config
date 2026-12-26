@@ -307,6 +307,11 @@ Legacy `plans/` files marked shipped or superseded in-place:
   promotions into the long-lived branch), add a `/trunk merge` guard, then let authors merge feature PRs themselves and
   enqueue where a merge queue is installed. No cutover until each gap is closed or waived in words. Not started.
 
+- [Guard false positives: classify by the command actually run](2026-12-26-guard-false-positive-classification.md): the
+  gh-api-write-guard and destructive-guard block commands on words in the text rather than the command run (about 100
+  blocks a day measured), the railway-backup-guard reads a stale token field, and no guard logs its blocks. Requirements
+  R1 to R7 with a must-allow / must-block fixture replay. Not started.
+
 - [Vendored workflows: bump action pins upstream](2026-12-25-vendored-workflow-action-pins.md): consumers' Dependabot
   edits generated `main-via-staging.yml` and `review-gate` refresh workflows (`actions/create-github-app-token`
   v2.1.4, now v3.5.0), turning their doctor check red. Bump once upstream after a live proof, then re-vendor, and
