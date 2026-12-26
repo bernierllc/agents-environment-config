@@ -17,6 +17,10 @@ unit of impact lives — not a contract.
 
 ## Review follow-ups awaiting prioritization
 
+- [Scratch directory sweep](2026-12-26-scratch-dir-sweep.md): reviewer and test scratch directories created in
+  the home directory are never swept (the sweep covers only `/tmp/claude*` and `$TMPDIR/claude-*`). Fix: one
+  AEC-owned scratch root, a report-only sweep for scratch-shaped directories under `$HOME`, and removal only
+  after a no-unique-work proof. Owner: AEC.
 - [Catalog-link ownership](2026-12-06-catalog-link-ownership.md): setup, migration, rollback, doctor and the
   ownership record decide which `agents-environment-config` links are AEC's by substring or by a marker file, so
   they can adopt, overwrite or delete a user's link or files under `~/.agent-tools/`. Fix: one per-slot table of
