@@ -1,4 +1,4 @@
-# prune-merged-worktrees: hardening requirements from five review rounds of PR #285
+# prune-merged-worktrees: hardening requirements from the review rounds of PR #285
 
 **Status:** not started.
 **Priority:** P1 for the known unpushed-submodule-commit loss paths on `staging` (they lose unpushed work); P2 for the rest.
@@ -22,10 +22,12 @@ L1. **P1: `git worktree prune` after a moved checkout deletes the private module
    moved aside, the script's `git worktree prune` deletes that repo, unreported. Repro: add a submodule to a linked
    worktree and run `git submodule update --init` there; commit in the submodule without pushing; run
    `git submodule deinit -f <name>` (plain `deinit` exits 128 with "local modifications"); move the worktree directory
-   away; run the script with `DRY_RUN=0`. Result: the script prints only "submodule is not initialised, its worktrees
-   cannot be scanned" for the main repo, the module repo under the admin dir is gone, and `git cat-file -e <commit>`
-   fails. A hold on the worktree's branch does not prevent it: with the branch held the script keeps the branch
-   ("held: listed in the hold file") and the same `worktree prune` still deletes the module repo (repro run).
+   away; run the script with `DRY_RUN=0`. Result: the module repo under the admin dir is gone and `git cat-file -e
+   <commit>` fails. (The "submodule is not initialised, its worktrees cannot be scanned" line appears only when the
+   primary checkout also tracks the submodule without initialising it.) Applies to worktrees eligible for pruning: a
+   locked worktree (`git worktree lock`) keeps its admin dir, and so its private module repo, after the checkout moves.
+   A hold on the worktree's branch does not prevent it for an unlocked one: the script keeps the branch ("held: listed in
+   the hold file") and the same `worktree prune` still deletes the module repo (repro run).
 L2. **P1: the reachability check is fooled by grafts.** `nested_checkout_reason` proves a submodule commit is safe with
    `git merge-base --is-ancestor <commit> <advertised tip>`. A graft in the submodule's `info/grafts` that gives the
    advertised tip the private commit as a parent makes the check pass, and the script removes the worktree and its module
@@ -82,24 +84,25 @@ against it and are **not bugs on `staging`**. They stay as requirements because 
    absolute path through a symlink fails the whole run. Requirement: either resolve the entry with the same `physical` helper
    the scan uses, or document the limit (the Scripts clause in CLAUDE.md, AGENTS.md, GEMINI.md and QWEN.md now says the
    path must be the exact real path).
-6. **P3: the top-level worktree registry count is not fail-closed either.** The same `grep -c` over a captured listing
-   treats a failed listing as a count the gate can pass for a repo with several branches. Requirement: capture each
-   listing with its exit status and keep on failure. The nested check (L3) is the one with a reproduced
-   loss; its regression test must exercise it.
-7. **Quarantine move (for the leftover-module feature).** Move the worktree and its private git dir with `mv` on one
-   volume (atomic rename, nothing deleted) into a quarantine directory. Round 4 found four P1s in the move itself, each
-   a requirement with a real-git test:
-   - **Lock/prune race.** Between the two moves a concurrent `git worktree prune` sees an admin dir whose `gitdir` file
-     points nowhere and removes it. Lock the worktree (`git worktree lock`) before moving and keep the pair together, or
-     refuse a prunable or foreign-locked worktree.
-   - **Name collision.** `<date>/<name>-<epoch>-<pid>` can collide across processes or a recycled pid. Create the
-     destination with `mktemp -d` (never reuse).
-   - **Restore leaves an unborn HEAD.** Moving one half back, or restoring after the branch ref was deleted, leaves an unborn
-     HEAD. Ship a restore script that moves both halves back, runs `git worktree repair` and recreates the branch at the
-     proven tip; delete no branch until the move succeeded and the pair is verified.
-   - **Cross-volume.** `mv` across volumes is copy-then-delete. Require one device for the worktree, its git dir and the
-     quarantine directory (also through bind mounts and symlinked components), with a per-volume quarantine dir. Otherwise
-     keep the tree.
+6. **P3: the top-level worktree listings are not fail-closed either (same mechanism as L3, so not a fourth loss path).**
+   The scan gate uses `git worktree list | wc -l`, and the checked-out set comes from `git worktree list --porcelain`;
+   both lose git's exit status. Reproduced on `staging` with a `git` shim that fails every `worktree list`: a merged
+   branch with no worktree is deleted, the same as without the shim (the branch count admits the repo), and a merged
+   branch held by a worktree is kept only because `git branch -D` refuses it. So no loss on `staging`; the gate is an
+   optimisation and the checkout protection is what saves the held branch. Requirement: capture each listing with its
+   exit status and keep on failure, for any delete that lacks `git branch -D`'s protection. L3 is the nested check with a
+   reproduced loss; its regression test must exercise it.
+7. **Quarantine (for the leftover-module feature), requirements only.** If the feature moves a worktree aside instead of
+   deleting it, the design must satisfy these; how is left to the design:
+   - **Atomic move.** The move must use a rename operation that fails rather than falling back to copy-and-delete. Equal
+     device IDs do not prove a rename: a bind mount of the same filesystem reports the same device, yet `mv` copied and
+     unlinked the checkout and a write through an open file descriptor was lost.
+   - **No prune race.** A concurrent `git worktree prune` must not be able to delete the admin dir while the checkout and
+     the admin dir are apart.
+   - **Unique destination.** A destination is never reused.
+   - **Restore puts back both halves.** Restoring only the checkout leaves a gitfile pointing at a missing admin directory
+     (an invalid repository, branch ref intact); restoring both halves, and repairing the link, is required. A branch ref
+     still missing after both are restored is a separate failure. No branch is deleted before the move is verified.
 8. **Ancestry proof, for the existing deletion path and any new one.** `nested_checkout_reason` proves safety with a check that grafts fool (L2), and `git worktree prune` deletes with no proof at all (L1), so the fix is not limited to the new feature. `info/grafts` is honored by git even with `GIT_NO_REPLACE_OBJECTS=1`, so any proof needs an
    explicit check; a replace ref is itself an unpublished ref and needs none. Enumeration of refs must fail closed (any
    stderr from `rev-parse` or `for-each-ref` means unreadable), and a staged index in a module repo keeps the tree.
