@@ -65,6 +65,7 @@ def env(tmp_path: Path, monkeypatch):
         "PROJECTS_ROOT": str(root),
         "FAKE_GH_MERGED": str(merged),
         "FAKE_GH_OPEN": str(open_),
+        "PRUNE_QUARANTINE_DIR": str(tmp_path / "quarantine"),
         "LOW_DISK_GB": "0",  # never take the low-disk path (it would run cleanup and notify)
     }
     return {"repo": repo, "merged": merged, "open": open_, "env": run_env}
@@ -1392,13 +1393,13 @@ def test_branch_is_reported_removed_only_when_it_is_gone(env, tmp_path):
     shim = tmp_path / "shim"
     shim.mkdir()
     (shim / "git").write_text(
-        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = "-D" ] && exit 1; done\nexec {real_git} "$@"\n'
+        f'#!/bin/bash\n[ "$1" = update-ref ] || [ "$3" = update-ref ] && exit 1\nexec {real_git} "$@"\n'
     )
     (shim / "git").chmod(0o755)
     out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
     assert not wt.exists(), out
     assert "removed branch done" not in out, out
-    assert "keep    branch done" in out and "git refused" in out
+    assert "keep    branch done" in out and "not deleted" in out
     assert git(repo, "branch", "--list", "done")
 
 
@@ -1498,7 +1499,7 @@ def test_recreated_branch_after_delete_is_reported_as_still_existing(env, tmp_pa
         f'#!/bin/bash\nfor a in "$@"; do [ "$a" = "--exists" ] && exit 0; done\nexec {real_git} "$@"\n')
     (shim / "git").chmod(0o755)
     out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
-    assert "removed branch again" not in out and "still exists after branch -D" in out, out
+    assert "removed branch again" not in out and "still exists after the delete" in out, out
 
 
 def test_root_named_dash_or_with_trailing_newline_never_widens_the_scan(tmp_path):
@@ -1722,7 +1723,7 @@ def test_a_graft_cannot_make_an_unpushed_commit_look_published(env, tmp_path):
     age(wt)
     out = run(env)
     assert wt.exists(), out
-    assert "info/grafts" in out, out
+    assert "has info/grafts" in out, out
 
 
 @pytest.mark.parametrize("race, reason", [
@@ -1747,3 +1748,103 @@ def test_state_that_changes_during_the_remote_query_keeps_the_worktree(env, tmp_
     out = run(env)
     assert wt.exists(), out
     assert reason in out, out
+
+
+def quarantined(tmp_path: Path, *parts: str) -> list[Path]:
+    """Every quarantine entry holding <parts> under <date>/<name>-<time>-<pid>/."""
+    return sorted((tmp_path / "quarantine").glob("*/*/" + "/".join(parts)))
+
+
+def race_shim(tmp_path: Path, cmd: str) -> dict:
+    """A git wrapper that runs `cmd` once, just before the first merge-base: after every check but before the move."""
+    real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
+    shim = tmp_path / "raceshim"
+    shim.mkdir(exist_ok=True)
+    (shim / "git").write_text(
+        '#!/bin/bash\nfor a in "$@"; do\n'
+        '  if [ "$a" = merge-base ] && [ ! -e "$RACE_MARK" ]; then : > "$RACE_MARK"; bash -c "$RACE_CMD" >/dev/null 2>&1; fi\n'
+        f'done\nexec {real_git} "$@"\n'
+    )
+    (shim / "git").chmod(0o755)
+    return {"REAL_GIT": real_git, "RACE_CMD": cmd, "RACE_MARK": str(tmp_path / "race.mark")}
+
+
+def test_a_safe_leftover_module_repo_is_quarantined_whole_not_deleted(env, tmp_path):
+    wt, mod = leftover_module(env, tmp_path, "leftmoved")
+    age(wt)
+    out = run(env)
+    assert not wt.exists() and not mod.exists(), out
+    assert "quarantined" in out, out
+    assert (quarantined(tmp_path, "gitdir", "modules", "old", "objects") and quarantined(tmp_path, "tree", ".git")), out
+    assert quarantined(tmp_path, "RESTORE.txt"), out
+    assert "leftmoved" not in git(env["repo"], "branch", "--list", "leftmoved"), out
+    assert not git(env["repo"], "worktree", "list").count("leftmoved")
+
+
+@pytest.mark.parametrize("race", ["new_unpushed_ref", "cherry_pick_head", "untracked_in_checked_out_submodule"])
+def test_work_that_appears_after_the_checks_is_recoverable_from_quarantine(env, tmp_path, race):
+    """The state read before the slow remote call can be stale at the move; the move loses nothing."""
+    if race == "untracked_in_checked_out_submodule":
+        wt, sub = with_submodule(env, tmp_path, "racesub")
+        mod = Path(git(sub, "rev-parse", "--absolute-git-dir"))
+        cmd = f"echo late > {sub}/late.txt"
+    else:
+        wt, mod = leftover_module(env, tmp_path, f"race{race.replace('_', '')}")
+        g = f'"$REAL_GIT" --git-dir={mod}'
+        cmd = {
+            "new_unpushed_ref": f'{g} update-ref refs/heads/late $({g} -c user.email=t@example.com -c user.name=t commit-tree "HEAD^{{tree}}" -m late)',
+            "cherry_pick_head": f"{g} rev-parse HEAD > {mod}/CHERRY_PICK_HEAD",
+        }[race]
+    age(wt)
+    shim = race_shim(tmp_path, cmd)
+    out = run(env, PATH=f"{tmp_path / 'raceshim'}:{env['env']['PATH']}", **shim)
+    assert (tmp_path / "race.mark").exists(), "the race never fired: " + out
+    if race == "untracked_in_checked_out_submodule":
+        found = [wt / "lib" / "late.txt"] if wt.exists() else quarantined(tmp_path, "tree", "lib", "late.txt")
+    elif race == "cherry_pick_head":
+        found = [mod / "CHERRY_PICK_HEAD"] if mod.exists() else quarantined(tmp_path, "gitdir", "modules", "old", "CHERRY_PICK_HEAD")
+    else:
+        m = [mod] if mod.exists() else quarantined(tmp_path, "gitdir", "modules", "old")
+        found = [d for d in m if subprocess.run(["git", f"--git-dir={d}", "rev-parse", "-q", "--verify", "refs/heads/late"],
+                                                capture_output=True).returncode == 0]
+    assert found, out
+    if not wt.exists():
+        assert quarantined(tmp_path, "RESTORE.txt"), out
+
+
+def test_the_parent_branch_is_not_deleted_when_it_moves_just_before_the_delete(env, tmp_path):
+    repo = env["repo"]
+    wt = add_worktree(repo, "done", push=True)
+    tip = git(wt, "rev-parse", "HEAD")
+    env["merged"].write_text(f"done {tip}\n")
+    age(wt)
+    real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
+    shim = tmp_path / "udshim"
+    shim.mkdir()
+    # the first ref delete is preceded by a commit landing on the branch: a real race between the last check and the delete
+    (shim / "git").write_text(
+        '#!/bin/bash\nfor a in "$@"; do\n'
+        '  if [ "$a" = update-ref ] && [ ! -e "$RACE_MARK" ]; then : > "$RACE_MARK"\n'
+        f'    new=$({real_git} -C "$REPO" -c user.email=t@example.com -c user.name=t commit-tree "refs/heads/done^{{tree}}" -p refs/heads/done -m late)\n'
+        f'    {real_git} -C "$REPO" update-ref refs/heads/done "$new"\n'
+        f'  fi\ndone\nexec {real_git} "$@"\n'
+    )
+    (shim / "git").chmod(0o755)
+    out = run(env, PATH=f"{shim}:{env['env']['PATH']}", RACE_MARK=str(tmp_path / "ud.mark"), REPO=str(repo))
+    assert (tmp_path / "ud.mark").exists(), out
+    assert git(repo, "rev-parse", "refs/heads/done") != tip, "the late commit must survive"
+    assert "keep    branch done" in out and "removed branch done" not in out, out
+
+
+def test_an_unlistable_worktree_registry_is_not_read_as_empty(env, tmp_path):
+    wt, mod = leftover_module(env, tmp_path, "leftnolist")
+    (mod / "worktrees").mkdir()
+    (mod / "worktrees" / "x").mkdir()
+    (mod / "worktrees").chmod(0)  # ls fails: that must keep the tree, not pass as "no other worktrees"
+    try:
+        age(wt)
+        out = run(env)
+    finally:
+        (mod / "worktrees").chmod(0o755)
+    assert wt.exists(), out
+    assert "has other worktrees (or they could not be listed)" in out, out

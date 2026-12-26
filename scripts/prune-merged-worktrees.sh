@@ -7,6 +7,9 @@
 #   - pushed: HEAD is the exact tip of a branch a remote advertises right now (ls-remote), no open PR uses the branch name, no process has
 #     its cwd inside it, and git has not touched it for PRUNE_IDLE_HOURS (default 24). This covers
 #     review/detached worktrees, closed PRs and branches that never got a PR.
+# A worktree that holds submodule repos (checked out, or a deinited one's leftover under its private git dir) is MOVED, not
+# deleted: mv of the worktree and its git dir into PRUNE_QUARANTINE_DIR (default ~/.aec-prune-quarantine/<date>/<name>-<time>-<pid>/,
+# same volume, with a RESTORE.txt). Nothing in it is deleted by this script. Different volume or a failed move keeps the tree.
 # Strips node_modules from any remaining worktree idle for STRIP_IDLE_DAYS (default 3) with no
 # process inside it; the next install (or an APFS clone from the primary checkout) restores it.
 #
@@ -38,7 +41,7 @@ usage() {
 Usage: prune-merged-worktrees.sh [-h|--help]
 Takes no other arguments; configure with environment variables:
   PROJECTS_ROOT (default ~/projects)  DRY_RUN=1 (print only)  PRUNE_HOLD_FILE  PRUNE_IDLE_HOURS  STRIP_IDLE_DAYS
-  LOW_DISK_GB  LOW_DISK_CLEANUP  PRUNE_REMOTE_TIMEOUT
+  LOW_DISK_GB  LOW_DISK_CLEANUP  PRUNE_REMOTE_TIMEOUT  PRUNE_QUARANTINE_DIR
 See the header of this script for what is removed, kept and reported.
 USAGE
 }
@@ -66,6 +69,8 @@ STRIP_IDLE_DAYS="${STRIP_IDLE_DAYS:-3}"
 LOW_DISK_GB="${LOW_DISK_GB:-30}"
 LOW_DISK_CLEANUP="${LOW_DISK_CLEANUP:-0}"
 REMOTE_TIMEOUT="${PRUNE_REMOTE_TIMEOUT:-30}"
+# trees holding submodule repos are moved here (same volume), never deleted
+QUARANTINE_ROOT="${PRUNE_QUARANTINE_DIR:-$HOME/.aec-prune-quarantine}"
 # git status must not rewrite the index: its mtime is how idleness is measured
 export GIT_OPTIONAL_LOCKS=0
 HAVE_GH=1
@@ -259,23 +264,16 @@ idle_hours() {
   echo $(( ($(date +%s) - newest) / 3600 ))
 }
 
-module_snapshot() { # gitdir -> a checksum of the local state module_repo_reason proved safe
-  { ls -A "$1/worktrees" 2>&1; [ ! -L "$1/worktrees" ] || echo "worktrees is a link"
-    GIT_NO_REPLACE_OBJECTS=1 git --git-dir="$1" rev-parse HEAD 2>&1
-    GIT_NO_REPLACE_OBJECTS=1 git --git-dir="$1" for-each-ref 2>&1
-    GIT_NO_REPLACE_OBJECTS=1 git --git-dir="$1" rev-parse -q --verify refs/stash 2>&1
-    cksum "$1/index" 2>&1; } | cksum
-}
-
 module_repo_reason() { # gitdir label -> returns 0 with NESTED_WHY set when the module repo may hold work no live remote branch has
   # The proof shared by a checked-out submodule and a leftover one: every ref the repo has must be an ancestor of a
   # branch tip a network remote advertises right now, with nothing else in the repo that removal would delete.
   # Fails closed: refs that cannot be enumerated, no network remote, an unreadable remote or an unfetchable tip all
-  # keep the worktree. The remote round trips are slow and the repo can change meanwhile, so every local check runs
-  # after them, and the state it proved is snapshotted for nested_unchanged to re-check right before the delete.
-  # Ancestry is proved on the real graph: replace refs and grafts can make an unpushed commit look published.
+  # keep the worktree. These checks only decide whether the tree is worth moving at all: the repo can still change
+  # while the remote answers, which is why a tree with module repos is moved to quarantine, never deleted.
+  # Ancestry is proved on the real graph. info/grafts (honored by git, even with replace objects off) can make an
+  # unpushed commit look like an ancestor of a published tip, so a repo that has one is kept. Replace refs need no
+  # check of their own: each is a ref whose object no live branch contains.
   local m="$1" label="$2" tips="" remote url out c ok tip refs line errf
-  local GIT_NO_REPLACE_OBJECTS=1; export GIT_NO_REPLACE_OBJECTS
   [ ! -e "$m/info/grafts" ] && [ ! -L "$m/info/grafts" ] \
     || { NESTED_WHY="$label has info/grafts, which can fake ancestry"; return 0; }
   while IFS= read -r remote; do
@@ -300,8 +298,10 @@ module_repo_reason() { # gitdir label -> returns 0 with NESTED_WHY set when the 
       || { NESTED_WHY="could not fetch the live branches of $label's remote $remote"; return 0; }
   done < <(git --git-dir="$m" remote)
   # a symlinked registry is not searched by find, and a linked checkout's HEAD and changes live outside this repo
-  { [ ! -L "$m/worktrees" ] && [ -z "$(ls -A "$m/worktrees" 2>/dev/null)" ]; } \
-    || { NESTED_WHY="$label has other worktrees (or they could not be listed)"; return 0; }
+  if [ -e "$m/worktrees" ] || [ -L "$m/worktrees" ]; then
+    out="$(ls -A "$m/worktrees" 2>/dev/null)" && [ ! -L "$m/worktrees" ] && [ -z "$out" ] \
+      || { NESTED_WHY="$label has other worktrees (or they could not be listed)"; return 0; }
+  fi
   ! git --git-dir="$m" rev-parse -q --verify refs/stash >/dev/null 2>&1 || { NESTED_WHY="$label has a stash"; return 0; }
   # `submodule deinit -f` leaves the module's own index behind: staged blobs there exist nowhere else
   git --git-dir="$m" diff-index --cached --quiet HEAD -- >/dev/null 2>&1 \
@@ -313,7 +313,6 @@ module_repo_reason() { # gitdir label -> returns 0 with NESTED_WHY set when the 
     && out="$(git --git-dir="$m" for-each-ref --format='%(refname) %(objectname)' 2>>"$errf")" && [ ! -s "$errf" ]; then :
   else rm -f "$errf"; NESTED_WHY="$label has no readable refs"; return 0; fi
   rm -f "$errf"
-  NESTED_SNAPS="$NESTED_SNAPS$m"$'\t'"$(module_snapshot "$m")"$'\n'
   while IFS= read -r line; do
     case "$line" in refs/remotes/*|"") ;; *) refs="$refs"$'\n'"${line#* }" ;; esac
   done <<<"$out"
@@ -327,14 +326,6 @@ module_repo_reason() { # gitdir label -> returns 0 with NESTED_WHY set when the 
     [ "$ok" = 1 ] || { NESTED_WHY="$label has a commit no live remote branch contains (may be unpushed)"; return 0; }
   done <<<"$refs"
   return 1
-}
-
-nested_unchanged() { # returns 0 when every module repo is still in the state module_repo_reason proved safe
-  local m snap
-  while IFS=$'\t' read -r m snap; do
-    [ -n "$m" ] || continue
-    [ "$(module_snapshot "$m")" = "$snap" ] || return 1
-  done <<<"$NESTED_SNAPS"
 }
 
 # Another worktree, clone or submodule inside this one: `git worktree remove` deletes ignored
@@ -365,7 +356,7 @@ nested_unchanged() { # returns 0 when every module repo is still in the state mo
 # --force when it holds submodules (git refuses to remove a worktree that contains submodules without it).
 nested_checkout_reason() { # path
   local p="$1" subs g d rel line gd mods tips remote url out c ok tip m hold_why seen="" found=0
-  NESTED_WHY="" NESTED_FORCE="" NESTED_SNAPS=""
+  NESTED_WHY="" NESTED_FORCE=""
   gd="$(git -C "$p" rev-parse --absolute-git-dir 2>/dev/null)"
   # node_modules is searched too: a git dependency or linked checkout there can hold uncommitted work
   [ -n "$(find "$p" -mindepth 2 -name .git -print -quit 2>/dev/null)" ] || [ -d "$gd/modules" ] || return 1
@@ -483,40 +474,75 @@ tree_clean() { # fails closed: a failing git status (corrupt index, dubious owne
 
 # show-ref --exists: 0 = present, 2 = missing, 1 = lookup error. Only a missing ref proves the branch is gone.
 ref_rc() { git -C "$1" show-ref --exists "$2" >/dev/null 2>&1; echo "$?"; }
-# report_branch_delete <repo> <branch>: call after `branch -D` succeeded
+# report_branch_delete <repo> <branch>: call after delete_branch succeeded
 report_branch_delete() {
   case "$(ref_rc "$1" "refs/heads/$2")" in
     2) echo "removed branch $2  ($1)" ;;
-    0) echo "keep    branch $2  (still exists after branch -D: recreated or not deleted)" ;;
-    *) echo "keep    branch $2  (branch -D succeeded but the ref lookup failed, so its state is unverified)" ;;
+    0) echo "keep    branch $2  (still exists after the delete: recreated or not deleted)" ;;
+    *) echo "keep    branch $2  (the delete succeeded but the ref lookup failed, so its state is unverified)" ;;
   esac
 }
 
-remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules] [proven head]
-  local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
-  if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
-  # The proof used state read before slow remote calls. Re-read it all here, the last moment before the delete: the
-  # tree is clean (--force skips git's own check), the parent branch still sits on the proven head, and every module
-  # repo is exactly as proved.
-  if [ -n "${5:-}" ] && ! tree_clean "$2"; then echo "keep    $2  ($3: changed while it was being checked)"; return; fi
-  if [ -n "${6:-}" ]; then
-    [ "$(git -C "$2" rev-parse HEAD 2>/dev/null)" = "$6" ] \
-      && { [ -z "$3" ] || [ "$(git -C "$1" rev-parse -q --verify "refs/heads/$3" 2>/dev/null)" = "$6" ]; } \
+# delete_branch <repo> <branch> <expected sha>: compare-and-delete. `update-ref -d <ref> <old>` fails when the tip is not
+# <old> (a commit landed after the proof), and a branch another worktree has checked out is refused as `branch -D` would.
+delete_branch() {
+  local held
+  held="$(git -C "$1" worktree list --porcelain 2>/dev/null)" || return 1
+  ! grep -qxF "branch refs/heads/$2" <<<"$held" || return 1
+  git -C "$1" update-ref -d "refs/heads/$2" "$3" >/dev/null 2>&1
+}
+
+dev_of() { stat -c %d "$1" 2>/dev/null || stat -f %d "$1" 2>/dev/null; }
+
+# quarantine_worktree <repo> <worktree> -> moves the worktree and its private git dir (which holds its submodule repos,
+# their stashes, branches and index) into $QUARANTINE_ROOT/<date>/<name>-<time>-<pid>/{tree,gitdir} with mv on one
+# volume (a rename: atomic, nothing copied or deleted), and prints the destination. Nothing the script does here can
+# lose data, so a repo that changes after the checks still ends up whole in quarantine. Any failure keeps the tree.
+quarantine_worktree() {
+  local gd rgd dest d1 d2 d3
+  gd="$(git -C "$2" rev-parse --absolute-git-dir 2>/dev/null)" && gd="$(physical "$gd")" && [ -n "$gd" ] || return 1
+  rgd="$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null)" && rgd="$(physical "$rgd")" && [ -n "$rgd" ] || return 1
+  # the git dir must be this repo's own registration of the worktree, not a clone or another repo's
+  [ "${gd%/*}" = "$rgd/worktrees" ] || return 1
+  dest="$QUARANTINE_ROOT/$(date +%F)/${2##*/}-$(date +%s)-$$"
+  mkdir -p -- "$dest" || return 1
+  d1="$(dev_of "$2")" && d2="$(dev_of "$gd")" && d3="$(dev_of "$dest")" && [ -n "$d1" ] && [ "$d1" = "$d3" ] && [ "$d2" = "$d3" ] \
+    || { rmdir -- "$dest" 2>/dev/null; return 1; }
+  printf 'worktree: %s\ngitdir: %s\nrestore: mv gitdir to the gitdir path, mv tree to the worktree path\n' "$2" "$gd" >"$dest/RESTORE.txt" \
+    || { rmdir -- "$dest" 2>/dev/null; return 1; }
+  mv -- "$2" "$dest/tree" || return 1
+  if ! mv -- "$gd" "$dest/gitdir"; then
+    mv -- "$dest/tree" "$2" || echo "FAILED  $2  (moved to $dest/tree but its git dir would not move and the tree could not be put back; see $dest/RESTORE.txt)" >&2
+    return 1
+  fi
+  printf '%s\n' "$dest"
+}
+
+remove_worktree() { # repo path branch reason [--force: tree holds submodule repos, so quarantine it] [proven head]
+  local kb mb dest; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
+  if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M${5:+, to quarantine})"; return; fi
+  # the parent branch must still sit on the proven head (the remote round trips were slow); the compare-and-delete
+  # below enforces it again at the delete itself
+  if [ -n "${6:-}" ] && [ -n "$3" ]; then
+    [ "$(git -C "$1" rev-parse -q --verify "refs/heads/$3" 2>/dev/null)" = "$6" ] \
       || { echo "keep    $2  ($3: the branch moved off the proven head while it was being checked)"; return; }
   fi
-  nested_unchanged || { echo "keep    $2  ($3: a submodule repo changed while it was being checked)"; return; }
-  if git -C "$1" worktree remove ${5:+"$5"} "$2"; then
-    echo "removed $2  ($3, $4, ${mb}M)"
-    if [ -n "$3" ]; then
-      # report the branch only as gone when git says it is: `branch -D` can refuse (another worktree holds it)
-      if ! git -C "$1" branch -D "$3" >/dev/null 2>&1; then
-        echo "keep    branch $3  (still exists after its worktree was removed: git refused to delete it)"
-      else
-        report_branch_delete "$1" "$3"
-      fi
+  if [ -n "${5:-}" ]; then
+    # a tree with submodule repos is moved, never deleted: their stashes, index and unpushed refs live in its git dir
+    if ! dest="$(quarantine_worktree "$1" "$2")"; then
+      echo "keep    $2  ($3: could not move it to quarantine $QUARANTINE_ROOT (different volume, or a move failed))"; return
     fi
+    echo "quarantined $2  ($3, $4, ${mb}M) -> $dest"
+  elif git -C "$1" worktree remove "$2"; then
+    echo "removed $2  ($3, $4, ${mb}M)"
   else
-    echo "FAILED  $2  ($3)"
+    echo "FAILED  $2  ($3)"; return
+  fi
+  [ -n "$3" ] || return 0
+  if [ -n "${6:-}" ] && delete_branch "$1" "$3" "$6"; then
+    report_branch_delete "$1" "$3"
+  else
+    echo "keep    branch $3  (not deleted: it moved off the proven head, another worktree holds it, or git refused)"
   fi
 }
 
@@ -680,14 +706,9 @@ scan_repo() { # main checkout of a repo or submodule
           echo "keep    branch $branch  (tip is not the merged commit, may hold unpushed commits)"; continue
         fi
         if [ "$DRY_RUN" = 1 ]; then echo "would   branch $branch  ($repo)"; continue; fi
-        # re-read the tip: the snapshot above can be stale. `branch -D` stays the deleter because git owns
-        # checkout protection there. shortcut: a commit landing in the instant between this check and the
-        # delete is not caught (git has no compare-and-delete that also protects checked-out branches).
-        if [ "$(git -C "$repo" rev-parse --verify -q "refs/heads/$branch")" != "$tip" ]; then
-          echo "keep    branch $branch  (tip changed since it was checked)"; continue
-        fi
-        if ! git -C "$repo" branch -D "$branch" >/dev/null 2>&1; then
-          echo "keep    branch $branch  (git refused to delete it, e.g. a worktree holds it)"
+        # compare-and-delete: fails when the tip moved since $tip was read, and refuses a checked-out branch
+        if ! delete_branch "$repo" "$branch" "$tip"; then
+          echo "keep    branch $branch  (tip changed since it was checked, or a worktree holds it)"
         else
           report_branch_delete "$repo" "$branch"
         fi
