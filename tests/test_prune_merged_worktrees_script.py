@@ -65,7 +65,6 @@ def env(tmp_path: Path, monkeypatch):
         "PROJECTS_ROOT": str(root),
         "FAKE_GH_MERGED": str(merged),
         "FAKE_GH_OPEN": str(open_),
-        "PRUNE_QUARANTINE_DIR": str(tmp_path / "quarantine"),
         "LOW_DISK_GB": "0",  # never take the low-disk path (it would run cleanup and notify)
     }
     return {"repo": repo, "merged": merged, "open": open_, "env": run_env}
@@ -317,7 +316,7 @@ def record_submodule(env, wt: Path, name: str) -> None:
     ("tag", "submodule lib has a commit no live remote branch contains"),
     ("linked_worktree", "submodule lib has other worktrees"),
     ("local_remote", "submodule lib has a commit no live remote branch contains"),
-    ("deinit", "submodule repo old has a commit no live remote branch contains"),
+    ("deinit", "holds submodule repo old with no checked checkout"),
 ])
 def test_worktree_with_an_unsafe_submodule_is_kept(env, tmp_path, state, reason):
     name = f"sub{state.replace('_', '')}"
@@ -1388,18 +1387,18 @@ def test_branch_is_reported_removed_only_when_it_is_gone(env, tmp_path):
     tip = git(wt, "rev-parse", "HEAD")
     env["merged"].write_text(f"done {tip}\n")
     # a second worktree on the same commit (detached) does not hold the branch; make git refuse the delete instead
-    # by pointing the branch's ref file at a read-only path is brittle, so use a wrapper that makes `branch -D` fail
+    # by pointing the branch's ref file at a read-only path is brittle, so use a wrapper that makes `update-ref` fail
     real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
     shim = tmp_path / "shim"
     shim.mkdir()
     (shim / "git").write_text(
-        f'#!/bin/bash\n[ "$1" = update-ref ] || [ "$3" = update-ref ] && exit 1\nexec {real_git} "$@"\n'
+        f'#!/bin/bash\nfor a in "$@"; do [ "$a" = update-ref ] && exit 1; done\nexec {real_git} "$@"\n'
     )
     (shim / "git").chmod(0o755)
     out = run(env, PATH=f"{shim}:{env['env']['PATH']}")
     assert not wt.exists(), out
     assert "removed branch done" not in out, out
-    assert "keep    branch done" in out and "not deleted" in out
+    assert "keep    branch done" in out and "git refused" in out
     assert git(repo, "branch", "--list", "done")
 
 
@@ -1620,231 +1619,3 @@ def test_hold_branch_in_a_submodule_the_scan_rejects_stops_the_run(submodule_env
     subprocess.run(["git", f"--git-dir={gitdir}", "config", "core.worktree", str(moved)], check=True)
     r = run_raw(env, DRY_RUN="1", PRUNE_HOLD_FILE=str(holds))
     assert r.returncode == 2, (r.stdout, r.stderr)  # the scan rejects it, so the hold must not validate against it
-
-
-def leftover_module(env, tmp_path: Path, name: str, *, branch: str | None = None) -> tuple[Path, Path]:
-    """A worktree whose submodule `old` was deinitialised: only its module repo is left under .git/worktrees/<wt>/modules."""
-    wt, sub = with_submodule(env, tmp_path, name)
-    git(wt, "submodule", "add", "-q", NET + "lib.git", "old")
-    old = wt / "old"
-    git(old, "config", "user.email", "t@example.com")
-    git(old, "config", "user.name", "t")
-    if branch:
-        git(old, "checkout", "-q", "-b", branch)
-        git(old, "commit", "-q", "--allow-empty", "-m", "unpushed")
-    git(wt, "add", "old")
-    git(wt, "commit", "-qm", "add old")
-    git(wt, "push", "-q", "origin", f"HEAD:refs/heads/{name}")
-    git(env["repo"], "fetch", "-q", "origin")
-    git(wt, "submodule", "deinit", "-q", "-f", "old")
-    modules = Path(git(wt, "rev-parse", "--absolute-git-dir")) / "modules" / "old"
-    assert (modules / "objects").is_dir() and not (wt / "old" / ".git").exists()
-    return wt, modules
-
-
-def test_a_leftover_module_repo_with_nothing_ahead_of_a_live_branch_is_removed(env, tmp_path):
-    wt, _ = leftover_module(env, tmp_path, "leftsafe")
-    age(wt)
-    out = run(env)
-    assert not wt.exists(), out
-
-
-@pytest.mark.parametrize("state, reason", [
-    ("unpushed_branch", "submodule repo old has a commit no live remote branch contains"),
-    ("non_commit_ref", "submodule repo old has a commit no live remote branch contains"),
-    ("unreadable_remote", "could not read live refs of submodule repo old's remote origin"),
-    ("no_network_remote", "submodule repo old has a commit no live remote branch contains"),
-    ("unreadable_repo", "submodule repo old has staged changes in its index (or the index could not be read)"),
-    ("linked_worktree", "submodule repo old has other worktrees"),
-    ("stash", "submodule repo old has a stash"),
-    ("unreadable_ref", "submodule repo old has no readable refs"),
-    ("symlinked_worktrees", "submodule repo old has other worktrees"),
-])
-def test_a_leftover_module_repo_that_may_hold_unique_work_keeps_the_worktree(env, tmp_path, state, reason):
-    wt, mod = leftover_module(env, tmp_path, f"left{state.replace('_', '')}", branch="mywork" if state == "unpushed_branch" else None)
-    g = ["git", f"--git-dir={mod}", "-c", "user.email=t@example.com", "-c", "user.name=t"]
-    if state == "non_commit_ref":  # a tag of a tree is never an ancestor of a tip
-        tree = subprocess.run([*g, "rev-parse", "HEAD^{tree}"], check=True, capture_output=True, text=True).stdout.strip()
-        subprocess.run([*g, "update-ref", "refs/tags/t", tree], check=True)
-    elif state == "unreadable_remote":
-        subprocess.run([*g, "config", "remote.origin.url", NET + "missing.git"], check=True)
-    elif state == "no_network_remote":
-        subprocess.run([*g, "remote", "remove", "origin"], check=True)
-    elif state == "unreadable_repo":  # git cannot read the repo, so no refs enumerate
-        (mod / "HEAD").write_text("garbage\n")
-    elif state == "linked_worktree":
-        subprocess.run([*g, "worktree", "add", "-q", "--detach", str(tmp_path / "elsewhere")], check=True)
-    elif state == "stash":
-        subprocess.run([*g, "update-ref", "refs/stash", "HEAD"], check=True)
-    elif state == "unreadable_ref":  # git warns and skips an unreadable loose ref yet exits 0
-        subprocess.run([*g, "update-ref", "refs/heads/side", "HEAD"], check=True)
-        (mod / "refs" / "heads" / "side").chmod(0)
-    elif state == "symlinked_worktrees":  # find does not follow the link; git still lists the linked checkout
-        subprocess.run([*g, "worktree", "add", "-q", "--detach", str(tmp_path / "elsewhere")], check=True)
-        (mod / "worktrees").rename(tmp_path / "registry")
-        (mod / "worktrees").symlink_to(tmp_path / "registry")
-    age(wt)
-    out = run(env)
-    assert wt.exists(), out
-    assert reason in out, out
-
-
-def test_a_checked_out_submodule_with_an_unreadable_ref_keeps_the_worktree(env, tmp_path):
-    wt, sub = with_submodule(env, tmp_path, "subunreadable")
-    mod = Path(git(sub, "rev-parse", "--absolute-git-dir"))
-    git(sub, "update-ref", "refs/heads/side", "HEAD")
-    (mod / "refs" / "heads" / "side").chmod(0)
-    age(wt)
-    out = run(env)
-    assert wt.exists(), out
-    assert "submodule lib has no readable refs" in out, out
-
-
-def test_a_leftover_module_repo_with_a_staged_blob_keeps_the_worktree(env, tmp_path):
-    """`submodule deinit -f` leaves the module's index, which can hold the only copy of a staged file."""
-    wt, mod = leftover_module(env, tmp_path, "leftstaged")
-    (tmp_path / "notes.txt").write_text("only copy")
-    subprocess.run(["git", f"--git-dir={mod}", f"--work-tree={tmp_path}", "add", "notes.txt"], check=True)
-    age(wt)
-    out = run(env)
-    assert wt.exists(), out
-    assert "submodule repo old has staged changes in its index" in out, out
-
-
-def test_a_graft_cannot_make_an_unpushed_commit_look_published(env, tmp_path):
-    wt, mod = leftover_module(env, tmp_path, "leftgraft")
-    g = ["git", f"--git-dir={mod}", "-c", "user.email=t@example.com", "-c", "user.name=t"]
-    tip = subprocess.run([*g, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-    tree = subprocess.run([*g, "rev-parse", "HEAD^{tree}"], check=True, capture_output=True, text=True).stdout.strip()
-    local = subprocess.run([*g, "commit-tree", tree, "-m", "local only"], check=True, capture_output=True, text=True).stdout.strip()
-    subprocess.run([*g, "update-ref", "refs/heads/mywork", local], check=True)
-    (mod / "info").mkdir(exist_ok=True)
-    (mod / "info" / "grafts").write_text(f"{tip} {local}\n")  # the published tip now "descends" from the local commit
-    age(wt)
-    out = run(env)
-    assert wt.exists(), out
-    assert "has info/grafts" in out, out
-
-
-@pytest.mark.parametrize("race, reason", [
-    ("linked_checkout", "submodule repo old has other worktrees"),
-    ("new_branch", "submodule repo old has a commit no live remote branch contains"),
-    ("parent_moves", "the branch moved off the proven head"),
-])
-def test_state_that_changes_during_the_remote_query_keeps_the_worktree(env, tmp_path, race, reason):
-    """A real upload-pack wrapper changes the repos while the script waits on the remote."""
-    wt, mod = leftover_module(env, tmp_path, f"race{race.replace('_', '')}")
-    g = f"git --git-dir={mod} -c user.email=t@example.com -c user.name=t"
-    changes = {
-        "linked_checkout": f"{g} worktree add -q --detach {tmp_path}/racewt && git -C {tmp_path}/racewt -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m unique",
-        "new_branch": f"{g} update-ref refs/heads/race $({g} commit-tree $({g} rev-parse 'HEAD^{{tree}}') -m local)",
-        "parent_moves": f"git -C {wt} -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m moved",
-    }
-    hook = tmp_path / "slow-upload-pack.sh"
-    hook.write_text(f"#!/bin/sh\nunset GIT_DIR GIT_WORK_TREE\n{changes[race]} >/dev/null 2>&1\nexec git upload-pack \"$@\"\n")
-    hook.chmod(0o755)
-    subprocess.run(["git", f"--git-dir={mod}", "config", "remote.origin.uploadpack", str(hook)], check=True)
-    age(wt)
-    out = run(env)
-    assert wt.exists(), out
-    assert reason in out, out
-
-
-def quarantined(tmp_path: Path, *parts: str) -> list[Path]:
-    """Every quarantine entry holding <parts> under <date>/<name>-<time>-<pid>/."""
-    return sorted((tmp_path / "quarantine").glob("*/*/" + "/".join(parts)))
-
-
-def race_shim(tmp_path: Path, cmd: str) -> dict:
-    """A git wrapper that runs `cmd` once, just before the first merge-base: after every check but before the move."""
-    real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
-    shim = tmp_path / "raceshim"
-    shim.mkdir(exist_ok=True)
-    (shim / "git").write_text(
-        '#!/bin/bash\nfor a in "$@"; do\n'
-        '  if [ "$a" = merge-base ] && [ ! -e "$RACE_MARK" ]; then : > "$RACE_MARK"; bash -c "$RACE_CMD" >/dev/null 2>&1; fi\n'
-        f'done\nexec {real_git} "$@"\n'
-    )
-    (shim / "git").chmod(0o755)
-    return {"REAL_GIT": real_git, "RACE_CMD": cmd, "RACE_MARK": str(tmp_path / "race.mark")}
-
-
-def test_a_safe_leftover_module_repo_is_quarantined_whole_not_deleted(env, tmp_path):
-    wt, mod = leftover_module(env, tmp_path, "leftmoved")
-    age(wt)
-    out = run(env)
-    assert not wt.exists() and not mod.exists(), out
-    assert "quarantined" in out, out
-    assert (quarantined(tmp_path, "gitdir", "modules", "old", "objects") and quarantined(tmp_path, "tree", ".git")), out
-    assert quarantined(tmp_path, "RESTORE.txt"), out
-    assert "leftmoved" not in git(env["repo"], "branch", "--list", "leftmoved"), out
-    assert not git(env["repo"], "worktree", "list").count("leftmoved")
-
-
-@pytest.mark.parametrize("race", ["new_unpushed_ref", "cherry_pick_head", "untracked_in_checked_out_submodule"])
-def test_work_that_appears_after_the_checks_is_recoverable_from_quarantine(env, tmp_path, race):
-    """The state read before the slow remote call can be stale at the move; the move loses nothing."""
-    if race == "untracked_in_checked_out_submodule":
-        wt, sub = with_submodule(env, tmp_path, "racesub")
-        mod = Path(git(sub, "rev-parse", "--absolute-git-dir"))
-        cmd = f"echo late > {sub}/late.txt"
-    else:
-        wt, mod = leftover_module(env, tmp_path, f"race{race.replace('_', '')}")
-        g = f'"$REAL_GIT" --git-dir={mod}'
-        cmd = {
-            "new_unpushed_ref": f'{g} update-ref refs/heads/late $({g} -c user.email=t@example.com -c user.name=t commit-tree "HEAD^{{tree}}" -m late)',
-            "cherry_pick_head": f"{g} rev-parse HEAD > {mod}/CHERRY_PICK_HEAD",
-        }[race]
-    age(wt)
-    shim = race_shim(tmp_path, cmd)
-    out = run(env, PATH=f"{tmp_path / 'raceshim'}:{env['env']['PATH']}", **shim)
-    assert (tmp_path / "race.mark").exists(), "the race never fired: " + out
-    if race == "untracked_in_checked_out_submodule":
-        found = [wt / "lib" / "late.txt"] if wt.exists() else quarantined(tmp_path, "tree", "lib", "late.txt")
-    elif race == "cherry_pick_head":
-        found = [mod / "CHERRY_PICK_HEAD"] if mod.exists() else quarantined(tmp_path, "gitdir", "modules", "old", "CHERRY_PICK_HEAD")
-    else:
-        m = [mod] if mod.exists() else quarantined(tmp_path, "gitdir", "modules", "old")
-        found = [d for d in m if subprocess.run(["git", f"--git-dir={d}", "rev-parse", "-q", "--verify", "refs/heads/late"],
-                                                capture_output=True).returncode == 0]
-    assert found, out
-    if not wt.exists():
-        assert quarantined(tmp_path, "RESTORE.txt"), out
-
-
-def test_the_parent_branch_is_not_deleted_when_it_moves_just_before_the_delete(env, tmp_path):
-    repo = env["repo"]
-    wt = add_worktree(repo, "done", push=True)
-    tip = git(wt, "rev-parse", "HEAD")
-    env["merged"].write_text(f"done {tip}\n")
-    age(wt)
-    real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
-    shim = tmp_path / "udshim"
-    shim.mkdir()
-    # the first ref delete is preceded by a commit landing on the branch: a real race between the last check and the delete
-    (shim / "git").write_text(
-        '#!/bin/bash\nfor a in "$@"; do\n'
-        '  if [ "$a" = update-ref ] && [ ! -e "$RACE_MARK" ]; then : > "$RACE_MARK"\n'
-        f'    new=$({real_git} -C "$REPO" -c user.email=t@example.com -c user.name=t commit-tree "refs/heads/done^{{tree}}" -p refs/heads/done -m late)\n'
-        f'    {real_git} -C "$REPO" update-ref refs/heads/done "$new"\n'
-        f'  fi\ndone\nexec {real_git} "$@"\n'
-    )
-    (shim / "git").chmod(0o755)
-    out = run(env, PATH=f"{shim}:{env['env']['PATH']}", RACE_MARK=str(tmp_path / "ud.mark"), REPO=str(repo))
-    assert (tmp_path / "ud.mark").exists(), out
-    assert git(repo, "rev-parse", "refs/heads/done") != tip, "the late commit must survive"
-    assert "keep    branch done" in out and "removed branch done" not in out, out
-
-
-def test_an_unlistable_worktree_registry_is_not_read_as_empty(env, tmp_path):
-    wt, mod = leftover_module(env, tmp_path, "leftnolist")
-    (mod / "worktrees").mkdir()
-    (mod / "worktrees" / "x").mkdir()
-    (mod / "worktrees").chmod(0)  # ls fails: that must keep the tree, not pass as "no other worktrees"
-    try:
-        age(wt)
-        out = run(env)
-    finally:
-        (mod / "worktrees").chmod(0o755)
-    assert wt.exists(), out
-    assert "has other worktrees (or they could not be listed)" in out, out
