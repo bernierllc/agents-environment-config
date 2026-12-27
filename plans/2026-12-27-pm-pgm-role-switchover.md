@@ -40,7 +40,8 @@ rename step had no plan, no owner and no date.
    - Thread-title sweep: the program manager renames the remaining titles (titles already renamed stay), with its own
      date of 2026-12-28 18:00Z. The sweep starts only after dual-name support is verified in 1a (deployed to
      production), in 1b (the AEC release), and in every external script and scheduled task that matches titles; that
-     verification is recorded by its owner. Scripts outside this repo and their rollout are tracked there, not here.
+     verification is a written confirmation from each external script and scheduled-task owner (a comment or message the
+     program manager links in the sweep's own record), one per owner, before the first title is renamed. Scripts outside this repo and their rollout are tracked there, not here.
      The AEC-side check includes active copies of this repo's own title-based commands and skills (for example the
      review and merge-handoff commands that tell an author which thread title to look for): every checkout in use must
      carry the 1b release before any title is renamed. Checkouts are not enough, because `aec install` places
@@ -56,7 +57,8 @@ rename step had no plan, no owner and no date.
 4. **Legacy names retired from the registry API, hooks and helpers** only when both hold: (a) a caller inventory
    (every role-bearing registry operation, by role value, over the last 7 days, counting calls that omit the role and
    take the legacy default, counted on the role as submitted before defaulting or normalization, and downstream fence validators) shows no caller still depending on a legacy value,
-   and (b) 7 days with no message signed with a legacy role name in the coordination record the roles use. Message wording alone does
+   and (b) where the project keeps a record of role-signed messages (a coordination log or thread history), 7 days with no
+   message signed with a legacy role name in it; a project with no such record skips (b) and relies on (a). Message wording alone does
    not prove callers migrated. Owner: AEC cop; the measurement owner counts.
 
 ## Dates (date rule)
