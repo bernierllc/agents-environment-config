@@ -324,6 +324,6 @@ Legacy `plans/` files marked shipped or superseded in-place:
 
 - [pr-merge-flow skill follow-ups](2026-12-26-pr-merge-flow-skill-followups.md): five findings from the 1.11.6 skill review (waiver and admin scopes, Review Gate dependency, fork lookup failure, no manager thread, self-check directory), the deferred adversarial-review title edit and the merge-method read. Not started.
 
-- [Role switchover: project manager and program manager](2026-12-27-pm-pgm-role-switchover.md): thread titles, registry roles and hooks still use the old role names after the 2026-12-25 rename. Four steps; step 1 (registry and hooks accept both names, behaviour test) due 2026-12-28 12:00Z. Tracked in nevar-eea#37. Not started.
+- [Role switchover: project manager and program manager](2026-12-27-pm-pgm-role-switchover.md): thread titles, registry roles and hooks still use the old role names after the 2026-12-25 rename. Four steps; step 1 (registry and hooks accept both names, behaviour test) due 2026-12-28 12:00Z. Not started.
 
-- [Railway backup guard redesign](2026-12-27-railway-backup-guard-redesign.md): stop parsing Bash for Railway deletes; allow-list the CLI and verify backups by a record the backup script writes. Guard 1.2.1 merged (claude-skills 93c8ac2); install is experiment E1 (nevar-eea#44). Text-only commands naming the CLI are still blocked (A3).
+- [Railway backup guard redesign](2026-12-27-railway-backup-guard-redesign.md): stop parsing Bash for Railway deletes; allow-list the CLI and verify backups by a record the backup script writes. Guard 1.2.1 merged (claude-skills 93c8ac2). Text-only commands naming the CLI are still blocked; the follow-up fixes that without weakening the shipped policy.
