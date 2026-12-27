@@ -48,6 +48,32 @@ def test_fresh_install_creates_directory_and_working_hook(tmp_path):
     subprocess.run(["sh", "-c", command], cwd=tmp_path, check=True)
 
 
+def test_when_paths_are_rechecked_at_run_time(tmp_path):
+    """settings.json is tracked: a clone without the (empty, untracked) directory the
+    install created must skip the hook, not run a script that fails on every edit."""
+    repo = tmp_path / "repo"
+    item = repo / ".claude" / "skills" / "example"
+    (item / "scripts").mkdir(parents=True)
+    (item / "scripts" / "check.sh").write_text("test -d docs/reports || exit 1\ntouch ran\n")
+    (item / "hooks.json").write_text(json.dumps({
+        "version": "1.0.0", "directories": {"reports": "docs/reports"},
+        "hooks": [{"id": "report", "event": "on_file_edit",
+                   "command": "aec run-script skill:example check.sh",
+                   "description": "Check reports", "when": {"repo_has": ["docs/reports"]}}],
+    }))
+    install(repo, item, assume_yes=True)
+    command = json.loads((repo / ".claude/settings.json").read_text())["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+    env = {"PATH": "/usr/bin:/bin", "CLAUDE_PROJECT_DIR": str(repo)}
+
+    subprocess.run(["sh", "-c", command], cwd=repo, env=env, check=True)
+    assert (repo / "ran").exists()
+
+    (repo / "ran").unlink()
+    (repo / "docs/reports").rmdir()  # what a fresh clone looks like
+    subprocess.run(["sh", "-c", command], cwd=repo, env=env, check=True)
+    assert not (repo / "ran").exists()
+
+
 def test_explicit_answers_override_yes_and_survive_reinstall(tmp_path):
     item = item_at(tmp_path / "item")
     set_answers({"install.directory.reports": "quality reports", "install.hooks.enable.skill.example": False})

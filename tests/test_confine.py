@@ -123,3 +123,16 @@ def test_a_refused_replacement_deletes_nothing(tmp_path):
     with pytest.raises(ValueError, match="symlink"):
         place_installed_item(src, target / "general" / "x.md", target, "general/x", replaces=old)
     assert old.read_text() == "old"
+
+
+def test_a_placed_directory_leaves_python_bytecode_behind(tmp_path):
+    # running a script in the source writes __pycache__; it must never be copied (vendored) with the item
+    from aec.lib.filesystem import place_installed_item
+
+    src, target = tmp_path / "src" / "skill", tmp_path / "skills"
+    (src / "scripts" / "__pycache__").mkdir(parents=True)
+    (src / "scripts" / "guard.py").write_text("print(1)")
+    (src / "scripts" / "__pycache__" / "guard.cpython-315.pyc").write_bytes(b"\x00")
+    (src / "scripts" / "stray.pyc").write_bytes(b"\x00")
+    place_installed_item(src, target / "skill", target, "skill")
+    assert sorted(p.name for p in (target / "skill").rglob("*")) == ["guard.py", "scripts"]
