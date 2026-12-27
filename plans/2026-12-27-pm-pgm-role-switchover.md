@@ -5,8 +5,8 @@ owner: agents-environment-config maintainers
 
 # Role switchover: traffic cop to project manager, program cop to program manager
 
-Work slug: `work:pm-pgm-switchover`. The rename is tracked in the maintainers' coordination tracker; this plan holds
-the steps, owners and dates.
+Work slug: `work:pm-pgm-switchover`. This plan holds the AEC-side steps, owners and dates; work in other repos is
+tracked by their own owners.
 
 ## Root cause
 
@@ -19,7 +19,7 @@ rename step had no plan, no owner and no date.
 
 1. **Registry and hooks accept both names, as one registration.** This step has two parts with different owners,
    because the registry service and its confirmation helper are not part of this repo.
-   - 1a, registry (owned by the registry's own repo and release, tracked in the coordination tracker, not shipped by
+   - 1a, registry (owned by the registry's own repo and release, tracked by that repo's owner, not shipped by
      an AEC PR): `project_manager`/`program_manager` and `traffic_cop`/`program_cop` resolve to the same live
      registration, so a holder registered under the old name can still look up, confirm and rotate by the new name and
      the reverse. Every registry operation that takes a role is covered: list, lookup, claim, confirm, ready, transfer,
@@ -32,15 +32,15 @@ rename step had no plan, no owner and no date.
      legacy-name holder confirming, transferring and cancelling a rotation by the new name, and any downstream writer
      that validates fences.
    - 1b, AEC side (an AEC PR): the hooks, rule files and blurb templates this repo ships accept and document both
-     names, with a behaviour test per hook match, and one line in the rule file says which name is canonical. Local
-     helper scripts outside this repo follow 1a and are tracked in the coordination tracker.
+     names, with a behaviour test per hook match, and one line in the rule file says which name is canonical. Helper
+     scripts outside this repo follow 1a and are tracked by their owners.
 
    Owner: registry owner for 1a, AEC maintainers for 1b.
 2. **Thread titles and registry data move to the new names, as two separate pieces of work.**
    - Thread-title sweep: the program manager renames the remaining titles (titles already renamed stay), with its own
      date of 2026-12-28 18:00Z. The sweep starts only after dual-name support is verified in 1a (deployed to
      production), in 1b (the AEC release), and in every external script and scheduled task that matches titles; that
-     verification is recorded in the coordination tracker. Local scripts and their rollout are tracked there, not here.
+     verification is recorded by its owner. Scripts outside this repo and their rollout are tracked there, not here.
      The AEC-side check includes active copies of this repo's own title-based commands and skills (for example the
      review and merge-handoff commands that tell an author which thread title to look for): every checkout in use must
      carry the 1b release before any title is renamed. Checkouts are not enough, because `aec install` places
@@ -56,7 +56,7 @@ rename step had no plan, no owner and no date.
 4. **Legacy names retired from the registry API, hooks and helpers** only when both hold: (a) a caller inventory
    (every role-bearing registry operation, by role value, over the last 7 days, counting calls that omit the role and
    take the legacy default, counted on the role as submitted before defaulting or normalization, and downstream fence validators) shows no caller still depending on a legacy value,
-   and (b) 7 days with no message signed with a legacy role name on the coordination log. Message wording alone does
+   and (b) 7 days with no message signed with a legacy role name in the coordination record the roles use. Message wording alone does
    not prove callers migrated. Owner: AEC cop; the measurement owner counts.
 
 ## Dates (date rule)
@@ -65,8 +65,7 @@ Step 1b (AEC PR): effort about 2 hours (hooks, rule-file line, per-hook tests); 
 push; blocked earlier only by the queue of AEC PRs ahead of it. Committed date 2026-12-28 12:00Z; earliest about
 2026-12-28 06:00Z if review is immediate and no earlier PR holds the queue.
 
-Step 1a (registry): effort, review, migration and deploy wait belong to the registry owner, who sets the date in the
-coordination tracker; it is not estimated here. Every later date in this plan is conditional on 1a being live in
+Step 1a (registry): effort, review, migration and deploy wait belong to the registry owner, who sets the date; it is not estimated here. Every later date in this plan is conditional on 1a being live in
 production, and is restated when that date is set.
 
 Step 2, title sweep: effort about 1 hour for the program manager; wait is step 1a live; earliest 2026-12-28 18:00Z if
@@ -81,7 +80,7 @@ legacy use plus review time.
 
 ## Affected surfaces
 
-Registry roles and the lookup/confirm schemas, `coordinators-confirm.py`, `rotation-actor.py`, hooks matching
+Registry roles and the lookup/confirm schemas, helper scripts outside this repo, hooks matching
 "Program Cop" or "Traffic Cop" (the message guard matches thread ids, other hooks match titles), thread titles,
 `~/.claude/references/*` and global instruction-file mentions, scheduled tasks that search titles.
 
