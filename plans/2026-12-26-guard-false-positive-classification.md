@@ -91,7 +91,7 @@ R2. **Never widen a destructive set.** No new command class, no wildcard. Eviden
     applies the same reviewed list to the upstream parity test, so the two tests never disagree.
     A rule-by-rule parity run against the pinned baseline shows no rule newly allows anything outside that list; unknown
     behaviour stays blocked. (b) A fixture file holds the 213 and the 575 as must-pass-allow or must-block with the correct verdict
-    beside each (hand-classified; seeded from a sanitized corpus of reported blocks that this plan's first slice commits under the test fixtures, with commands and paths replaced by placeholders), and the test fails if a true positive is allowed.
+    beside each (hand-classified; seeded from a sanitized corpus of reported blocks that this plan's first slice commits under the test fixtures, with credentials and paths replaced by placeholders; sanitization keeps the command structure and every value the verdict depends on, and a case that cannot keep them is marked unreplayable and left out of the parity counts), and the test fails if a true positive is allowed.
 R3. **Log every block, safely.** Each block appends one row to a generic, guard-owned log location chosen by the guard skill
     (a per-user state directory, overridable by an environment variable; never a project-tracked path and not `.otto/`).
     Fields are an allowlist: timestamp, guard, a fixed rule identifier, command class, and the event kind. The matched
@@ -139,7 +139,7 @@ R7. **Replay in CI, then on the real environment.** The replay feeds each comman
    Blocker: the auth-path verification (R5). Earliest merge if it clears 2026-12-27 12:00Z.
 4. **R1/R3/R6 source change**, after the shared-reader plan lands the parser. Effort about 8 h. Wait (named separately):
    one review loop of about 6 h after the first push, plus the dependency wait on the shared-reader plan. Kickoff is the
-   day this plan's R2 shared-reader slice (the parser PR into the guard skill source, on its default branch) merges (call it P); the Railway source owner is already settled (R1). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5
+   day step 2 of the claude-skills plan `plans/2026-12-03-destructive-guard-parser-split-threat-model.md` (the parser PR into the guard skill source, merged on its default branch; this plan's R2 consumes it) merges (call it P); the Railway source owner is already settled (R1). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5
    working days. Blocker for an earlier date: the parser merge. Earliest date if that is removed: kickoff the same day.
    The verified merge of the parser (checked in git by the assignee) is the kickoff trigger; no reply is awaited. Railway-guard parser adoption belongs
    to the same owner as R4/R5. The shared reader leaves variable expansion unresolved and its bindings do not cover a

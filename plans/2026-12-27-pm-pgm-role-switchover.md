@@ -89,5 +89,5 @@ Registry roles and the lookup/confirm schemas, helper scripts outside this repo,
 ## Done when
 
 All four steps hold: both names resolve during the transition, no live title or registry role uses an old name, no
-stub remains, and the caller inventory plus the log count show no legacy use. Verified by the measurement owner
+stub remains, and the caller inventory (plus the role-message record count, where the project keeps one) shows no legacy use. Verified by the measurement owner
 reading the registry and the log.
