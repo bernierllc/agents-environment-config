@@ -112,8 +112,9 @@ R5. **railway-backup-guard**: a null or missing credential is a credential-state
     plan does not reopen that choice. The remaining work is to confirm against 1.2.1 that the error path above is the one
     taken when the CLI reports no login, and to add the test cases below. One path, no fallback chain. Policy
     cases keep the guard's existing self-test unchanged: a stateless service delete is allowed; a stateful delete is
-    allowed only with a verified backup and blocked without one. Both backup outcomes get a case, plus None, empty,
-    non-string and expired credential values. The live check feeds a synthetic delete event for a known stateless target
+    allowed only with a verified backup and blocked without one. Both backup outcomes get a case, plus the CLI's
+    authentication failures (no login, expired login), injected as the failure `railway api` actually returns, each
+    asserting the Unreadable verdict and the `railway whoami` guidance; no test invents a credential field. The live check feeds a synthetic delete event for a known stateless target
     directly to the installed hook, through its real credential and backup-read path, and reads the hook's decision; the
     delete is never dispatched. The Railway MCP `list-service-backups` and `describe-service` tools are used only to
     confirm the target is stateless beforehand. No token value is ever printed. Keep the crude `railway` plus `delete` Bash rule
@@ -140,7 +141,7 @@ R7. **Replay in CI, then on the real environment.** The replay feeds each comman
    one review loop of about 6 h after the first push, plus the dependency wait on the shared-reader plan. Kickoff is the
    day the parser merges (call it P); the Railway source owner is already settled (R1). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5
    working days. Blocker for an earlier date: the parser merge. Earliest date if that is removed: kickoff the same day.
-   The owner confirms P in the answer to the dependency question on the ACK log. Railway-guard parser adoption belongs
+   The verified merge of the parser (checked in git by the assignee) is the kickoff trigger; no reply is awaited. Railway-guard parser adoption belongs
    to the same owner as R4/R5. The shared reader leaves variable expansion unresolved and its bindings do not cover a
    loop variable in command position (case A); that case stays blocked until the reader's owner proves support, and the
    fixture marks it must-block with that reason.
