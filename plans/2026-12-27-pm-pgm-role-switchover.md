@@ -59,7 +59,7 @@ rename step had no plan, no owner and no date.
    take the legacy default, counted on the role as submitted before defaulting or normalization, and downstream fence validators) shows no caller still depending on a legacy value,
    and (b) where the project keeps a record of role-signed messages (a coordination log or thread history), 7 days with no
    message signed with a legacy role name in it; a project with no such record skips (b) and relies on (a). Message wording alone does
-   not prove callers migrated. Scheduled callers are found from the job definitions themselves (every scheduler in use, listing each job that names a role or a thread title), not from the 7-day call data. A scheduled caller that runs less often than every 7 days needs a verified run on the new
+   not prove callers migrated. Scheduled callers are found from the job definitions themselves (every scheduler in use, listing each job that names a role or a thread title, and following each job through every script, template or included file it runs to where the role or title is actually resolved), not from the 7-day call data. A scheduled caller that runs less often than every 7 days needs a verified run on the new
    name or its owner's written confirmation before its legacy name is removed. Owner: AEC cop; the measurement owner counts.
 
 ## Dates (date rule)
