@@ -12,15 +12,20 @@ A skill review of `pr-merge-flow/` at claude-skills commit `183626bc0b9558c6accd
 ## Findings
 
 1. **Billing waiver and admin exception scopes conflict in the text** (SKILL.md around lines 285 and 315, `hooks.json` description). The admin rules say `into staging`; the main waiver section says every other rule is unchanged. State the two scopes once, point the description and examples at it, check both against the tests.
-2. **The merge recipe assumes Review Gate is installed separately** (SKILL.md around line 32). Declare the dependency up front, say how to find the installed detector, and give a recovery step when it is missing.
+2. **The merge recipe assumes Review Gate is installed separately** (SKILL.md around line 32). Declare it with the catalog's existing `dependencies.skills` entry for `review-gate` and its minimum supported version, say how to find the installed detector, give a recovery step when it is missing, and verify that a standalone `pr-merge-flow` install resolves the detector.
 3. **A failed fork lookup leaves the PR destination unverified** (`scripts/pr-guard.py` around lines 685 and 1811). Treat an unknown destination differently from a verified one and require an explicit `-R` when discovery fails. Add a lookup-failure case to the fork tests.
-4. **No merger when neither manager thread title exists** (SKILL.md rule 2). Define how an author establishes a merge owner when the search finds none.
+4. **No merger when neither manager thread title exists** (SKILL.md rule 2). Define how an author establishes a merge owner when the search finds none. The rewrite of rule 2 for author merges belongs to `2026-12-25-author-merge-and-merge-queue.md`; link this case to that step, and specify what happens in a repo that still uses manager-led merges.
 5. **The self-check command assumes the source repo working directory** (SKILL.md around lines 54 and 177). State the working directory and give the command relative to the installed skill root.
 
 ## Deferred earlier
 
-6. **`adversarial-review/SKILL.md` line 80 still names only the old thread title.** The edit needs `adversarial-review/tests/rules-2.9.0.tsv` (which pins the old sentence) and the skill's 8,704-byte cap to change with it. Do it as its own change.
-7. **The merge method.** The skill says `--squash`; a repo that allows only merge commits on promotions needs the method read from `gh repo view --json squashMergeAllowed,mergeCommitAllowed`.
+6. **`adversarial-review/SKILL.md` line 80 still names only the old thread title.** The edit needs `adversarial-review/tests/rules-2.9.0.tsv` (which pins the old sentence) and the skill's 8,704-byte cap to change with it. Do it as its own change: tighten the wording so the file stays under the cap, update the pinned fixture with it, and refresh `adversarial-review` in consumer repos too (`aec install skill adversarial-review`), not only `pr-merge-flow`.
+7. **The merge method.** The skill says `--squash`; a repo that allows only merge commits on promotions needs a different method. The repository-level `gh repo view --json squashMergeAllowed,mergeCommitAllowed` cannot tell the branches apart (both can read true while rulesets require squash on the integration branch and merge commits on the long-lived one). Resolve the method from the base branch's own policy (its ruleset or branch protection), keep the skill's existing promotion rule, and test a repo where the two branches differ.
+
+## First steps
+
+- 2026-12-27 12:00Z: write one claude-skills PR per item (items 1, 4 and 5 may share one), each with its test named in the PR body. Verify: the skill's own test scripts pass and a fresh skill review returns clean or findings tracked.
+- 2026-12-28 12:00Z: the dated step for each remaining item, with a decision recorded for any item not changed.
 
 ## Done when
 
