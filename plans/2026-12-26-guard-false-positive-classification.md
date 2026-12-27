@@ -107,11 +107,10 @@ R4. **A guard's own failure is not a policy block.** If a lookup, a file read or
     (fail closed) but says which rule, which lookup, and what to do, never a raw exception text. Test: None, empty,
     non-string and expired values for every field read.
 R5. **railway-backup-guard**: a null or missing credential is a credential-state failure, reported as an Unreadable error
-    that names the rule and says "run railway whoami", never a raw TypeError. Which field holds the login is not settled:
-    one machine's config shows `user.accessToken` null with `user.token` set, while the CLI source for v5.91.2 is reported
-    to save OAuth credentials in `accessToken` and clear the legacy `token`. Before prescribing a field, record the CLI
-    version, read the CLI's config source and the CLI API docs, and verify the intended path; consider the CLI's own
-    authenticated `railway api` command instead of reading the file. One field or one path, no fallback chain. Policy
+    that names the rule and says "run railway whoami", never a raw TypeError. Version 1.2.1 already delegates
+    authentication to the CLI's own `railway api` command, so the guard does not choose a credential field and this
+    plan does not reopen that choice. The remaining work is to confirm against 1.2.1 that the error path above is the one
+    taken when the CLI reports no login, and to add the test cases below. One path, no fallback chain. Policy
     cases keep the guard's existing self-test unchanged: a stateless service delete is allowed; a stateful delete is
     allowed only with a verified backup and blocked without one. Both backup outcomes get a case, plus None, empty,
     non-string and expired credential values. The live check feeds a synthetic delete event for a known stateless target
@@ -139,7 +138,7 @@ R7. **Replay in CI, then on the real environment.** The replay feeds each comman
    Blocker: the auth-path verification (R5). Earliest merge if it clears 2026-12-27 12:00Z.
 4. **R1/R3/R6 source change**, after the shared-reader plan lands the parser. Effort about 8 h. Wait (named separately):
    one review loop of about 6 h after the first push, plus the dependency wait on the shared-reader plan. Kickoff is the
-   day the parser merges (call it P) and the Railway source owner is confirmed (R1). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5
+   day the parser merges (call it P); the Railway source owner is already settled (R1). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5
    working days. Blocker for an earlier date: the parser merge. Earliest date if that is removed: kickoff the same day.
    The owner confirms P in the answer to the dependency question on the ACK log. Railway-guard parser adoption belongs
    to the same owner as R4/R5. The shared reader leaves variable expansion unresolved and its bindings do not cover a

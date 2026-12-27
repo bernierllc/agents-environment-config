@@ -43,7 +43,10 @@ rename step had no plan, no owner and no date.
      verification is recorded in the coordination tracker. Local scripts and their rollout are tracked there, not here.
      The AEC-side check includes active copies of this repo's own title-based commands and skills (for example the
      review and merge-handoff commands that tell an author which thread title to look for): every checkout in use must
-     carry the 1b release before any title is renamed. The sweep date is conditional on that check.
+     carry the 1b release before any title is renamed. Checkouts are not enough, because `aec install` places
+     independent copies of skills and commands (the global directory and each project's own), so the check also
+     searches the copies sessions actually load, in the global directory and in every project directory in use, for the
+     old title text, and records each copy as updated or reinstalled. The sweep date is conditional on that check.
    - Registry data: moved only by the registry owner as part of its 1a rollout (preserving tenure, history, lease gaps
      and fences), at each holder's next quiet point, earliest 2026-12-29. Holders do not move their own registrations;
      AEC records this move as a dependency.
