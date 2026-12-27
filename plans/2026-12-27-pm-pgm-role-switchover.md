@@ -20,16 +20,21 @@ rename step had no plan, no owner and no date.
 1. **Registry and hooks accept both names, as one registration.** The registry lookup and confirm schemas currently
    expose only the legacy role values. `project_manager`/`program_manager` and `traffic_cop`/`program_cop` must resolve
    to the same live registration, so a holder registered under the old name can still look up, confirm and rotate by
-   the new name and the reverse. `coordinators-confirm.py`, `rotation-actor.py` and the role-matching hooks accept both.
-   Behaviour tests run each entry point (a role confirm, a lookup, a rotation, a hook match) once with each name,
-   including an existing legacy-name holder confirming by the new name. One line in the rule file says which name is
-   canonical. Owner: AEC cop.
-2. **Thread titles and registry data move to the new names.** Titles already renamed stay; the program manager sweeps
-   the remaining titles. A title is renamed only after its registry role resolves under both names (step 1). Owner:
-   program manager for the sweep, each holder for its own registry data; AEC cop sequences.
+   the new name and the reverse. Every registry operation that takes a role is covered, not only lookup and confirm:
+   list, lookup, claim, confirm, ready, transfer and cancel rotation. `coordinators-confirm.py`, `rotation-actor.py`
+   and the role-matching hooks accept both. Behaviour tests run each role-bearing operation and each hook match once
+   with each name, including an existing legacy-name holder confirming, transferring and cancelling a rotation by the
+   new name. One line in the rule file says which name is canonical. Owner: AEC cop.
+2. **Thread titles and registry data move to the new names, as two separate pieces of work.**
+   - Thread-title sweep: the program manager renames the remaining titles (titles already renamed stay), with its own
+     date of 2026-12-28 18:00Z. A title is renamed only after its registry role resolves under both names (step 1),
+     so the sweep date depends on step 1 merging by 2026-12-28 12:00Z.
+   - Registry data: each holder moves its own registration at its next quiet point, earliest 2026-12-29.
+
+   Owner: program manager for the sweep, each holder for its registry data; AEC cop sequences.
 3. **Stubs removed** once a grep across the organisation's repos finds no reference to the old file names. Owner: AEC cop.
 4. **Legacy names retired from the registry API, hooks and helpers** only when both hold: (a) a caller inventory
-   (registry lookups and confirms by role value over the last 7 days) shows no caller still sending a legacy value,
+   (every role-bearing registry operation, by role value, over the last 7 days) shows no caller still sending a legacy value,
    and (b) 7 days with no message signed with a legacy role name on the coordination log. Message wording alone does
    not prove callers migrated. Owner: AEC cop; the measurement owner counts.
 
@@ -44,11 +49,14 @@ Step 1:
 - Committed date 2026-12-28 12:00Z; earliest about 2026-12-28 06:00Z if review is immediate and no earlier PR holds
   the queue.
 
-Step 2: effort about 1 hour per holder; wait is each holder's next quiet point; blocked by step 1 merging; earliest
-the day after step 1 merges, so 2026-12-29 if step 1 lands on time. The program manager's sweep date for remaining
-titles is set by the program manager once step 1 merges.
+Step 2, title sweep: effort about 1 hour for the program manager; wait is only step 1 merging; earliest
+2026-12-28 18:00Z if step 1 merges by 12:00Z. Step 2, registry data: effort about 15 minutes per holder; wait is each
+holder's next quiet point; blocked by step 1 merging; earliest 2026-12-29.
 
-Steps 3 and 4: dated after step 2 completes; step 4 cannot be earlier than 7 days after the last legacy signature.
+Step 3: effort about 1 hour (grep across the organisation's repos, delete the stubs, one review round of about 2 hours);
+blocked by step 2; earliest 2026-12-30. Step 4: effort about 2 hours (remove legacy names, tests, one review round of
+about 2 hours); the wait is the 7-day observation window, so it cannot be earlier than 7 days after the last legacy
+use, and no earlier than 2027-01-05 if step 2 completes 2026-12-29.
 
 ## Affected surfaces
 

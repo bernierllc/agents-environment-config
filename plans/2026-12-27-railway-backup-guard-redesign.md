@@ -25,20 +25,21 @@ The redesign merged as claude-skills PR 250 (merge `93c8ac2`, guard 1.2.1). It a
 - The Bash allow list for `railway` subcommands, and MCP delete tools (`delete-service`, `delete-volume`,
   `delete-bucket`) checked structurally by tool name.
 - The backup record check: a verified record under the backup root, written by the backup script, with the sha256 and
-  a non-zero count for data-bearing kinds.
+  a non-zero count for data-bearing kinds (a zero count is accepted only when the record proves the source was empty).
+- An unscoped bucket delete requires a record for every environment.
 
 ## Remaining work
 
 1. **Read-only text that merely names the CLI is still blocked.** Probe on 1.2.1: `grep -rn railway <dir>`,
    `echo "we railway rm the old service"` and `gh issue comment --body-file <file> # railway delete` all exit 2, while
-   `git push origin --delete <branch>` passes. The fix is a behaviour test with those as fixtures: read-only and
-   text-only commands pass; fail closed only when a command runs the CLI with a delete verb. Effort about 3 hours,
-   one review round of about 2 hours.
-2. **Unscoped bucket delete needs a record per environment** (P2 from round 3), settled in the same change or its own.
-3. **Install.** Wiring is manual (copy the script to the hooks directory; PreToolUse matcher `Bash|mcp__railway__.*`,
+   `git push origin --delete <branch>` passes. The fix keeps the shipped policy (non-allow-listed subcommands and
+   `railway api` mutations stay blocked) and only exempts commands that do not run the CLI: it is a behaviour test with
+   those probes as fixtures, plus a regression test that every shipped denial (non-allow-listed subcommand, API
+   mutation, file or stdin API input, delete tools without a record) is still refused after the change. Read-only and
+   text-only commands pass. Effort about 3 hours, one review round of about 2 hours.
+2. **Install.** Wiring is manual (copy the script to the hooks directory; PreToolUse matcher `Bash|mcp__railway__.*`,
    onFailure block). Verify with `--selftest`, then a harmless delete against a non-existent project must be refused.
-   Install is gated on the hook-experiment template (hypothesis, baseline, metric, log, timer, rollback, stop rule,
-   owner) being logged first.
+   Installing a hook is the user's own decision, made with the logged baseline and rollback of their choice.
 
 ## Affected surfaces
 
