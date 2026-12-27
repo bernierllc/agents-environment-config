@@ -32,6 +32,10 @@ Known limit, inherited from the upstream skill: the record attests to the source
 not establish that this source belongs to the target. A writer can certify an unrelated empty directory under a
 populated bucket's ids, so a record is not proof that the target itself is empty.
 
+Railway parity is pinned at `93c8ac2`. The Railway source's owner is the claude-skills repo, and the null-token fix is
+already part of 1.2.1, so it is not scheduled again. Adopting that release in the shared classifier belongs to the R1
+slice of `plans/2026-12-26-guard-false-positive-classification.md`.
+
 ## Remaining work
 
 1. **Read-only text that merely names the CLI is still blocked.** Probe on 1.2.1: `grep -rn railway <dir>`,
@@ -45,8 +49,10 @@ populated bucket's ids, so a record is not proof that the target itself is empty
    policy-parity fixtures. This item delivers no standalone `check_bash` change; it contributes the probe fixtures and
    the shipped-denial regression test to that plan and ships after, or with, that plan's shared reader.
 2. **Install.** Wiring is manual: copy the whole skill directory (the script and its companion `railway-backup.py`,
-   which `--selftest` imports) to the hooks directory; PreToolUse matcher `Bash|mcp__railway__.*`, onFailure block.
-   Verify with `--selftest` from that directory, then a harmless delete against a non-existent project must be refused.
+   which `--selftest` imports) to the hooks directory; PreToolUse matcher `Bash|mcp__railway__.*`, timeout 600 seconds,
+   onFailure block, as in the upstream install settings. Verify with `--selftest` from that directory, then require a
+   denial that names `railway-backup-guard` on both the Bash path and the MCP path (a refusal by the provider or by
+   another guard does not count, since it would pass with the hook unwired).
    Installing a hook is the user's own decision, made with the logged baseline and rollback of their choice.
 
 ## Affected surfaces

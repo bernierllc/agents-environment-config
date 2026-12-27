@@ -23,9 +23,12 @@ rename step had no plan, no owner and no date.
      an AEC PR): `project_manager`/`program_manager` and `traffic_cop`/`program_cop` resolve to the same live
      registration, so a holder registered under the old name can still look up, confirm and rotate by the new name and
      the reverse. Every registry operation that takes a role is covered: list, lookup, claim, confirm, ready, transfer,
-     cancel rotation, fence issue and fence check. Operations whose `role` argument is optional and defaults to the legacy
-     value (lookup, claim) get a new default. The stored role values need a registry-owned database migration, because
-     the database currently rejects the new values. Tests run each role-bearing operation with each name, including a
+     cancel rotation, fence issue and fence check. Every operation whose `role` argument is optional and defaults to the
+     legacy value (lookup, claim, confirm, ready, transfer, cancel rotation, fence issue and fence check) gets a new
+     default, and tests send requests that omit the role. The stored role values need a registry-owned database
+     migration, because the database currently rejects the new values. The registry owner also owns the data move:
+     tenure, history, lease gaps and fence behaviour are preserved, and historical lookup by either name still
+     returns the registered holder. Tests run each role-bearing operation with each name, including a
      legacy-name holder confirming, transferring and cancelling a rotation by the new name, and any downstream writer
      that validates fences.
    - 1b, AEC side (an AEC PR): the hooks, rule files and blurb templates this repo ships accept and document both
@@ -35,15 +38,17 @@ rename step had no plan, no owner and no date.
    Owner: registry owner for 1a, AEC maintainers for 1b.
 2. **Thread titles and registry data move to the new names, as two separate pieces of work.**
    - Thread-title sweep: the program manager renames the remaining titles (titles already renamed stay), with its own
-     date of 2026-12-28 18:00Z. A title is renamed only after its registry role resolves under both names (step 1),
-     so the sweep date depends on step 1a being deployed to production, not only on an AEC PR merging.
-   - Registry data: each holder moves its own registration at its next quiet point, earliest 2026-12-29.
+     date of 2026-12-28 18:00Z. The sweep starts only after dual-name support is verified in 1a (deployed to
+     production), in 1b (the AEC release), and in every external script and scheduled task that matches titles; that
+     verification is recorded in the coordination tracker. Local scripts and their rollout are tracked there, not here.
+   - Registry data: the registry owner moves registrations (see 1a, which preserves tenure, history, lease gaps and
+     fences), at each holder's next quiet point, earliest 2026-12-29.
 
    Owner: program manager for the sweep, each holder for its registry data; AEC cop sequences.
 3. **Stubs removed** once a grep across the organisation's repos finds no reference to the old file names. Owner: AEC cop.
 4. **Legacy names retired from the registry API, hooks and helpers** only when both hold: (a) a caller inventory
    (every role-bearing registry operation, by role value, over the last 7 days, counting calls that omit the role and
-   take the legacy default, and downstream fence validators) shows no caller still depending on a legacy value,
+   take the legacy default, counted on the role as submitted before defaulting or normalization, and downstream fence validators) shows no caller still depending on a legacy value,
    and (b) 7 days with no message signed with a legacy role name on the coordination log. Message wording alone does
    not prove callers migrated. Owner: AEC cop; the measurement owner counts.
 
