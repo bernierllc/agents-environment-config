@@ -140,8 +140,8 @@ R7. **Replay in CI, then on the real environment.** The replay feeds each comman
 4. **R1/R3/R6 source change**, after the shared-reader plan lands the parser. Effort about 8 h. Wait (named separately):
    one review loop of about 6 h after the first push, plus the dependency wait on the shared-reader plan. Kickoff is the
    day steps 2 and 3 of the claude-skills plan `plans/2026-12-03-destructive-guard-parser-split-threat-model.md` (step 3 owns the parity table R2 needs; the parser PR into the guard skill source, merged on its default branch; this plan's R2 consumes it) merges (call it P); the Railway source owner is already settled (R1). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5
-   working days. Blocker for an earlier date: the parser merge. Earliest date if that is removed: kickoff the same day.
-   The verified merge of the parser (checked in git by the assignee) is the kickoff trigger; no reply is awaited. Railway-guard parser adoption belongs
+   working days. Blocker for an earlier date: the parser and parity-table merges. Earliest date if that is removed: kickoff the same day.
+   The verified merges of both the parser and the parity table (checked in git by the assignee) are the kickoff trigger; no reply is awaited. Railway-guard parser adoption belongs
    to the same owner as R4/R5. The shared reader leaves variable expansion unresolved and its bindings do not cover a
    loop variable in command position (case A); that case stays blocked until the reader's owner proves support, and the
    fixture marks it must-block with that reason.
