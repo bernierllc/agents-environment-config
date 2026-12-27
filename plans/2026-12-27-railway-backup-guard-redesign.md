@@ -28,6 +28,10 @@ The redesign merged as claude-skills PR 250 (merge `93c8ac2`, guard 1.2.1). It a
   a non-zero count for data-bearing kinds (a zero count is accepted only when the record proves the source was empty).
 - An unscoped bucket delete requires a record for every environment.
 
+Known limit, inherited from the upstream skill: the record attests to the source the backup script was given. It does
+not establish that this source belongs to the target. A writer can certify an unrelated empty directory under a
+populated bucket's ids, so a record is not proof that the target itself is empty.
+
 ## Remaining work
 
 1. **Read-only text that merely names the CLI is still blocked.** Probe on 1.2.1: `grep -rn railway <dir>`,
@@ -36,9 +40,13 @@ The redesign merged as claude-skills PR 250 (merge `93c8ac2`, guard 1.2.1). It a
    `railway api` mutations stay blocked) and only exempts commands that do not run the CLI: it is a behaviour test with
    those probes as fixtures, plus a regression test that every shipped denial (non-allow-listed subcommand, API
    mutation, file or stdin API input, delete tools without a record) is still refused after the change. Read-only and
-   text-only commands pass. Effort about 3 hours, one review round of about 2 hours.
-2. **Install.** Wiring is manual (copy the script to the hooks directory; PreToolUse matcher `Bash|mcp__railway__.*`,
-   onFailure block). Verify with `--selftest`, then a harmless delete against a non-existent project must be refused.
+   text-only commands pass. Effort about 3 hours, one review round of about 2 hours. Single owner and path: command
+   classification belongs to the shared reader in `plans/2026-12-26-guard-false-positive-classification.md`, with its
+   policy-parity fixtures. This item delivers no standalone `check_bash` change; it contributes the probe fixtures and
+   the shipped-denial regression test to that plan and ships after, or with, that plan's shared reader.
+2. **Install.** Wiring is manual: copy the whole skill directory (the script and its companion `railway-backup.py`,
+   which `--selftest` imports) to the hooks directory; PreToolUse matcher `Bash|mcp__railway__.*`, onFailure block.
+   Verify with `--selftest` from that directory, then a harmless delete against a non-existent project must be refused.
    Installing a hook is the user's own decision, made with the logged baseline and rollback of their choice.
 
 ## Affected surfaces

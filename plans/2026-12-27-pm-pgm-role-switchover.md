@@ -17,46 +17,55 @@ rename step had no plan, no owner and no date.
 
 ## Correct fix (in order; each step ships on its own)
 
-1. **Registry and hooks accept both names, as one registration.** The registry lookup and confirm schemas currently
-   expose only the legacy role values. `project_manager`/`program_manager` and `traffic_cop`/`program_cop` must resolve
-   to the same live registration, so a holder registered under the old name can still look up, confirm and rotate by
-   the new name and the reverse. Every registry operation that takes a role is covered, not only lookup and confirm:
-   list, lookup, claim, confirm, ready, transfer and cancel rotation. `coordinators-confirm.py`, `rotation-actor.py`
-   and the role-matching hooks accept both. Behaviour tests run each role-bearing operation and each hook match once
-   with each name, including an existing legacy-name holder confirming, transferring and cancelling a rotation by the
-   new name. One line in the rule file says which name is canonical. Owner: AEC cop.
+1. **Registry and hooks accept both names, as one registration.** This step has two parts with different owners,
+   because the registry service and its confirmation helper are not part of this repo.
+   - 1a, registry (owned by the registry's own repo and release, tracked in the coordination tracker, not shipped by
+     an AEC PR): `project_manager`/`program_manager` and `traffic_cop`/`program_cop` resolve to the same live
+     registration, so a holder registered under the old name can still look up, confirm and rotate by the new name and
+     the reverse. Every registry operation that takes a role is covered: list, lookup, claim, confirm, ready, transfer,
+     cancel rotation, fence issue and fence check. Operations whose `role` argument is optional and defaults to the legacy
+     value (lookup, claim) get a new default. The stored role values need a registry-owned database migration, because
+     the database currently rejects the new values. Tests run each role-bearing operation with each name, including a
+     legacy-name holder confirming, transferring and cancelling a rotation by the new name, and any downstream writer
+     that validates fences.
+   - 1b, AEC side (an AEC PR): the hooks, rule files and blurb templates this repo ships accept and document both
+     names, with a behaviour test per hook match, and one line in the rule file says which name is canonical. Local
+     helper scripts outside this repo follow 1a and are tracked in the coordination tracker.
+
+   Owner: registry owner for 1a, AEC maintainers for 1b.
 2. **Thread titles and registry data move to the new names, as two separate pieces of work.**
    - Thread-title sweep: the program manager renames the remaining titles (titles already renamed stay), with its own
      date of 2026-12-28 18:00Z. A title is renamed only after its registry role resolves under both names (step 1),
-     so the sweep date depends on step 1 merging by 2026-12-28 12:00Z.
+     so the sweep date depends on step 1a being deployed to production, not only on an AEC PR merging.
    - Registry data: each holder moves its own registration at its next quiet point, earliest 2026-12-29.
 
    Owner: program manager for the sweep, each holder for its registry data; AEC cop sequences.
 3. **Stubs removed** once a grep across the organisation's repos finds no reference to the old file names. Owner: AEC cop.
 4. **Legacy names retired from the registry API, hooks and helpers** only when both hold: (a) a caller inventory
-   (every role-bearing registry operation, by role value, over the last 7 days) shows no caller still sending a legacy value,
+   (every role-bearing registry operation, by role value, over the last 7 days, counting calls that omit the role and
+   take the legacy default, and downstream fence validators) shows no caller still depending on a legacy value,
    and (b) 7 days with no message signed with a legacy role name on the coordination log. Message wording alone does
    not prove callers migrated. Owner: AEC cop; the measurement owner counts.
 
 ## Dates (date rule)
 
-Step 1:
-- Effort: about 3 hours (registry resolution, helper edits, per-entry-point tests, rule-file line).
-- Wait: review about 2 hours after the push; no other wait, because the coordinators helper lives in this repo's
-  tooling directory and ships in the same PR.
-- What blocks an earlier date: the review round and the queue of earlier AEC PRs ahead of it; effort plus review is
-  about 5 hours.
-- Committed date 2026-12-28 12:00Z; earliest about 2026-12-28 06:00Z if review is immediate and no earlier PR holds
-  the queue.
+Step 1b (AEC PR): effort about 2 hours (hooks, rule-file line, per-hook tests); wait: review about 2 hours after the
+push; blocked earlier only by the queue of AEC PRs ahead of it. Committed date 2026-12-28 12:00Z; earliest about
+2026-12-28 06:00Z if review is immediate and no earlier PR holds the queue.
 
-Step 2, title sweep: effort about 1 hour for the program manager; wait is only step 1 merging; earliest
-2026-12-28 18:00Z if step 1 merges by 12:00Z. Step 2, registry data: effort about 15 minutes per holder; wait is each
-holder's next quiet point; blocked by step 1 merging; earliest 2026-12-29.
+Step 1a (registry): effort, review, migration and deploy wait belong to the registry owner, who sets the date in the
+coordination tracker; it is not estimated here. Every later date in this plan is conditional on 1a being live in
+production, and is restated when that date is set.
+
+Step 2, title sweep: effort about 1 hour for the program manager; wait is step 1a live; earliest 2026-12-28 18:00Z if
+1a is live by 12:00Z. Step 2, registry data: effort about 15 minutes per holder; wait is each holder's next quiet point
+and 1a being live; earliest 2026-12-29.
 
 Step 3: effort about 1 hour (grep across the organisation's repos, delete the stubs, one review round of about 2 hours);
 blocked by step 2; earliest 2026-12-30. Step 4: effort about 2 hours (remove legacy names, tests, one review round of
 about 2 hours); the wait is the 7-day observation window, so it cannot be earlier than 7 days after the last legacy
-use, and no earlier than 2027-01-05 if step 2 completes 2026-12-29.
+use. 2027-01-05 is only a lower bound if step 2 completes 2026-12-29; the retirement date is set from the actual last
+legacy use plus review time.
 
 ## Affected surfaces
 
