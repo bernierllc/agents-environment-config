@@ -41,10 +41,14 @@ rename step had no plan, no owner and no date.
      date of 2026-12-28 18:00Z. The sweep starts only after dual-name support is verified in 1a (deployed to
      production), in 1b (the AEC release), and in every external script and scheduled task that matches titles; that
      verification is recorded in the coordination tracker. Local scripts and their rollout are tracked there, not here.
-   - Registry data: the registry owner moves registrations (see 1a, which preserves tenure, history, lease gaps and
-     fences), at each holder's next quiet point, earliest 2026-12-29.
+     The AEC-side check includes active copies of this repo's own title-based commands and skills (for example the
+     review and merge-handoff commands that tell an author which thread title to look for): every checkout in use must
+     carry the 1b release before any title is renamed. The sweep date is conditional on that check.
+   - Registry data: moved only by the registry owner as part of its 1a rollout (preserving tenure, history, lease gaps
+     and fences), at each holder's next quiet point, earliest 2026-12-29. Holders do not move their own registrations;
+     AEC records this move as a dependency.
 
-   Owner: program manager for the sweep, each holder for its registry data; AEC cop sequences.
+   Owner: program manager for the sweep, registry owner for the registry data; AEC cop sequences.
 3. **Stubs removed** once a grep across the organisation's repos finds no reference to the old file names. Owner: AEC cop.
 4. **Legacy names retired from the registry API, hooks and helpers** only when both hold: (a) a caller inventory
    (every role-bearing registry operation, by role value, over the last 7 days, counting calls that omit the role and

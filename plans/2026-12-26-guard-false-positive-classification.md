@@ -76,8 +76,8 @@ R0. **Measure before assigning source changes, per guard.** Two corpora, two gua
 R1. **Classify by the command actually run.** Depends on the claude-skills shared-reader (parser split) plan, which owns the
     parser migration and its parity table; this plan does not build a second parser. That plan covers destructive-guard
     only today. Migrating gh-api-write-guard is assigned to the claude-skills maintainers as a step of this plan's R1
-    slice. railway-backup-guard has no source in the pinned claude-skills tree: its canonical source and owner are named
-    first (Platform Ops owns the installed copy; the source owner is confirmed in the R4/R5 ASK to the Program Manager),
+    slice. railway-backup-guard source is now in claude-skills (1.2.1, merge `93c8ac2`, owner: claude-skills maintainers),
+    so no owner confirmation is pending; this slice adopts that release (Platform Ops owns the installed copy),
     and R4/R5 starts only after that. Judge each simple command that will
     execute. A quoted argument, heredoc or file path is data only where the parser proves it is never executed (a heredoc
     fed to an interpreter, or an argument an unresolved variable turns into a subcommand, is executable input and stays
@@ -133,10 +133,10 @@ R7. **Replay in CI, then on the real environment.** The replay feeds each comman
 1. **This plan** with root causes and requirements: 2026-12-26 23:00Z (effort about 3 h; no wait on this side).
 2. **R0 measurement and fixture file.** Kickoff 2026-12-26 23:00Z. Effort about 3 h. Wait: none on this side. Blocker for
    an earlier date: none beyond the plan review. Earliest finish 2026-12-27 02:00Z.
-3. **R4/R5 source change.** Repository: wherever the railway-backup-guard source owner names (R1); claude-skills only if
-   they confirm it there. Kickoff after the plan review is clean and the owner is named. Effort about 4.5 h including
-   the CLI auth-path check. Wait: one review loop, about 6 h, plus the owner answer. Blockers: the auth-path
-   verification (R5) and the owner answer. Earliest merge if both clear 2026-12-27 12:00Z.
+3. **R4/R5 source change.** Repository: claude-skills. The null-credential fix already shipped in 1.2.1 (`93c8ac2`),
+   so only the remaining R4/R5 work is scheduled: confirm against 1.2.1 which of it is still open. Kickoff after the
+   plan review is clean. Effort about 2 h including the CLI auth-path check. Wait: one review loop, about 6 h.
+   Blocker: the auth-path verification (R5). Earliest merge if it clears 2026-12-27 12:00Z.
 4. **R1/R3/R6 source change**, after the shared-reader plan lands the parser. Effort about 8 h. Wait (named separately):
    one review loop of about 6 h after the first push, plus the dependency wait on the shared-reader plan. Kickoff is the
    day the parser merges (call it P) and the Railway source owner is confirmed (R1). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5

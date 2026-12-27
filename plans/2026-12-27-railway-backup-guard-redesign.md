@@ -52,7 +52,9 @@ slice of `plans/2026-12-26-guard-false-positive-classification.md`.
    which `--selftest` imports) to the hooks directory; PreToolUse matcher `Bash|mcp__railway__.*`, timeout 600 seconds,
    onFailure block, as in the upstream install settings. Verify with `--selftest` from that directory, then require a
    denial that names `railway-backup-guard` on both the Bash path and the MCP path (a refusal by the provider or by
-   another guard does not count, since it would pass with the hook unwired).
+   another guard does not count, since it would pass with the hook unwired). Also confirm the live hook entry points at
+   the newly copied script path and that its reported version is 1.2.1, so an older installed copy cannot answer the
+   probes, and assert the expected policy reason in each denial so a malformed-event denial does not pass.
    Installing a hook is the user's own decision, made with the logged baseline and rollback of their choice.
 
 ## Affected surfaces
