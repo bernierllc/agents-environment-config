@@ -99,6 +99,9 @@ def read_state_readonly(paths: OrgPaths, org_id: str) -> Optional[OrgState]:
             raise TypeError("state is not a JSON object")
         if data.get("pending") is not None and not isinstance(data["pending"], dict):
             raise TypeError("pending is not an object")
+        for key in ("last_applied_at", "last_applied_config_hash"):
+            if data.get(key) is not None and not isinstance(data[key], str):
+                raise TypeError(f"{key} is not a string")
         known = {f.name for f in dataclasses.fields(OrgState)}
         return OrgState(**{k: v for k, v in data.items() if k in known})
     except (OSError, json.JSONDecodeError, TypeError, UnicodeDecodeError) as exc:

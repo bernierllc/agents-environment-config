@@ -705,7 +705,9 @@ def _stamp_applied(
     from .state import all_or_nothing, read_state, write_state
 
     stamp = now or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    orgs = discover_enrolled_orgs(paths)
+    # Only orgs that were in the apply's plan are stamped: one enrolled mid-apply was never applied.
+    orgs = [e for e in discover_enrolled_orgs(paths)
+            if applied_hashes is None or e.config.org_id in applied_hashes]
     with all_or_nothing(paths, [e.config.org_id for e in orgs]):
         for enrolled in orgs:
             org_id = enrolled.config.org_id

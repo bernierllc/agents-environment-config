@@ -396,6 +396,13 @@ def _enroll_from(paths, source, tmp_dir, allow_unsigned, signature, trust_finger
             prior.last_applied_config_hash
             if prior and prior.config_hash == hash_config_bytes(raw_bytes) else None
         ),
+        # Identical bytes keep an interrupted-apply marker: the enrollment does not finish the apply.
+        pending=(
+            prior.pending
+            if prior and prior.config_hash == hash_config_bytes(raw_bytes)
+            and (prior.pending or {}).get("kind") == "apply_failed"
+            else None
+        ),
         unsigned_warning_acknowledged_at=now if config.trust_mode == "unsigned" else None,
         key_rotation_pending=None,
         trust_dns_domain=config.trust_dns_domain if config.trust_mode == "dns_anchor" else None,
@@ -808,8 +815,14 @@ def _org_check_failures(paths: OrgPaths, repo: Optional[Path]) -> tuple[list[str
                 f"org={org_id} config_version={enrolled.config.config_version} "
                 f"applied={state.last_applied_at}"
             )
-    if repo is not None and not _repo_is_tracked(repo, find_tracked_repo):
-        failed.append(f"repo {repo.resolve()} is not tracked by aec: run `aec setup` in it")
+    if repo is not None:
+        try:
+            tracked = _repo_is_tracked(repo, find_tracked_repo)
+        except Exception as exc:  # noqa: BLE001 - a corrupt tracked-repos registry is a FAIL line, never a traceback
+            failed.append(f"tracked-repos registry unreadable ({type(exc).__name__}: {_one_line(exc)}): run `aec doctor`")
+        else:
+            if not tracked:
+                failed.append(f"repo {repo.resolve()} is not tracked by aec: run `aec setup` in it")
     return passed, failed
 
 
@@ -824,11 +837,11 @@ def check_cmd(
     passed, failed = _org_check_failures(_paths(), repo)
     if failed:
         for reason in failed:
-            typer.echo(f"aec-org-check: FAIL {reason}")
+            typer.echo(f"aec-org-check: FAIL {_one_line(reason)}")
         raise typer.Exit(code=EXIT_PENDING)
     where = f" repo={repo.resolve()} tracked=yes" if repo is not None else ""
     for line in passed:
-        typer.echo(f"aec-org-check: PASS {line}{where}")
+        typer.echo(_one_line(f"aec-org-check: PASS {line}{where}"))
 
 
 @app.command("show")

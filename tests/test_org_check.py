@@ -218,3 +218,33 @@ def test_repo_and_linked_worktree_pass(home):
         res = _check("--repo", str(target))
         assert res.exit_code == 0, res.output
         assert "tracked=yes" in res.stdout
+
+
+def test_non_string_applied_timestamp_is_a_fail(home):
+    _write_state(_enroll(home), last_applied_at=True)
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert "PASS" not in res.stdout
+    assert len(res.stdout.strip().splitlines()) == 1
+
+
+def test_config_version_with_newline_stays_one_line(home):
+    paths = _enroll(home)
+    cfg = paths.config_for(ORG)
+    cfg.write_text(cfg.read_text(encoding="utf-8").replace('"1.0.0"', '"1.0.0\\nrelease"', 1), encoding="utf-8")
+    _write_state(paths)
+    res = _check()
+    assert len(res.stdout.strip().splitlines()) == 1, res.output
+
+
+def test_corrupt_tracked_repos_registry_is_one_fail_line(home):
+    _write_state(_enroll(home))
+    registry = home / ".agents-environment-config" / "tracked-repos.json"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text('{"repos": null}', encoding="utf-8")
+    target = home / "somewhere"
+    target.mkdir()
+    res = _check("--repo", str(target))
+    assert res.exit_code == EXIT_PENDING
+    assert "Traceback" not in res.output
+    assert len(res.stdout.strip().splitlines()) == 1
