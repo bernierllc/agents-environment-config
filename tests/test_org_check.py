@@ -306,23 +306,38 @@ def test_corrupt_state_values_are_a_fail_not_a_pass(home, over):
     assert "PASS" not in res.stdout
 
 
-def test_stamp_never_records_the_hash_only_settle_does(home):
+def test_stamp_clears_the_hash_and_only_the_owning_settle_restores_it(home):
     from aec.lib.org_config.apply import _stamp_applied
     from aec.lib.org_config.state import read_state, settle_pending
 
     paths = _enroll(home)
     enrolled = discover_enrolled_orgs(paths)[0]
-    _write_state(paths, last_applied_config_hash="old", pending={"kind": "verify_failed", "reason": "x"})
-    _stamp_applied(paths, None, (), {ORG: enrolled.content_hash}, "id1")
-    st = read_state(paths, ORG)
-    assert st.last_applied_config_hash == "old" and st.pending["kind"] == "verify_failed"
-    # a failed apply under a foreign marker records nothing
-    assert settle_pending(paths, ORG, "id1", {"kind": "apply_failed"}, applied_hash=None) is False
-    assert read_state(paths, ORG).last_applied_config_hash == "old"
-    # a successful one records the hash and leaves the foreign marker in place
-    assert settle_pending(paths, ORG, "id1", None, applied_hash=enrolled.content_hash) is True
-    st = read_state(paths, ORG)
-    assert st.last_applied_config_hash == enrolled.content_hash and st.pending["kind"] == "verify_failed"
+    h = enrolled.content_hash
+    _write_state(paths)  # previously applied: hash matches
+    _stamp_applied(paths, None, (), {ORG: h}, "id1")
+    assert read_state(paths, ORG).last_applied_config_hash is None
+    assert _check().exit_code == EXIT_PENDING  # in progress is never a PASS
+    # a later apply took the marker: the earlier one certifies nothing
+    assert settle_pending(paths, ORG, "stale", None, applied_hash=h) is False
+    assert read_state(paths, ORG).last_applied_config_hash is None
+    # a failed apply records no hash
+    assert settle_pending(paths, ORG, "id1", {"kind": "apply_failed", "reason": "r", "items": []}, applied_hash=h)
+    assert read_state(paths, ORG).last_applied_config_hash is None
+    _stamp_applied(paths, None, (), {ORG: h}, "id2")
+    assert settle_pending(paths, ORG, "id2", None, applied_hash=h) is True
+    assert read_state(paths, ORG).last_applied_config_hash == h and _check().exit_code == 0
+
+
+def test_blank_hash_is_repaired_by_the_next_apply_settle(home):
+    from aec.lib.org_config.apply import _stamp_applied
+    from aec.lib.org_config.state import read_state, settle_pending
+
+    paths = _enroll(home)
+    h = discover_enrolled_orgs(paths)[0].content_hash
+    _write_state(paths, last_applied_config_hash=" ")
+    _stamp_applied(paths, None, (), {ORG: h}, "id1")
+    assert settle_pending(paths, ORG, "id1", None, applied_hash=h) is True
+    assert read_state(paths, ORG).last_applied_config_hash == h
 
 
 def test_malformed_applied_timestamp_is_a_fail(home):

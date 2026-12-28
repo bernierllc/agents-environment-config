@@ -145,18 +145,14 @@ def settle_pending(
     with open(lock_path, "w") as lock_fp:
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
         try:
-            current = read_state_readonly(paths, org_id)
-            if current is None:
+            current = read_state(paths, org_id)  # lenient: a repairable value must not block settling
+            if current is None or (current.pending or {}).get("apply_id") != apply_id:
                 return False
-            owned = (current.pending or {}).get("apply_id") == apply_id
-            # A success records the applied hash even under another marker (it stays): that
-            # marker is not this apply's, and the apply did finish every step.
-            if not owned and not applied_hash:
-                return False
+            # The hash is recorded only with the marker this apply owns and only on success; the
+            # stamp cleared it, so an apply that failed or lost its marker certifies nothing.
             new = dataclasses.replace(
-                current,
-                pending=pending if owned else current.pending,
-                last_applied_config_hash=applied_hash or current.last_applied_config_hash,
+                current, pending=pending,
+                last_applied_config_hash=applied_hash if pending is None and applied_hash else current.last_applied_config_hash,
             )
             tmp_path.write_text(json.dumps(dataclasses.asdict(new), indent=2, sort_keys=True), encoding="utf-8")
             os.replace(tmp_path, state_path)

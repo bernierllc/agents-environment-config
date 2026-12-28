@@ -732,8 +732,10 @@ def _stamp_applied(
                         "items": [],
                         "apply_id": apply_id,
                     }
-                # The config hash is not stamped here: only ``_settle_apply_marker`` records it, once
-                # every post-commit step succeeded, so a failed or interrupted apply never looks applied.
+                # The stamp clears the config hash: only ``_settle_apply_marker`` records it again, once
+                # every post-commit step succeeded and the marker is still this apply's, so a failed,
+                # interrupted or superseded apply never looks applied.
                 write_state(paths, dataclasses.replace(
                     st, last_applied_at=stamp, source_commits=commits, pending=pending,
+                    last_applied_config_hash=None,
                 ))
