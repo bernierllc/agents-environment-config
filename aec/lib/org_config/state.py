@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .. import file_lock
+from ..atomic_write import atomic_write_text
 from .errors import OrgConfigError
 from .paths import OrgPaths
 
@@ -141,7 +142,6 @@ def update_state(paths: OrgPaths, org_id: str, mutate) -> Optional[OrgState]:
     state on disk afterwards, or None when the org has no state."""
     state_path = paths.state_for(org_id)
     lock_path = paths.state_lock_for(org_id)
-    tmp_path = state_path.with_name(f"{state_path.name}.tmp.{os.getpid()}")
     with open(lock_path, "w") as lock_fp:
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
         try:
@@ -151,8 +151,7 @@ def update_state(paths: OrgPaths, org_id: str, mutate) -> Optional[OrgState]:
             new = mutate(current)
             if new is None:
                 return current
-            tmp_path.write_text(json.dumps(dataclasses.asdict(new), indent=2, sort_keys=True), encoding="utf-8")
-            os.replace(tmp_path, state_path)
+            atomic_write_text(state_path, json.dumps(dataclasses.asdict(new), indent=2, sort_keys=True))
             return new
         finally:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
@@ -229,6 +228,27 @@ def org_operation(paths: OrgPaths):
         else:
             del _held_ops[op]
             file_lock.release(fp)
+
+
+@contextmanager
+def org_operation_shared(paths: OrgPaths):
+    """Read-only counterpart of ``org_operation`` for ``aec org check``: writes no file.
+
+    No lock file means no operation has ever run, so nothing can hold it. An existing one is
+    opened read-only and share-locked without blocking; an exclusive holder raises ``OrgBusyError``."""
+    op = paths.orgs_dir / ".org-operation.lock"
+    if fcntl is None or op in _held_ops or not op.exists():
+        yield
+        return
+    fd = os.open(op, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise OrgBusyError("another aec process is working on the enrolled orgs; try again in a moment") from exc
+        yield
+    finally:
+        os.close(fd)
 
 
 # --- All-or-nothing changes to org files ----------------------------------

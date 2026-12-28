@@ -131,7 +131,7 @@ def _snapshot(home: Path):
     return sorted(
         (p.relative_to(home).as_posix(), p.stat().st_mtime_ns)
         for p in home.rglob("*")
-        if p.is_file() and not p.name.endswith(".org-operation.lock")  # an empty lock file holds no state
+        if p.is_file()
     )
 
 
@@ -523,12 +523,16 @@ def test_refresh_reports_a_rotation_blocked_apply_as_skipped(home, monkeypatch):
     assert update_cmd._refresh_org_configs() is True
 
 
-def test_check_fails_when_the_org_lock_cannot_be_created(home):
+def test_check_creates_no_lock_file_and_works_on_a_read_only_org_dir(home):
     paths = _enroll(home)
     _write_state(paths)
-    paths.orgs_dir.chmod(0o500)  # read-only: the lock file cannot be created
+    op = paths.orgs_dir / ".org-operation.lock"
+    op.unlink(missing_ok=True)
+    before = _snapshot(home)
+    paths.orgs_dir.chmod(0o500)  # read-only: a writer could not create the lock file
     try:
         res = runner.invoke(app, ["org", "check"])
     finally:
         paths.orgs_dir.chmod(0o700)
-    assert res.exit_code == EXIT_PENDING and "FAIL" in res.output and "PASS" not in res.output
+    assert "FAIL" not in res.output and not op.exists()
+    assert _snapshot(home) == before

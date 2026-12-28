@@ -73,3 +73,10 @@ Open items (pre-existing AEC behavior outside `org check`; owner AEC, due 2027-0
 1. The startup gate (`aec/cli.py`) can persist a legacy DNS migration, and `read_state()` can run rollback recovery, from callers that do not hold the org-operation lock (`org list`, `org status`, the pending scan after `update`).
 2. `org resolve --list` can prune a resolution against config a dry-run apply has staged and will roll back.
 3. "Everything is up to date" text can still print when a refresh was skipped.
+
+### Round 17 (check writes no file)
+
+- `aec org check` now uses `org_operation_shared`: it creates no lock file (no file means no operation ever ran), and otherwise share-locks the existing one read-only without blocking. An exclusive holder still makes check FAIL. The test no longer excludes the lock file from its no-write snapshot, and a read-only org directory is covered.
+- State updates use the shared `atomic_write_text`, which removes its temp file on failure.
+- Known and accepted: `org apply --enroll` and `install --org-config` hold the org lock across the consent prompt, so a concurrent check or update skips while a person answers it. Owner AEC, due 2027-01-15 (split consent from apply).
+- Known and open: a refresh blocked by a rotation reports skipped once; a later update that fetches the same bytes says up to date while the promoted policy is unapplied. Same owner and date.

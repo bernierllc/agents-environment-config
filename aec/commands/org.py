@@ -38,7 +38,7 @@ from ..lib.org_config.reconcile import open_conflicts
 from ..lib.org_config.resolutions import Resolution, save_resolution
 from ..lib.org_config.rotation import rotation_status
 from ..lib.org_config.schema import ITEM_TYPES
-from ..lib.org_config.state import OrgBusyError, OrgState, StateSnapshot, org_operation, read_state, update_pending, write_state
+from ..lib.org_config.state import OrgBusyError, OrgState, StateSnapshot, org_operation, org_operation_shared, read_state, update_pending, write_state
 from ..lib.org_config.trust import UnsignedConsent, UnsignedConsentDeclined, verify_trust
 from ..lib.org_config.validator import validate_org_config
 
@@ -806,7 +806,7 @@ def _org_check_failures(paths: OrgPaths, repo: Optional[Path]) -> tuple[list[str
     Holds the org operation locks while it reads, so it never mixes the files of two
     versions; if an apply or refresh is running it FAILs (fail-safe) instead of guessing."""
     try:
-        with org_operation(paths):
+        with org_operation_shared(paths):
             return _org_check_failures_locked(paths, repo)
     except OrgBusyError as exc:
         return [], [f"{_one_line(exc)}: rerun `aec org check` once it finishes"]
