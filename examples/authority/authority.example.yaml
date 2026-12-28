@@ -1,5 +1,7 @@
 # Example authority policy for `aec authority`. Replace with your own rules.
 # Keys are action.target.env; each segment is lowercase [a-z0-9-] or '*'.
+# Actors are free-form role names. project_manager is canonical; traffic_cop is the
+# legacy name and stays listed until every caller sends the new one.
 # Levels: human (the human owner decides) | agent | agent+notify | veto-window:<hours>
 "*.*.*":
   level: human
@@ -10,14 +12,14 @@ merge.main.*:
   level: agent
   owner: policy-maintainer
   source: "Team handbook > Merging: the merge bot merges into main after review and CI."
-  actors: [traffic_cop]
+  actors: [project_manager, traffic_cop]
   requires: [adversarial_review, review_gate_green, ci_green, head_matches]
 
 merge.staging.*:
   level: agent
   owner: policy-maintainer
   source: "Team handbook > Merging: the merge bot merges into staging after review and CI."
-  actors: [traffic_cop]
+  actors: [project_manager, traffic_cop]
   requires: [adversarial_review, review_gate_green, ci_green, head_matches]
 
 push.feature.*:
