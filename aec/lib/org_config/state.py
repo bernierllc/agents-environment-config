@@ -244,7 +244,7 @@ def org_operation_shared(paths: OrgPaths):
         yield
         # An operation that started during the read creates the lock file; the read is then not a snapshot.
         if op.exists():
-            raise OrgBusyError("another aec process is working on the enrolled orgs; try again in a moment")
+            raise OrgBusyError("an aec operation started while this check was reading; run the check again")
         return
     fd = os.open(op, os.O_RDONLY)
     try:
