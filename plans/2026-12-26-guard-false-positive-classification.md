@@ -21,7 +21,7 @@ around the guard. 102 of the 212 gh-api-write-guard blocks contain no `gh api` c
 
 ## Cases logged so far
 
-The guard keeps no block log (`destructive-guard.py` writes only production-approval rows to `.otto/activity.jsonl`), so
+The guard keeps no block log, so
 these come from agent reports and transcripts. "Reproduced" means a replay of the text through the hook; none has been
 run yet by this plan.
 
@@ -76,8 +76,8 @@ R0. **Measure before assigning source changes, per guard.** Two corpora, two gua
 R1. **Classify by the command actually run.** Depends on the claude-skills shared-reader (parser split) plan, which owns the
     parser migration and its parity table; this plan does not build a second parser. That plan covers destructive-guard
     only today. Migrating gh-api-write-guard is assigned to the claude-skills maintainers as a step of this plan's R1
-    slice. railway-backup-guard has no source in the pinned claude-skills tree: its canonical source and owner are named
-    first (Platform Ops owns the installed copy; the source owner is confirmed in the R4/R5 ASK to the Program Manager),
+    slice. railway-backup-guard source is now in claude-skills (1.2.1, merge `93c8ac2`, owner: claude-skills maintainers),
+    so no owner confirmation is pending; this slice adopts that release (Platform Ops owns the installed copy),
     and R4/R5 starts only after that. Judge each simple command that will
     execute. A quoted argument, heredoc or file path is data only where the parser proves it is never executed (a heredoc
     fed to an interpreter, or an argument an unresolved variable turns into a subcommand, is executable input and stays
@@ -91,7 +91,7 @@ R2. **Never widen a destructive set.** No new command class, no wildcard. Eviden
     applies the same reviewed list to the upstream parity test, so the two tests never disagree.
     A rule-by-rule parity run against the pinned baseline shows no rule newly allows anything outside that list; unknown
     behaviour stays blocked. (b) A fixture file holds the 213 and the 575 as must-pass-allow or must-block with the correct verdict
-    beside each (hand-classified; the EEA sample is the seed), and the test fails if a true positive is allowed.
+    beside each (hand-classified; seeded from a sanitized corpus of reported blocks that this plan's first slice commits under the test fixtures, with credentials and paths replaced by placeholders; sanitization keeps the command structure and every value the verdict depends on, and a case that cannot keep them is marked unreplayable and left out of the parity counts), and the test fails if a true positive is allowed.
 R3. **Log every block, safely.** Each block appends one row to a generic, guard-owned log location chosen by the guard skill
     (a per-user state directory, overridable by an environment variable; never a project-tracked path and not `.otto/`).
     Fields are an allowlist: timestamp, guard, a fixed rule identifier, command class, and the event kind. The matched
@@ -107,14 +107,14 @@ R4. **A guard's own failure is not a policy block.** If a lookup, a file read or
     (fail closed) but says which rule, which lookup, and what to do, never a raw exception text. Test: None, empty,
     non-string and expired values for every field read.
 R5. **railway-backup-guard**: a null or missing credential is a credential-state failure, reported as an Unreadable error
-    that names the rule and says "run railway whoami", never a raw TypeError. Which field holds the login is not settled:
-    one machine's config shows `user.accessToken` null with `user.token` set, while the CLI source for v5.91.2 is reported
-    to save OAuth credentials in `accessToken` and clear the legacy `token`. Before prescribing a field, record the CLI
-    version, read the CLI's config source and the CLI API docs, and verify the intended path; consider the CLI's own
-    authenticated `railway api` command instead of reading the file. One field or one path, no fallback chain. Policy
+    that names the rule and says "run railway whoami", never a raw TypeError. Version 1.2.1 already delegates
+    authentication to the CLI's own `railway api` command, so the guard does not choose a credential field and this
+    plan does not reopen that choice. The remaining work is to confirm against 1.2.1 that the error path above is the one
+    taken when the CLI reports no login, and to add the test cases below. One path, no fallback chain. Policy
     cases keep the guard's existing self-test unchanged: a stateless service delete is allowed; a stateful delete is
-    allowed only with a verified backup and blocked without one. Both backup outcomes get a case, plus None, empty,
-    non-string and expired credential values. The live check feeds a synthetic delete event for a known stateless target
+    allowed only with a verified backup and blocked without one. Both backup outcomes get a case, plus the CLI's
+    authentication failures (no login, expired login), injected as the failure `railway api` actually returns, each
+    asserting the Unreadable verdict and the `railway whoami` guidance; no test invents a credential field. The live check feeds a synthetic delete event for a known stateless target
     directly to the installed hook, through its real credential and backup-read path, and reads the hook's decision; the
     delete is never dispatched. The Railway MCP `list-service-backups` and `describe-service` tools are used only to
     confirm the target is stateless beforehand. No token value is ever printed. Keep the crude `railway` plus `delete` Bash rule
@@ -133,15 +133,15 @@ R7. **Replay in CI, then on the real environment.** The replay feeds each comman
 1. **This plan** with root causes and requirements: 2026-12-26 23:00Z (effort about 3 h; no wait on this side).
 2. **R0 measurement and fixture file.** Kickoff 2026-12-26 23:00Z. Effort about 3 h. Wait: none on this side. Blocker for
    an earlier date: none beyond the plan review. Earliest finish 2026-12-27 02:00Z.
-3. **R4/R5 source change.** Repository: wherever the railway-backup-guard source owner names (R1); claude-skills only if
-   they confirm it there. Kickoff after the plan review is clean and the owner is named. Effort about 4.5 h including
-   the CLI auth-path check. Wait: one review loop, about 6 h, plus the owner answer. Blockers: the auth-path
-   verification (R5) and the owner answer. Earliest merge if both clear 2026-12-27 12:00Z.
+3. **R4/R5 source change.** Repository: claude-skills. The null-credential fix already shipped in 1.2.1 (`93c8ac2`),
+   so only the remaining R4/R5 work is scheduled: confirm against 1.2.1 which of it is still open. Kickoff after the
+   plan review is clean. Effort about 2 h including the CLI auth-path check. Wait: one review loop, about 6 h.
+   Blocker: the auth-path verification (R5). Earliest merge if it clears 2026-12-27 12:00Z.
 4. **R1/R3/R6 source change**, after the shared-reader plan lands the parser. Effort about 8 h. Wait (named separately):
    one review loop of about 6 h after the first push, plus the dependency wait on the shared-reader plan. Kickoff is the
-   day the parser merges (call it P) and the Railway source owner is confirmed (R1). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5
-   working days. Blocker for an earlier date: the parser merge. Earliest date if that is removed: kickoff the same day.
-   The owner confirms P in the answer to the dependency question on the ACK log. Railway-guard parser adoption belongs
+   day steps 2 and 3 of the claude-skills plan `plans/2026-12-03-destructive-guard-parser-split-threat-model.md` (step 3 owns the parity table R2 needs; the parser PR into the guard skill source, merged on its default branch; this plan's R2 consumes it) merges (call it P); the Railway source owner is already settled (R1). Conditional earliest finish: P plus 8 h effort plus 6 h review, so about P plus 1.5
+   working days. Blocker for an earlier date: the parser and parity-table merges. Earliest date if that is removed: kickoff the same day.
+   The verified merges of both the parser and the parity table (checked in git by the assignee) are the kickoff trigger; no reply is awaited. Railway-guard parser adoption belongs
    to the same owner as R4/R5. The shared reader leaves variable expansion unresolved and its bindings do not cover a
    loop variable in command position (case A); that case stays blocked until the reader's owner proves support, and the
    fixture marks it must-block with that reason.
