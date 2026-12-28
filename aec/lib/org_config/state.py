@@ -60,6 +60,10 @@ class OrgState:
     # {custom_source_id: commit} last approved and applied, so a source pinned
     # only by ref stays put until a refresh's review approves where it moved.
     source_commits: Optional[dict] = None
+    # Hash of the enrolled config file the last apply stamped. ``config_hash`` moves at
+    # enroll and refresh; this moves only at apply, so the two differing means the
+    # enrolled config has not been applied. None on state written by an older AEC.
+    last_applied_config_hash: Optional[str] = None
 
 
 class OrgStateCorruptError(OrgConfigError):
@@ -80,6 +84,23 @@ def read_state(paths: OrgPaths, org_id: str) -> Optional[OrgState]:
     # Ignore keys a newer AEC wrote, so an older AEC can still read the file.
     known = {f.name for f in dataclasses.fields(OrgState)}
     return OrgState(**{k: v for k, v in data.items() if k in known})
+
+
+def read_state_readonly(paths: OrgPaths, org_id: str) -> Optional[OrgState]:
+    """Like ``read_state`` but writes nothing: it does not roll back interrupted
+    snapshots. For read-only checks. A file that is not a JSON object with the
+    required fields raises ``OrgStateCorruptError``."""
+    state_path = paths.state_for(org_id)
+    if not state_path.exists():
+        return None
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TypeError("state is not a JSON object")
+        known = {f.name for f in dataclasses.fields(OrgState)}
+        return OrgState(**{k: v for k, v in data.items() if k in known})
+    except (json.JSONDecodeError, TypeError, UnicodeDecodeError) as exc:
+        raise OrgStateCorruptError(f"corrupt state file at {state_path}: {exc}") from exc
 
 
 def write_state(paths: OrgPaths, state: OrgState) -> None:

@@ -716,4 +716,5 @@ def _stamp_applied(paths, now: Optional[str], synced: list[SyncedSource] = ()) -
                     }
                 write_state(paths, dataclasses.replace(
                     st, last_applied_at=stamp, source_commits=commits, pending=pending,
+                    last_applied_config_hash=enrolled.content_hash,
                 ))

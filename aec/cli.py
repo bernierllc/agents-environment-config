@@ -122,7 +122,10 @@ def _cli_callback(
     if debug:
         from .lib.debug import enable_debug
         enable_debug()
-    if ctx.invoked_subcommand == "authority":
+    if ctx.invoked_subcommand == "authority" or (
+        ctx.invoked_subcommand == "org" and ctx.args[:1] == ["check"]
+    ):
+        # `aec org check` is read-only: no migrations, org gate output or update check before it.
         # Guards call `aec authority check` and parse its stdout: it must never prompt,
         # print org warnings, or register the exit-time update check (a network call).
         return

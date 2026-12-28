@@ -747,30 +747,45 @@ def status_cmd(
         _print_status_for(paths, enrolled)
 
 
+def _one_line(text: object) -> str:
+    return " ".join(str(text).split())
+
+
 def _org_check_failures(paths: OrgPaths, repo: Optional[Path]) -> tuple[list[str], list[str]]:
-    """Return (pass lines, failure reasons) for ``aec org check``."""
+    """Return (pass lines, failure reasons) for ``aec org check``. Writes nothing."""
+    from ..lib.org_config.state import read_state_readonly
+    from ..lib.scope import find_tracked_repo
+
     passed: list[str] = []
     failed: list[str] = []
-    orgs = discover_enrolled_orgs(paths)
-    if not orgs:
-        failed.append("no org enrolled: run `aec org enroll <source>`")
+    try:
+        orgs = discover_enrolled_orgs(paths)
+    except Exception as exc:  # noqa: BLE001 - a check reports any unreadable enrollment as a FAIL line, never a traceback
+        orgs = []
+        failed.append(f"enrolled org config unreadable ({type(exc).__name__}: {_one_line(exc)}): run `aec org list`")
+    else:
+        if not orgs:
+            failed.append("no org enrolled: run `aec org enroll <source>`")
     for enrolled in orgs:
         org_id = enrolled.config.org_id
-        state = read_state(paths, org_id)
-        if state is None or not state.last_applied_at:
-            failed.append(f"org '{org_id}' never applied: run `aec org apply`")
-        elif state.pending:
+        try:
+            state = read_state_readonly(paths, org_id)
+        except OrgConfigError as exc:
+            failed.append(f"org '{org_id}' state unreadable ({_one_line(exc)}): run `aec org enroll --replace {org_id} <source>`")
+            continue
+        if state is not None and state.pending:
             failed.append(pending_fix(state))
+        elif state is None or not state.last_applied_at:
+            failed.append(f"org '{org_id}' never applied: run `aec org apply`")
+        elif state.last_applied_config_hash != enrolled.content_hash:
+            failed.append(f"org '{org_id}' config_version {enrolled.config.config_version} is enrolled but not applied: run `aec org apply`")
         else:
             passed.append(
                 f"org={org_id} config_version={enrolled.config.config_version} "
                 f"applied={state.last_applied_at}"
             )
-    if repo is not None:
-        from ..lib.scope import _load_tracked_paths
-
-        if repo.resolve() not in _load_tracked_paths():
-            failed.append(f"repo {repo.resolve()} is not tracked by aec: run `aec setup` in it")
+    if repo is not None and find_tracked_repo(repo) is None:
+        failed.append(f"repo {repo.resolve()} is not tracked by aec: run `aec setup` in it")
     return passed, failed
 
 

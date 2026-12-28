@@ -107,6 +107,12 @@ Use a scratch git repo you can push to, holding `org/my-org.yaml` (unsigned).
 4. `aec org apply --dry-run`: nothing changes and the review stays staged. `aec org apply --yes`: the new version is enrolled and the pending is cleared.
 5. Push another change, `aec update`, then `aec org apply --decline <first 7 of commit>`: the pending is cleared and the old version kept.
 
+### `aec org check`
+1. Right after enroll (before apply), `aec org check` prints `aec-org-check: FAIL ... run aec org apply` and exits 14. After `aec org apply --yes` it prints `aec-org-check: PASS org=my-org ...` and exits 0.
+2. Re-enroll a changed config with `--replace`: the check fails again until the next apply.
+3. `aec org check --repo <path>` fails for an untracked repo and passes for a tracked one, including a linked worktree of it.
+4. A corrupt `~/.aec/orgs/my-org.state.json` or malformed org YAML gives one `FAIL` line, not a traceback. The check changes no file.
+
 ### Trust change
 1. Change `trust.mode` upstream to a signed mode and push. `aec update` reports `trust_change` and exits 14.
 2. `aec org apply --decline 0000000` and `aec org trust-rotate my-org` both refuse (exit 10).

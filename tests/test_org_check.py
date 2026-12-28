@@ -1,77 +1,173 @@
-"""`aec org check`: read-only PASS/FAIL over enrolled orgs and, optionally, one repo."""
+"""`aec org check`: read-only PASS/FAIL over enrolled orgs and, optionally, one repo.
 
-from types import SimpleNamespace
+Runs the real CLI against real files under a temporary HOME: org YAML, state JSON
+and a local git worktree. Nothing is mocked.
+"""
+
+import dataclasses
+import json
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from aec.commands import org as org_cmd
+from aec.cli import app
+from aec.commands.org import EXIT_PENDING
+from aec.lib.org_config.discovery import discover_enrolled_orgs
+from aec.lib.org_config.paths import OrgPaths
+from aec.lib.org_config.state import OrgState
+from aec.lib.tracked_repos import add_tracked_repo
 
 runner = CliRunner()
-
-
-def _enrolled(org_id="my-org", version="1.0.0"):
-    return SimpleNamespace(config=SimpleNamespace(org_id=org_id, config_version=version))
-
-
-def _state(applied="2026-01-01T00:00:00Z", pending=None, org_id="my-org"):
-    return SimpleNamespace(
-        org_id=org_id, last_applied_at=applied, pending=pending
-    )
+FIXTURE = Path(__file__).parent / "lib" / "org_config" / "fixtures" / "valid-minimal.yaml"
+ORG = "minimal"
 
 
 @pytest.fixture
-def wire(monkeypatch):
-    def _wire(orgs, states, tracked=()):
-        monkeypatch.setattr(org_cmd, "_paths", lambda: object())
-        monkeypatch.setattr(org_cmd, "discover_enrolled_orgs", lambda p: orgs)
-        monkeypatch.setattr(org_cmd, "read_state", lambda p, oid: states.get(oid))
-        monkeypatch.setattr("aec.lib.scope._load_tracked_paths", lambda: set(tracked))
-
-    return _wire
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    return tmp_path
 
 
-def test_pass_prints_one_line_per_org(wire):
-    wire([_enrolled()], {"my-org": _state()})
-    res = runner.invoke(org_cmd.app, ["check"])
-    assert res.exit_code == 0
-    assert res.stdout.strip() == (
-        "aec-org-check: PASS org=my-org config_version=1.0.0 applied=2026-01-01T00:00:00Z"
+def _enroll(home: Path) -> OrgPaths:
+    paths = OrgPaths(home_dir=home)
+    paths.orgs_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy(FIXTURE, paths.config_for(ORG))
+    return paths
+
+
+def _write_state(paths: OrgPaths, **over) -> Path:
+    enrolled = discover_enrolled_orgs(paths)[0]
+    state = OrgState(
+        org_id=ORG,
+        config_version=enrolled.config.config_version,
+        config_hash=enrolled.content_hash,
+        trust_mode="local",
+        pubkey_fingerprint=None,
+        pubkey_source=None,
+        last_verified_at="2026-01-01T00:00:00Z",
+        last_applied_at="2026-01-01T00:00:00Z",
+        source_of_record="local",
+        unsigned_warning_acknowledged_at=None,
+        key_rotation_pending=None,
+        last_applied_config_hash=enrolled.content_hash,
     )
+    state = dataclasses.replace(state, **over)
+    path = paths.state_for(ORG)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(dataclasses.asdict(state)), encoding="utf-8")
+    return path
 
 
-def test_pending_change_fails_and_names_the_fix(wire):
-    pending = {"kind": "review", "summary": "1.0.0->1.1.0", "commit": "abcdef1234567890"}
-    wire([_enrolled()], {"my-org": _state(pending=pending)})
-    res = runner.invoke(org_cmd.app, ["check"])
-    assert res.exit_code == org_cmd.EXIT_PENDING
-    assert "aec-org-check: FAIL" in res.stdout
-    assert "aec org apply" in res.stdout
+def _check(*args):
+    return runner.invoke(app, ["org", "check", *args])
 
 
-def test_never_applied_fails(wire):
-    wire([_enrolled()], {"my-org": _state(applied=None)})
-    res = runner.invoke(org_cmd.app, ["check"])
-    assert res.exit_code == org_cmd.EXIT_PENDING
-    assert "never applied" in res.stdout
+def test_pass_prints_one_line_per_org(home):
+    _write_state(_enroll(home))
+    res = _check()
+    assert res.exit_code == 0, res.output
+    assert res.stdout.strip().startswith(f"aec-org-check: PASS org={ORG} config_version=")
 
 
-def test_no_org_enrolled_fails(wire):
-    wire([], {})
-    res = runner.invoke(org_cmd.app, ["check"])
-    assert res.exit_code == org_cmd.EXIT_PENDING
+def test_no_org_enrolled_fails(home):
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
     assert "no org enrolled" in res.stdout
 
 
-def test_repo_must_be_tracked(wire, tmp_path):
-    wire([_enrolled()], {"my-org": _state()}, tracked=())
-    res = runner.invoke(org_cmd.app, ["check", "--repo", str(tmp_path)])
-    assert res.exit_code == org_cmd.EXIT_PENDING
+def test_never_applied_fails(home):
+    _write_state(_enroll(home), last_applied_at=None, last_applied_config_hash=None)
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert "never applied" in res.stdout
+
+
+def test_pending_fix_is_reported_even_when_never_applied(home):
+    pending = {"kind": "trust_change", "summary": "key moved"}
+    _write_state(_enroll(home), last_applied_at=None, pending=pending)
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert "never applied" not in res.stdout
+    assert "aec-org-check: FAIL" in res.stdout
+
+
+def test_reenrolled_config_not_yet_applied_fails(home):
+    _write_state(_enroll(home), last_applied_config_hash="sha256:" + "0" * 64)
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert "not applied" in res.stdout
+
+
+def test_state_from_older_aec_without_hash_fails(home):
+    _write_state(_enroll(home), last_applied_config_hash=None)
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert "aec org apply" in res.stdout
+
+
+def test_corrupt_state_is_one_fail_line_not_a_traceback(home):
+    _write_state(_enroll(home)).write_text("{", encoding="utf-8")
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert res.stdout.startswith("aec-org-check: FAIL")
+    assert "Traceback" not in res.output
+    assert len(res.stdout.strip().splitlines()) == 1
+
+
+def test_malformed_enrolled_yaml_is_one_fail_line(home):
+    paths = _enroll(home)
+    paths.config_for(ORG).write_text("org_id: [unclosed\n", encoding="utf-8")
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert res.stdout.startswith("aec-org-check: FAIL")
+    assert len(res.stdout.strip().splitlines()) == 1
+
+
+def _snapshot(home: Path):
+    return sorted(
+        (p.relative_to(home).as_posix(), p.stat().st_mtime_ns) for p in home.rglob("*") if p.is_file()
+    )
+
+
+def test_check_writes_nothing_and_leaves_interrupted_snapshots(home):
+    state = _write_state(_enroll(home))
+    state.with_name(state.name + ".aec-prev").write_text("abandoned", encoding="utf-8")
+    before = _snapshot(home)
+    _check()
+    assert _snapshot(home) == before
+
+
+def _git_repo(path: Path) -> Path:
+    path.mkdir()
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    (path / ".aec.json").write_text("{}", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "-A"], check=True)
+    subprocess.run(
+        ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.com",
+         "commit", "-qm", "init"],
+        check=True,
+    )
+    return path
+
+
+def test_untracked_repo_fails(home, tmp_path_factory):
+    _write_state(_enroll(home))
+    res = _check("--repo", str(tmp_path_factory.mktemp("plain")))
+    assert res.exit_code == EXIT_PENDING
     assert "not tracked" in res.stdout
 
 
-def test_tracked_repo_passes_with_repo_in_line(wire, tmp_path):
-    wire([_enrolled()], {"my-org": _state()}, tracked=[tmp_path.resolve()])
-    res = runner.invoke(org_cmd.app, ["check", "--repo", str(tmp_path)])
-    assert res.exit_code == 0
-    assert "tracked=yes" in res.stdout
+def test_repo_and_linked_worktree_pass(home):
+    _write_state(_enroll(home))
+    repo = _git_repo(home / "repo")
+    add_tracked_repo(repo.resolve(), "0.0.0")
+    wt = home / "wt"
+    subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(wt), "-b", "topic"], check=True)
+    for target in (repo, wt):
+        res = _check("--repo", str(target))
+        assert res.exit_code == 0, res.output
+        assert "tracked=yes" in res.stdout
