@@ -248,3 +248,38 @@ def test_corrupt_tracked_repos_registry_is_one_fail_line(home):
     assert res.exit_code == EXIT_PENDING
     assert "Traceback" not in res.output
     assert len(res.stdout.strip().splitlines()) == 1
+
+
+def test_list_shaped_tracked_repos_registry_does_not_track(home):
+    _write_state(_enroll(home))
+    target = home / "somewhere"
+    target.mkdir()
+    registry = home / ".agents-environment-config" / "tracked-repos.json"
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    registry.write_text(json.dumps({"repos": [str(target.resolve())]}), encoding="utf-8")
+    res = _check("--repo", str(target))
+    assert res.exit_code == EXIT_PENDING
+    assert "tracked=yes" not in res.output
+    assert len(res.stdout.strip().splitlines()) == 1
+
+
+def test_oversized_integer_in_state_is_a_fail_and_writes_no_log(home):
+    paths = _enroll(home)
+    path = _write_state(paths)
+    path.write_text('{"last_applied_at": ' + "9" * 5000 + "}", encoding="utf-8")
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert len(res.stdout.strip().splitlines()) == 1
+    assert not list(home.rglob("aec-debug.log"))
+
+
+def test_settle_pending_only_replaces_the_marker_it_stamped(home):
+    from aec.lib.org_config.state import read_state_readonly, settle_pending
+
+    paths = _enroll(home)
+    marker = {"kind": "apply_failed", "reason": "r", "items": [], "apply_id": "second"}
+    _write_state(paths, pending=marker)
+    assert settle_pending(paths, ORG, "first", None) is False
+    assert read_state_readonly(paths, ORG).pending == marker
+    assert settle_pending(paths, ORG, "second", None) is True
+    assert read_state_readonly(paths, ORG).pending is None
