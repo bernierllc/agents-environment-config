@@ -159,6 +159,8 @@ aec org resolve --list      # any unresolved cross-org conflicts
 aec doctor                  # "Org configurations" + "Org conflicts" sections
 ```
 
+`aec org check` reports what aec recorded: the last applied config hash and any pending marker. It does not re-verify installed items, and two aec processes applying or enrolling at the same moment can leave a record it cannot see. Run `aec org apply` again if you suspect that.
+
 ## Leaving
 
 ```bash

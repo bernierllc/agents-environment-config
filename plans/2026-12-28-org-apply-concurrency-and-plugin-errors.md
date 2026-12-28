@@ -1,0 +1,36 @@
+---
+status: proposed
+owner: agents-environment-config maintainers
+---
+
+# Org apply: one enrollment snapshot, owned markers, and plugin failures that are recorded
+
+## Root cause
+
+`aec org apply` and `aec org enroll` read the enrolled orgs several times and write state without checking that what they read is still current. Nothing recorded a failure when the plugin installer skipped a required plugin. `aec org check` (read-only PASS/FAIL, PR for `feat/org-check`) reports what state says, so it inherits these gaps. Five Codex rounds on that PR kept finding members of this class, so the check ships with its own readers hardened and these four are planned here instead of patched one at a time.
+
+## Findings (Codex round 5 on `2e8baeab`, all pre-existing behaviour of apply and enroll)
+
+1. An older apply, paused at confirmation, can resume after a newer apply and restore its older `projects_dir` while `org check` still reports the newer config. The stamp is skipped but execution is not.
+2. The apply plan mixes enrollment snapshots. `effective._subject_status` and custom-source staging (`apply._catalog`, `sync_custom_sources`) rediscover enrolled orgs instead of using the snapshot passed to `effective_policy`.
+3. Identical re-enrollment copies `pending` from a state read taken before verification and writes it back, so a failure an apply recorded in between is erased.
+4. `apply_plugins` warns and skips a required plugin missing from the catalog without returning an error, so apply exits 0 and `org check` passes.
+
+## Correct fix
+
+1. Take one `EnrolledOrg` snapshot at the top of apply and pass it to policy, conflict detection, source staging and the stamp. Nothing below rediscovers.
+2. An apply that finds its snapshot no longer current at the commit point (any org's `content_hash` differs) stops before executing, not only before stamping.
+3. Enrollment reads state, verifies and writes under the per-org state lock, using the compare-and-update helper `state.settle_pending` pattern.
+4. `apply_plugins` returns a failure for a required or pinned plugin that is missing, the same way items do.
+
+## Affected surfaces
+
+`aec/lib/org_config/apply.py`, `effective.py`, `aec/commands/org.py` (enroll), the plugin installer, and tests for each interleaving (paused apply, mid-enroll apply, missing required plugin).
+
+## Priority
+
+Medium. No live customers; the window is two concurrent AEC processes on one machine, and finding 4 is a plain missing error. `aec org check` documents that it certifies recorded state only.
+
+## Done when
+
+Each of the four has a test that reproduces the interleaving or the missing plugin and fails before the fix.
