@@ -30,9 +30,16 @@ and in `aec org check`; the missing piece is evidence of which org revision each
    machine; checkout effects (repo files an org installs, the repo marker) run once per recorded checkout. The
    marker is written for a checkout only after that checkout's effects succeeded; a failed checkout is reported
    and gets no marker. "All repos" runs on each machine independently; it never reaches another machine.
-2. **Applied revision.** The marker `<repo>/.aec/org-applied.json` records `org_id`, an `applied_revision` and
-   `applied_at`. `applied_revision` is the config hash plus, for a git-sourced org, the approved catalog commit, so a
-   catalog ref that moves while the YAML bytes stay the same still counts as a change.
+2. **Applied revision and ownership.** The marker `<repo>/.aec/org-applied.json` is one file per checkout holding a
+   map `org_id -> {applied_revision, applied_at}`, so a checkout covered by two orgs records both. An org is
+   recorded for a checkout only when that org's policy was applied to it. `applied_revision` is a hash over the
+   config bytes, the approved catalog commit, and every approved custom-source tip. Refresh today returns
+   `unchanged` when only a commit moves while the YAML bytes and source tips match, and can miss a custom-source
+   tip move; the build changes `_refresh_one` to compare the full revision and to stage any difference as the
+   existing `pending.kind == "review"`, so a catalog-only move is still a staged review. Approval stays per org:
+   approving Org A's review applies A's policy to A's recorded checkouts only; Org B's staged review is untouched.
+   If some checkouts fail, the org's approved revision advances, the failed checkouts get no new marker and stay
+   stale, and a retry targets only the stale ones.
 3. **Stale predicate.** A checkout is stale when its recorded `applied_revision` differs from the org's current
    approved revision, or when the org has a pending change whose reason is "new revision awaiting approval".
    `pending` today also means fetch, trust and apply failures; the plan adds a pending reason so those failures
@@ -40,10 +47,15 @@ and in `aec org check`; the missing piece is evidence of which org revision each
    other checkouts' markers, so untouched checkouts correctly show stale. Works without `.aec.json`; an older AEC
    ignores the file.
 4. **Manual vs pushed.** The flag is for orgs a person updates by hand. `source_of_record` (`local`, `url`,
-   `git`) cannot tell managed from manual, so the plan reads the actual install mode: an org installed through a
-   managed channel (MDM or IT) is never flagged and never asks the question. The mode is added to org state at
-   enroll or apply, with "unknown" treated as manual and flagged.
-5. **Where it shows.** `aec org status` and `aec org check` list stale checkouts; a cheap SessionStart check prints
+   `git`) cannot tell managed from manual. The signal is the existing `install.mode` (already read by apply for its
+   prompts); no new field. Its writers are the delivery channels: MDM or IT drops the org YAML with the mode set,
+   and enroll sets it for a self-enrolled org. An existing install with no `install.mode` is classified by where its
+   YAML lives: a file in the system-managed org directory counts as managed, anything else as manual. A managed
+   org is never flagged and never asks the question.
+5. **Where it shows.** `aec org status` lists stale checkouts. `aec org check` keeps its published contract (one
+   PASS line per org, or FAIL lines with exit 14) for existing automation. Staleness appears there only with an
+   opt-in `--stale` flag, which adds a STALE line per checkout and exits 14 only when stale; candidate discovery
+   only with `--discover`, whose output never changes the exit code. A cheap SessionStart check prints
    one line ("org my-org is 1 version behind here; run aec org apply") from local state only (no network);
    `aec update` does the re-fetch.
 6. **Apply asks the scope.** In an interactive `aec org apply` for a stale org: "Just this repo or all repos this
@@ -51,8 +63,10 @@ and in `aec org check`; the missing piece is evidence of which org revision each
    current repo only and say so. "All repos" means recorded checkouts only. A recorded checkout that no longer
    exists is skipped and reported.
 7. **Discovery is read-only and separate.** `aec org check` can list git repos under project roots the user names
-   (default: the parent folder of the current repo) that have no `.aec.json` and no marker, using the `aec setup
-   --all --dry-run` scanner. They are reported as "candidates, org membership unknown": neither stale nor
+   (default: the parent folder of the current repo) that have no `.aec.json` and no marker, by calling the
+   scanner helper behind `aec setup --all --dry-run` directly for the requested roots (not the CLI command, which
+   runs startup processing and can write a version cache). Coverage is the immediate children of each named root
+   that have a `.git` directory, plus linked worktrees through the repo's `git_dirs()` helper. They are reported as "candidates, org membership unknown": neither stale nor
    unapplied, because a legacy checkout and an unrelated sibling look the same. `--all-repos` never modifies a
    candidate. A user adds a candidate only by naming it explicitly in a later `aec org apply`.
 8. **Hook install on apply.** Apply installs or refreshes the SessionStart check for the user through the
@@ -75,7 +89,11 @@ check reports every applied checkout stale before anyone approves the change; a 
 error, not stale; applying in one checkout leaves the others stale; a failed checkout gets no marker; first check on
 an org with no marker reports "no recorded check"; discovery lists candidates and writes nothing; `--all-repos`
 touches only recorded checkouts; managed org never flagged; no tty and no flag falls back to the current repo;
-SessionStart line reads local state and makes no network call.
+SessionStart line reads local state and makes no network call; a catalog-only commit move and a custom-source tip
+move each stage a review; two orgs recorded in different checkouts apply only to their own; a partial apply leaves
+failed checkouts stale and a retry targets only them; `org check` output and exit code are unchanged without
+`--stale` and `--discover`; a managed org (explicit mode, and no mode but in the managed directory) is never flagged;
+discovery counts a linked worktree.
 
 ## Dates
 
