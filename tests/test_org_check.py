@@ -553,3 +553,10 @@ def test_shared_read_without_a_lock_file_fails_if_an_operation_starts_during_it(
     with org_operation_shared(paths):  # no operation ran: a clean read, and no file is created
         pass
     assert not lock.exists()
+
+
+def test_expired_key_rotation_grace_period_fails_and_names_trust_rotate(home):
+    _write_state(_enroll(home), key_rotation_pending={"detected_at": "2020-01-01T00:00:00Z"})
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert "aec org trust-rotate" in res.stdout

@@ -840,6 +840,10 @@ def _org_check_failures_locked(paths: OrgPaths, repo: Optional[Path]) -> tuple[l
             continue
         if state is not None and state.pending:
             failed.append(_one_line(pending_fix(state)))
+        elif state is not None and rotation_status(
+            pending=state.key_rotation_pending, now=_now_iso_utc(), org_id=org_id
+        ).state == "locked":
+            failed.append(f"org '{org_id}' is locked by an unacknowledged signing-key change: run `aec org trust-rotate {org_id}`")
         elif state is None or not state.last_applied_at:
             failed.append(f"org '{org_id}' never applied: run `aec org apply`")
         elif state.last_applied_config_hash != enrolled.content_hash:
