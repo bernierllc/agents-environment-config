@@ -199,12 +199,13 @@ def _load_tracked_paths() -> set[Path]:
     Delegates to tracked_repos.load_tracked_repos() for the JSON path,
     falling back to the legacy txt file if JSON doesn't exist.
     """
-    from .tracked_repos import load_tracked_repos, _tracked_repos_path
+    from .tracked_repos import _read_json, _tracked_repos_path
 
     json_path = _tracked_repos_path()
     if json_path.exists():
-        data = load_tracked_repos()
-        return {Path(p).resolve() for p in data["repos"]}
+        # Read the file itself, never load_tracked_repos(): a file that vanishes between the
+        # exists() check and this read must not trigger the legacy-log migration (a write).
+        return {Path(p).resolve() for p in _read_json(json_path)["repos"]}
     return _load_tracked_paths_from_txt()
 
 

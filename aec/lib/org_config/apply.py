@@ -12,6 +12,7 @@ module holds the category appliers.
 """
 from __future__ import annotations
 
+import uuid
 import json
 import shutil
 from dataclasses import dataclass, field
@@ -475,7 +476,32 @@ def apply_org_policy(
     pubkey_fetcher=None,
     on_commit: Optional[Callable[[], None]] = None,
 ) -> ApplyOutcome:
-    """Apply effective org policy to the environment.
+    """Apply effective org policy to the environment, holding every enrolled org's operation lock.
+
+    A second aec process applying or refreshing the same org meanwhile gets ``OrgBusyError``
+    (apply) or skips it (refresh), so one apply's state writes never interleave with another's.
+    """
+    from .state import org_operation
+
+    with org_operation(paths):
+        return _apply_org_policy_locked(
+            paths, scope=scope, mode_override=mode_override, dry_run=dry_run, confirm=confirm,
+            now=now, pubkey_fetcher=pubkey_fetcher, on_commit=on_commit,
+        )
+
+
+def _apply_org_policy_locked(
+    paths,
+    *,
+    scope: str = "global",
+    mode_override: Optional[str] = None,
+    dry_run: bool = False,
+    confirm: Optional[Callable[[EffectivePolicy], bool]] = None,
+    now: Optional[str] = None,
+    pubkey_fetcher=None,
+    on_commit: Optional[Callable[[], None]] = None,
+) -> ApplyOutcome:
+    """The apply itself; the caller holds the org operation locks.
 
     ``on_commit`` runs once, right after publish + stamp: the caller releases its
     undo state (a snapshot left on disk by a killed process is rolled back by the
@@ -485,6 +511,7 @@ def apply_org_policy(
     applies silently; guided mode shows the plan and asks for confirmation.
     """
     from ..console import Console
+    from .discovery import discover_enrolled_orgs
     from .propagation import run_propagation_gate
 
     gate =run_propagation_gate(paths, now=now, pubkey_fetcher=pubkey_fetcher)
@@ -495,7 +522,12 @@ def apply_org_policy(
         )
         return ApplyOutcome(0, 0, (), [], skipped_reason="locked")
 
-    policy = effective_policy(paths)
+    # The configs this apply plans from: stamped as applied, whatever is enrolled by the time it commits.
+    # One enrollment snapshot feeds the hashes and the policy, so what is stamped is what was planned.
+    snapshot = discover_enrolled_orgs(paths)
+    planned_hashes = {e.config.org_id: e.content_hash for e in snapshot}
+    policy = effective_policy(paths, snapshot)
+    apply_id = uuid.uuid4().hex
     mode = mode_override or policy.install_mode or "guided"
 
     if dry_run:
@@ -540,7 +572,7 @@ def apply_org_policy(
     # or stamping fails, the caller's restore of config, checkouts and state to the
     # approved version is the whole undo, because nothing else has changed.
     try:
-        publish_sources(paths, synced, lambda: _stamp_applied(paths, now, synced))
+        publish_sources(paths, synced, lambda: _stamp_applied(paths, now, synced, planned_hashes, apply_id))
     except (OSError, OrgConfigError) as exc:
         Console.error(f"org-config apply: could not publish custom sources: {exc}")
         Console.error("org-config apply failed; source commits and pending reviews were not approved.")
@@ -552,7 +584,7 @@ def apply_org_policy(
     try:
         if on_commit is not None:
             on_commit()  # the caller's undo is void from here; a kill must not trigger it either
-        return _apply_committed(paths, policy, scope, plan, synced)
+        return _apply_committed(paths, policy, scope, plan, synced, apply_id, planned_hashes)
     except BaseException as exc:  # incl. Ctrl-C/SystemExit: the commit stands either way
         raise OrgApplyCommittedError(
             f"org-config apply was committed but did not finish ({type(exc).__name__}: {exc}); "
@@ -560,7 +592,10 @@ def apply_org_policy(
         ) from exc
 
 
-def _apply_committed(paths, policy: EffectivePolicy, scope: str, plan, synced: list[SyncedSource]) -> ApplyOutcome:
+def _apply_committed(
+    paths, policy: EffectivePolicy, scope: str, plan, synced: list[SyncedSource], apply_id: str = "",
+    applied_hashes: Optional[dict] = None,
+) -> ApplyOutcome:
     """Everything after the commit point. Every failure is reported and recorded per
     item; the next apply recomputes the plan and retries what is still missing."""
     from ..apply_core import execute_apply
@@ -603,7 +638,7 @@ def _apply_committed(paths, policy: EffectivePolicy, scope: str, plan, synced: l
     # Only here does the stamp's in-progress marker give way: to the per-item failures,
     # or to nothing when every post-stamp step succeeded. If this write itself fails,
     # the marker stays and the next apply retries.
-    _settle_apply_marker(paths, policy, errors)
+    _settle_apply_marker(paths, policy, errors, apply_id, applied_hashes)
     return ApplyOutcome(
         applied_items=applied,
         removed_items=len(removed),
@@ -619,7 +654,10 @@ def _mandatory(policy: EffectivePolicy, item) -> bool:
     return owner is not None and owner[1].stance.value in ("required", "pinned")
 
 
-def _settle_apply_marker(paths, policy: EffectivePolicy, errors: list[tuple[str, str]]) -> None:
+def _settle_apply_marker(
+    paths, policy: EffectivePolicy, errors: list[tuple[str, str]], apply_id: str,
+    applied_hashes: Optional[dict] = None,
+) -> None:
     """Replace the stamp's in-progress ``apply_failed`` marker once the post-commit work ran.
 
     An org owning failed items gets them recorded as ``apply_failed``, so ``aec update``
@@ -629,7 +667,7 @@ def _settle_apply_marker(paths, policy: EffectivePolicy, errors: list[tuple[str,
     import dataclasses
 
     from .discovery import discover_enrolled_orgs
-    from .state import read_state, write_state
+    from .state import settle_pending
 
     by_org: dict[str, list[dict]] = {}
     for subject, message in errors:
@@ -640,22 +678,20 @@ def _settle_apply_marker(paths, policy: EffectivePolicy, errors: list[tuple[str,
         )
         for org_id in owners:
             by_org.setdefault(org_id, []).append({"item": subject, "error": message})
+    # Only the marker this apply stamped is settled (compared under the state lock): an org
+    # enrolled mid-apply, or one a later apply re-stamped, keeps its own marker.
     for enrolled in discover_enrolled_orgs(paths):
         org_id = enrolled.config.org_id
-        st = read_state(paths, org_id)
-        pending = (st.pending if st else None) or {}
-        # A trust change is never downgraded (same rule as _set_pending).
-        if st is None or pending.get("kind") == "trust_change":
-            continue
         items = by_org.get(org_id)
-        if items:
-            write_state(paths, dataclasses.replace(st, pending={
-                "kind": "apply_failed",
-                "reason": f"{len(items)} item(s) failed to apply: " + ", ".join(i["item"] for i in items),
-                "items": items,
-            }))
-        elif pending.get("kind") == "apply_failed":
-            write_state(paths, dataclasses.replace(st, pending=None))
+        pending = {
+            "kind": "apply_failed",
+            "reason": f"{len(items)} item(s) failed to apply: " + ", ".join(i["item"] for i in items),
+            "items": items,
+        } if items else None
+        settle_pending(
+            paths, org_id, apply_id, pending,
+            applied_hash=None if items else (applied_hashes or {}).get(org_id),
+        )
 
 
 def _print_policy_plan(policy: EffectivePolicy) -> None:
@@ -683,7 +719,10 @@ def _default_confirm(policy: EffectivePolicy) -> bool:
     ).strip().lower() == "y"
 
 
-def _stamp_applied(paths, now: Optional[str], synced: list[SyncedSource] = ()) -> None:
+def _stamp_applied(
+    paths, now: Optional[str], synced: list[SyncedSource] = (), applied_hashes: Optional[dict] = None,
+    apply_id: str = "",
+) -> None:
     """Record ``last_applied_at`` and applied source commits on every enrolled org, and in
     the same write mark the apply as in progress (``apply_failed``), so a process killed
     before the post-stamp installs finish leaves a marker the next ``aec update`` or
@@ -700,7 +739,10 @@ def _stamp_applied(paths, now: Optional[str], synced: list[SyncedSource] = ()) -
     from .state import all_or_nothing, read_state, write_state
 
     stamp = now or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    orgs = discover_enrolled_orgs(paths)
+    # Only orgs that were in the apply's plan are stamped: one enrolled mid-apply was never applied.
+    # An org re-enrolled with different bytes since planning was not applied as planned: left unstamped.
+    orgs = [e for e in discover_enrolled_orgs(paths)
+            if applied_hashes is None or applied_hashes.get(e.config.org_id) == e.content_hash]
     with all_or_nothing(paths, [e.config.org_id for e in orgs]):
         for enrolled in orgs:
             org_id = enrolled.config.org_id
@@ -713,7 +755,12 @@ def _stamp_applied(paths, now: Optional[str], synced: list[SyncedSource] = ()) -
                         "kind": "apply_failed",
                         "reason": "apply interrupted before every install finished",
                         "items": [],
+                        "apply_id": apply_id,
                     }
+                # The stamp clears the config hash: only ``_settle_apply_marker`` records it again, once
+                # every post-commit step succeeded and the marker is still this apply's, so a failed,
+                # interrupted or superseded apply never looks applied.
                 write_state(paths, dataclasses.replace(
                     st, last_applied_at=stamp, source_commits=commits, pending=pending,
+                    last_applied_config_hash=None,
                 ))

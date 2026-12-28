@@ -153,10 +153,13 @@ aec org apply --enroll https://acme.example/aec.yaml   # enroll then apply in on
 ```bash
 aec org list                # all enrolled orgs
 aec org status              # trust mode, fingerprint, source, last applied (or "never applied"), pending
+aec org check [--repo .]    # read-only: one `aec-org-check: PASS ...` line per org, or `FAIL <reason>` and exit 14; --repo also requires the repo to be tracked by aec
 aec org show <org_id>       # full validated config as YAML
 aec org resolve --list      # any unresolved cross-org conflicts
 aec doctor                  # "Org configurations" + "Org conflicts" sections
 ```
+
+`aec org check` reports what aec recorded: the last applied config hash and any pending marker. It does not re-verify installed items, and two aec processes applying or enrolling at the same moment can leave a record it cannot see. Run `aec org apply` again if you suspect that.
 
 ## Leaving
 
