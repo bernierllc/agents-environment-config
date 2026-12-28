@@ -485,6 +485,7 @@ def apply_org_policy(
     applies silently; guided mode shows the plan and asks for confirmation.
     """
     from ..console import Console
+    from .discovery import discover_enrolled_orgs
     from .propagation import run_propagation_gate
 
     gate =run_propagation_gate(paths, now=now, pubkey_fetcher=pubkey_fetcher)
@@ -495,6 +496,8 @@ def apply_org_policy(
         )
         return ApplyOutcome(0, 0, (), [], skipped_reason="locked")
 
+    # The configs this apply plans from: stamped as applied, whatever is enrolled by the time it commits.
+    planned_hashes = {e.config.org_id: e.content_hash for e in discover_enrolled_orgs(paths)}
     policy = effective_policy(paths)
     mode = mode_override or policy.install_mode or "guided"
 
@@ -540,7 +543,7 @@ def apply_org_policy(
     # or stamping fails, the caller's restore of config, checkouts and state to the
     # approved version is the whole undo, because nothing else has changed.
     try:
-        publish_sources(paths, synced, lambda: _stamp_applied(paths, now, synced))
+        publish_sources(paths, synced, lambda: _stamp_applied(paths, now, synced, planned_hashes))
     except (OSError, OrgConfigError) as exc:
         Console.error(f"org-config apply: could not publish custom sources: {exc}")
         Console.error("org-config apply failed; source commits and pending reviews were not approved.")
@@ -683,7 +686,9 @@ def _default_confirm(policy: EffectivePolicy) -> bool:
     ).strip().lower() == "y"
 
 
-def _stamp_applied(paths, now: Optional[str], synced: list[SyncedSource] = ()) -> None:
+def _stamp_applied(
+    paths, now: Optional[str], synced: list[SyncedSource] = (), applied_hashes: Optional[dict] = None,
+) -> None:
     """Record ``last_applied_at`` and applied source commits on every enrolled org, and in
     the same write mark the apply as in progress (``apply_failed``), so a process killed
     before the post-stamp installs finish leaves a marker the next ``aec update`` or
@@ -716,5 +721,5 @@ def _stamp_applied(paths, now: Optional[str], synced: list[SyncedSource] = ()) -
                     }
                 write_state(paths, dataclasses.replace(
                     st, last_applied_at=stamp, source_commits=commits, pending=pending,
-                    last_applied_config_hash=enrolled.content_hash,
+                    last_applied_config_hash=(applied_hashes or {}).get(org_id, enrolled.content_hash),
                 ))

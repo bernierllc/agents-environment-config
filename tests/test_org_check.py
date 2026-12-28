@@ -135,10 +135,57 @@ def _snapshot(home: Path):
 
 def test_check_writes_nothing_and_leaves_interrupted_snapshots(home):
     state = _write_state(_enroll(home))
-    state.with_name(state.name + ".aec-prev").write_text("abandoned", encoding="utf-8")
+    # real-format interrupted snapshot (pid + sequence) from a dead pid: recovery would act on it
+    snap = state.with_name(state.name + ".aec-prev.999999.1")
+    snap.write_text(state.read_text(encoding="utf-8"), encoding="utf-8")
     before = _snapshot(home)
-    _check()
-    assert _snapshot(home) == before
+    for args in (["org", "check"], ["--defaults", "org", "check"], ["org", "--help", "check"]):
+        runner.invoke(app, args)
+        assert _snapshot(home) == before, args
+
+
+def test_directory_at_state_path_is_one_fail_line(home):
+    state = _write_state(_enroll(home))
+    state.unlink()
+    state.mkdir()
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert "Traceback" not in res.output
+    assert len(res.stdout.strip().splitlines()) == 1
+
+
+def test_non_object_pending_is_one_fail_line(home):
+    _write_state(_enroll(home), pending="oops")
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert "Traceback" not in res.output
+    assert len(res.stdout.strip().splitlines()) == 1
+
+
+def test_multiline_pending_reason_stays_one_line(home):
+    _write_state(_enroll(home), pending={"kind": "trust_change", "summary": "a\nb\nc"})
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert len(res.stdout.strip().splitlines()) == 1
+
+
+def test_nonexistent_repo_path_fails(home):
+    _write_state(_enroll(home))
+    res = _check("--repo", str(home / "nope"))
+    assert res.exit_code == EXIT_PENDING
+    assert "not tracked" in res.stdout
+
+
+def test_nested_untracked_checkout_fails(home):
+    _write_state(_enroll(home))
+    outer = _git_repo(home / "outer")
+    add_tracked_repo(outer.resolve(), "0.0.0")
+    inner = outer / "vendor"
+    inner.mkdir()
+    subprocess.run(["git", "init", "-q", str(inner)], check=True)
+    res = _check("--repo", str(inner))
+    assert res.exit_code == EXIT_PENDING
+    assert "not tracked" in res.stdout
 
 
 def _git_repo(path: Path) -> Path:

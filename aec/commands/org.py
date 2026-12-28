@@ -392,6 +392,10 @@ def _enroll_from(paths, source, tmp_dir, allow_unsigned, signature, trust_finger
         pubkey_source=pubkey_source,
         last_verified_at=now,
         last_applied_at=prior.last_applied_at if prior else None,
+        last_applied_config_hash=(
+            prior.last_applied_config_hash
+            if prior and prior.config_hash == hash_config_bytes(raw_bytes) else None
+        ),
         unsigned_warning_acknowledged_at=now if config.trust_mode == "unsigned" else None,
         key_rotation_pending=None,
         trust_dns_domain=config.trust_dns_domain if config.trust_mode == "dns_anchor" else None,
@@ -751,6 +755,23 @@ def _one_line(text: object) -> str:
     return " ".join(str(text).split())
 
 
+def _repo_is_tracked(repo: Path, find_tracked_repo) -> bool:
+    """True when ``repo`` exists and its own checkout is tracked: an untracked git
+    checkout nested inside a tracked one does not inherit the parent's tracking."""
+    path = repo.resolve()
+    if not path.is_dir():
+        return False
+    root = find_tracked_repo(path)
+    if root is None:
+        return False
+    d = path
+    while d != root:  # root is path or one of its parents
+        if (d / ".git").exists():
+            return False
+        d = d.parent
+    return True
+
+
 def _org_check_failures(paths: OrgPaths, repo: Optional[Path]) -> tuple[list[str], list[str]]:
     """Return (pass lines, failure reasons) for ``aec org check``. Writes nothing."""
     from ..lib.org_config.state import read_state_readonly
@@ -771,10 +792,13 @@ def _org_check_failures(paths: OrgPaths, repo: Optional[Path]) -> tuple[list[str
         try:
             state = read_state_readonly(paths, org_id)
         except OrgConfigError as exc:
-            failed.append(f"org '{org_id}' state unreadable ({_one_line(exc)}): run `aec org enroll --replace {org_id} <source>`")
+            failed.append(
+                f"org '{org_id}' state unreadable ({_one_line(exc)}): restore or delete "
+                f"{paths.state_for(org_id)}, then run `aec org enroll --replace {org_id} <source>`"
+            )
             continue
         if state is not None and state.pending:
-            failed.append(pending_fix(state))
+            failed.append(_one_line(pending_fix(state)))
         elif state is None or not state.last_applied_at:
             failed.append(f"org '{org_id}' never applied: run `aec org apply`")
         elif state.last_applied_config_hash != enrolled.content_hash:
@@ -784,7 +808,7 @@ def _org_check_failures(paths: OrgPaths, repo: Optional[Path]) -> tuple[list[str
                 f"org={org_id} config_version={enrolled.config.config_version} "
                 f"applied={state.last_applied_at}"
             )
-    if repo is not None and find_tracked_repo(repo) is None:
+    if repo is not None and not _repo_is_tracked(repo, find_tracked_repo):
         failed.append(f"repo {repo.resolve()} is not tracked by aec: run `aec setup` in it")
     return passed, failed
 
@@ -1154,7 +1178,10 @@ def _promote_staged_reviews(paths: OrgPaths, backups: dict) -> None:
         backups[st.org_id] = StateSnapshot(paths, [st.org_id], config=True)
         if sources:
             # The reviewed source commits become the approved ones the apply checks out.
-            st = dataclasses.replace(st, source_commits={**(st.source_commits or {}), **sources})
+            # Approved but not yet checked out: not applied until apply stamps it again.
+            st = dataclasses.replace(
+                st, source_commits={**(st.source_commits or {}), **sources}, last_applied_config_hash=None,
+            )
         if not staged.exists():
             write_state(paths, dataclasses.replace(st, pending=None))
             continue

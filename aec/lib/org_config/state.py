@@ -97,9 +97,11 @@ def read_state_readonly(paths: OrgPaths, org_id: str) -> Optional[OrgState]:
         data = json.loads(state_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise TypeError("state is not a JSON object")
+        if data.get("pending") is not None and not isinstance(data["pending"], dict):
+            raise TypeError("pending is not an object")
         known = {f.name for f in dataclasses.fields(OrgState)}
         return OrgState(**{k: v for k, v in data.items() if k in known})
-    except (json.JSONDecodeError, TypeError, UnicodeDecodeError) as exc:
+    except (OSError, json.JSONDecodeError, TypeError, UnicodeDecodeError) as exc:
         raise OrgStateCorruptError(f"corrupt state file at {state_path}: {exc}") from exc
 
 
