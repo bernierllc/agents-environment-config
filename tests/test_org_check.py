@@ -306,14 +306,27 @@ def test_corrupt_state_values_are_a_fail_not_a_pass(home, over):
     assert "PASS" not in res.stdout
 
 
-def test_stamp_leaves_hash_alone_when_another_marker_is_pending(home):
+def test_stamp_never_records_the_hash_only_settle_does(home):
     from aec.lib.org_config.apply import _stamp_applied
-    from aec.lib.org_config.state import read_state
+    from aec.lib.org_config.state import read_state, settle_pending
 
     paths = _enroll(home)
     enrolled = discover_enrolled_orgs(paths)[0]
     _write_state(paths, last_applied_config_hash="old", pending={"kind": "verify_failed", "reason": "x"})
     _stamp_applied(paths, None, (), {ORG: enrolled.content_hash}, "id1")
     st = read_state(paths, ORG)
-    assert st.last_applied_config_hash == "old"
-    assert st.pending["kind"] == "verify_failed"
+    assert st.last_applied_config_hash == "old" and st.pending["kind"] == "verify_failed"
+    # a failed apply under a foreign marker records nothing
+    assert settle_pending(paths, ORG, "id1", {"kind": "apply_failed"}, applied_hash=None) is False
+    assert read_state(paths, ORG).last_applied_config_hash == "old"
+    # a successful one records the hash and leaves the foreign marker in place
+    assert settle_pending(paths, ORG, "id1", None, applied_hash=enrolled.content_hash) is True
+    st = read_state(paths, ORG)
+    assert st.last_applied_config_hash == enrolled.content_hash and st.pending["kind"] == "verify_failed"
+
+
+def test_malformed_applied_timestamp_is_a_fail(home):
+    _write_state(_enroll(home), last_applied_at="not-a-date")
+    res = _check()
+    assert res.exit_code == EXIT_PENDING, res.output
+    assert "PASS" not in res.stdout

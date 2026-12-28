@@ -24,6 +24,7 @@ import itertools
 import json
 import os
 from contextlib import contextmanager
+from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional
 
@@ -104,6 +105,8 @@ def read_state_readonly(paths: OrgPaths, org_id: str) -> Optional[OrgState]:
         for key in ("last_applied_at", "last_applied_config_hash"):
             if data.get(key) is not None and (not isinstance(data[key], str) or not data[key].strip()):
                 raise TypeError(f"{key} is not a non-blank string")
+        if data.get("last_applied_at") is not None:
+            datetime.fromisoformat(data["last_applied_at"].replace("Z", "+00:00"))  # ValueError -> corrupt
         known = {f.name for f in dataclasses.fields(OrgState)}
         return OrgState(**{k: v for k, v in data.items() if k in known})
     except (OSError, ValueError, RecursionError, TypeError) as exc:  # ValueError covers JSON/Unicode decode and oversized ints
@@ -128,7 +131,9 @@ def write_state(paths: OrgPaths, state: OrgState) -> None:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
 
-def settle_pending(paths: OrgPaths, org_id: str, apply_id: str, pending: Optional[dict]) -> bool:
+def settle_pending(
+    paths: OrgPaths, org_id: str, apply_id: str, pending: Optional[dict], applied_hash: Optional[str] = None,
+) -> bool:
     """Replace the org's pending marker only if it is still the one ``apply_id`` stamped.
 
     The compare and the write happen under the state lock, so an apply that started later
@@ -141,9 +146,18 @@ def settle_pending(paths: OrgPaths, org_id: str, apply_id: str, pending: Optiona
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
         try:
             current = read_state_readonly(paths, org_id)
-            if current is None or (current.pending or {}).get("apply_id") != apply_id:
+            if current is None:
                 return False
-            new = dataclasses.replace(current, pending=pending)
+            owned = (current.pending or {}).get("apply_id") == apply_id
+            # A success records the applied hash even under another marker (it stays): that
+            # marker is not this apply's, and the apply did finish every step.
+            if not owned and not applied_hash:
+                return False
+            new = dataclasses.replace(
+                current,
+                pending=pending if owned else current.pending,
+                last_applied_config_hash=applied_hash or current.last_applied_config_hash,
+            )
             tmp_path.write_text(json.dumps(dataclasses.asdict(new), indent=2, sort_keys=True), encoding="utf-8")
             os.replace(tmp_path, state_path)
             return True

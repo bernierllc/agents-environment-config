@@ -559,7 +559,7 @@ def apply_org_policy(
     try:
         if on_commit is not None:
             on_commit()  # the caller's undo is void from here; a kill must not trigger it either
-        return _apply_committed(paths, policy, scope, plan, synced, apply_id)
+        return _apply_committed(paths, policy, scope, plan, synced, apply_id, planned_hashes)
     except BaseException as exc:  # incl. Ctrl-C/SystemExit: the commit stands either way
         raise OrgApplyCommittedError(
             f"org-config apply was committed but did not finish ({type(exc).__name__}: {exc}); "
@@ -569,6 +569,7 @@ def apply_org_policy(
 
 def _apply_committed(
     paths, policy: EffectivePolicy, scope: str, plan, synced: list[SyncedSource], apply_id: str = "",
+    applied_hashes: Optional[dict] = None,
 ) -> ApplyOutcome:
     """Everything after the commit point. Every failure is reported and recorded per
     item; the next apply recomputes the plan and retries what is still missing."""
@@ -612,7 +613,7 @@ def _apply_committed(
     # Only here does the stamp's in-progress marker give way: to the per-item failures,
     # or to nothing when every post-stamp step succeeded. If this write itself fails,
     # the marker stays and the next apply retries.
-    _settle_apply_marker(paths, policy, errors, apply_id)
+    _settle_apply_marker(paths, policy, errors, apply_id, applied_hashes)
     return ApplyOutcome(
         applied_items=applied,
         removed_items=len(removed),
@@ -628,7 +629,10 @@ def _mandatory(policy: EffectivePolicy, item) -> bool:
     return owner is not None and owner[1].stance.value in ("required", "pinned")
 
 
-def _settle_apply_marker(paths, policy: EffectivePolicy, errors: list[tuple[str, str]], apply_id: str) -> None:
+def _settle_apply_marker(
+    paths, policy: EffectivePolicy, errors: list[tuple[str, str]], apply_id: str,
+    applied_hashes: Optional[dict] = None,
+) -> None:
     """Replace the stamp's in-progress ``apply_failed`` marker once the post-commit work ran.
 
     An org owning failed items gets them recorded as ``apply_failed``, so ``aec update``
@@ -659,7 +663,10 @@ def _settle_apply_marker(paths, policy: EffectivePolicy, errors: list[tuple[str,
             "reason": f"{len(items)} item(s) failed to apply: " + ", ".join(i["item"] for i in items),
             "items": items,
         } if items else None
-        settle_pending(paths, org_id, apply_id, pending)
+        settle_pending(
+            paths, org_id, apply_id, pending,
+            applied_hash=None if items else (applied_hashes or {}).get(org_id),
+        )
 
 
 def _print_policy_plan(policy: EffectivePolicy) -> None:
@@ -718,22 +725,15 @@ def _stamp_applied(
             if st is not None:
                 commits = {s.source_id: s.commit for s in synced if s.org_id == org_id} or None
                 pending = st.pending
-                owns_marker = not pending or pending.get("kind") == "apply_failed"
-                if owns_marker:
+                if not pending or pending.get("kind") == "apply_failed":
                     pending = {
                         "kind": "apply_failed",
                         "reason": "apply interrupted before every install finished",
                         "items": [],
                         "apply_id": apply_id,
                     }
-                # Another marker (review, verify_failed, trust_change) stays and cannot record this
-                # apply's failures, so the hash is not stamped: clearing that marker must not make
-                # a failed apply look applied.
-                applied_hash = (
-                    (applied_hashes or {}).get(org_id, enrolled.content_hash)
-                    if owns_marker else st.last_applied_config_hash
-                )
+                # The config hash is not stamped here: only ``_settle_apply_marker`` records it, once
+                # every post-commit step succeeded, so a failed or interrupted apply never looks applied.
                 write_state(paths, dataclasses.replace(
                     st, last_applied_at=stamp, source_commits=commits, pending=pending,
-                    last_applied_config_hash=applied_hash,
                 ))
