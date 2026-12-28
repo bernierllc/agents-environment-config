@@ -38,7 +38,7 @@ from ..lib.org_config.reconcile import open_conflicts
 from ..lib.org_config.resolutions import Resolution, save_resolution
 from ..lib.org_config.rotation import rotation_status
 from ..lib.org_config.schema import ITEM_TYPES
-from ..lib.org_config.state import OrgState, StateSnapshot, read_state, write_state
+from ..lib.org_config.state import OrgState, StateSnapshot, read_state, update_pending, write_state
 from ..lib.org_config.trust import UnsignedConsent, UnsignedConsentDeclined, verify_trust
 from ..lib.org_config.validator import validate_org_config
 
@@ -427,18 +427,11 @@ def _staged_path(paths: OrgPaths, org_id: str) -> Path:
 
 def _set_pending(paths: OrgPaths, st: OrgState, pending: dict) -> OrgState:
     """Record ``pending``. A ``trust_change`` is never downgraded to a lesser kind."""
-    current = st.pending or {}
-    if current.get("kind") == "trust_change" and pending["kind"] != "trust_change":
-        return st
-    # ``st`` was read before a fetch: keep the fields an apply owns as they are on disk now, so a
-    # concurrent apply's cleared hash is not written back.
-    fresh = read_state(paths, st.org_id) or st
-    st = dataclasses.replace(
-        st, pending=pending, last_applied_config_hash=fresh.last_applied_config_hash,
-        last_applied_at=fresh.last_applied_at, source_commits=fresh.source_commits,
-    )
-    write_state(paths, st)
-    return st
+    def decide(current):
+        return not ((current or {}).get("kind") == "trust_change" and pending["kind"] != "trust_change"), pending
+
+    # ``st`` was read before a fetch: decide and write under the state lock from what is on disk now.
+    return update_pending(paths, st.org_id, decide) or st
 
 
 def _fetch_remote(paths: OrgPaths, st: OrgState):
@@ -518,8 +511,9 @@ def _refresh_one(paths: OrgPaths, st: OrgState) -> tuple[str, bool]:
             return "pending review", False
         # Back to the applied content: a stale review or verify failure no longer applies.
         # apply_failed stays: the enrolled config is right but still unapplied.
-        if st.pending and st.pending.get("kind") != "apply_failed":
-            write_state(paths, dataclasses.replace(st, pending=None))
+        update_pending(
+            paths, st.org_id, lambda cur: (bool(cur) and cur.get("kind") != "apply_failed", None)
+        )
         return "unchanged", False
 
     try:

@@ -161,6 +161,33 @@ def settle_pending(
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
 
+def update_pending(paths: OrgPaths, org_id: str, decide) -> Optional[OrgState]:
+    """Change only the org's pending marker, deciding from the marker on disk under the state lock.
+
+    ``decide(current_pending)`` returns ``(changed, new_pending)``. Every other field (the applied
+    hash, timestamps, source commits) stays as it is on disk now, so a caller that read the state
+    before a slow fetch can never write an older apply record back. Returns the state on disk
+    afterwards, or None when the org has no state."""
+    state_path = paths.state_for(org_id)
+    lock_path = paths.state_lock_for(org_id)
+    tmp_path = state_path.with_name(f"{state_path.name}.tmp.{os.getpid()}")
+    with open(lock_path, "w") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            current = read_state(paths, org_id)
+            if current is None:
+                return None
+            changed, new_pending = decide(current.pending)
+            if not changed:
+                return current
+            new = dataclasses.replace(current, pending=new_pending)
+            tmp_path.write_text(json.dumps(dataclasses.asdict(new), indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp_path, state_path)
+            return new
+        finally:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
 # --- All-or-nothing changes to org files ----------------------------------
 #
 # A snapshot hard-links an org's state file (and, if asked, its config YAML) to

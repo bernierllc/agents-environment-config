@@ -360,3 +360,21 @@ def test_refresh_write_back_does_not_restore_a_hash_an_apply_cleared(home):
     _set_pending(paths, stale, {"kind": "verify_failed", "reason": "r", "items": []})
     assert read_state(paths, ORG).last_applied_config_hash is None
     assert _check().exit_code == EXIT_PENDING
+
+
+def test_update_pending_decides_from_disk_and_keeps_apply_fields(home):
+    from aec.lib.org_config.apply import _stamp_applied
+    from aec.lib.org_config.state import read_state, update_pending
+
+    paths = _enroll(home)
+    h = discover_enrolled_orgs(paths)[0].content_hash
+    _write_state(paths, pending={"kind": "verify_failed", "reason": "r", "items": []})
+    stale = read_state(paths, ORG)  # a refresh read this before its fetch
+    _stamp_applied(paths, None, (), {ORG: h}, "id1")  # apply clears the hash, keeps the foreign marker
+    # the refresh's "back to applied content" clear, decided from disk: must not restore the hash
+    update_pending(paths, ORG, lambda cur: (bool(cur) and cur.get("kind") != "apply_failed", None))
+    after = read_state(paths, ORG)
+    assert stale.last_applied_config_hash == h and after.last_applied_config_hash is None
+    assert _check().exit_code == EXIT_PENDING
+    # an unchanged decision writes nothing
+    assert update_pending(paths, ORG, lambda cur: (False, None)) == after
