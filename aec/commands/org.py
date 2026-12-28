@@ -38,7 +38,7 @@ from ..lib.org_config.reconcile import open_conflicts
 from ..lib.org_config.resolutions import Resolution, save_resolution
 from ..lib.org_config.rotation import rotation_status
 from ..lib.org_config.schema import ITEM_TYPES
-from ..lib.org_config.state import OrgState, StateSnapshot, read_state, update_pending, write_state
+from ..lib.org_config.state import OrgBusyError, OrgState, StateSnapshot, org_operation, read_state, update_pending, write_state
 from ..lib.org_config.trust import UnsignedConsent, UnsignedConsentDeclined, verify_trust
 from ..lib.org_config.validator import validate_org_config
 
@@ -619,11 +619,15 @@ def refresh_remote_orgs(paths: OrgPaths) -> list[tuple[str, str]]:
     for enrolled in discover_enrolled_orgs(paths):
         org_id = enrolled.config.org_id
         try:
-            st = read_state(paths, org_id)
-            if st is None or st.source_of_record not in ("url", "git"):
-                continue
-            st = migrate_state(paths, org_id)
-            status, did_promote = _refresh_one(paths, st)
+            with org_operation(paths, [org_id]):
+                st = read_state(paths, org_id)
+                if st is None or st.source_of_record not in ("url", "git"):
+                    continue
+                st = migrate_state(paths, org_id)
+                status, did_promote = _refresh_one(paths, st)
+        except OrgBusyError:  # another aec process is applying or refreshing it: it will see the result
+            results.append((org_id, "skipped: another aec process is working on this org"))
+            continue
         except OrgConfigError as exc:  # e.g. corrupt state: report it, refresh the rest
             results.append((org_id, f"error: {exc}"))
             continue
@@ -1134,11 +1138,22 @@ def apply_cmd(
     ``--decline <commit>`` discards it instead.
     """
     paths = _paths()
+    if decline is None and enroll:
+        perform_enroll(enroll, allow_unsigned=allow_unsigned, yes=yes)
+    # One operation lock per enrolled org for the whole command (promotion, apply, decline), so a
+    # refresh from `aec update` or a second apply cannot interleave with it.
+    try:
+        with org_operation(paths, [e.config.org_id for e in discover_enrolled_orgs(paths)]):
+            _apply_cmd_locked(paths, decline, managed, dry_run, yes)
+    except OrgBusyError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=EXIT_VALIDATION) from exc
+
+
+def _apply_cmd_locked(paths: OrgPaths, decline, managed, dry_run, yes) -> None:
     if decline is not None:
         _decline_review(paths, decline)
         return
-    if enroll:
-        perform_enroll(enroll, allow_unsigned=allow_unsigned, yes=yes)
 
     # Promote staged reviews first so the propagation gate sees them as the
     # enrolled content; roll back unless apply_org_policy reached its commit point

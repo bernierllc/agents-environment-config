@@ -476,7 +476,33 @@ def apply_org_policy(
     pubkey_fetcher=None,
     on_commit: Optional[Callable[[], None]] = None,
 ) -> ApplyOutcome:
-    """Apply effective org policy to the environment.
+    """Apply effective org policy to the environment, holding every enrolled org's operation lock.
+
+    A second aec process applying or refreshing the same org meanwhile gets ``OrgBusyError``
+    (apply) or skips it (refresh), so one apply's state writes never interleave with another's.
+    """
+    from .discovery import discover_enrolled_orgs
+    from .state import org_operation
+
+    with org_operation(paths, [e.config.org_id for e in discover_enrolled_orgs(paths)]):
+        return _apply_org_policy_locked(
+            paths, scope=scope, mode_override=mode_override, dry_run=dry_run, confirm=confirm,
+            now=now, pubkey_fetcher=pubkey_fetcher, on_commit=on_commit,
+        )
+
+
+def _apply_org_policy_locked(
+    paths,
+    *,
+    scope: str = "global",
+    mode_override: Optional[str] = None,
+    dry_run: bool = False,
+    confirm: Optional[Callable[[EffectivePolicy], bool]] = None,
+    now: Optional[str] = None,
+    pubkey_fetcher=None,
+    on_commit: Optional[Callable[[], None]] = None,
+) -> ApplyOutcome:
+    """The apply itself; the caller holds the org operation locks.
 
     ``on_commit`` runs once, right after publish + stamp: the caller releases its
     undo state (a snapshot left on disk by a killed process is rolled back by the

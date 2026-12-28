@@ -317,9 +317,6 @@ def test_stamp_clears_the_hash_and_only_the_owning_settle_restores_it(home):
     _stamp_applied(paths, None, (), {ORG: h}, "id1")
     assert read_state(paths, ORG).last_applied_config_hash is None
     assert _check().exit_code == EXIT_PENDING  # in progress is never a PASS
-    # a later apply took the marker: the earlier one certifies nothing
-    assert settle_pending(paths, ORG, "stale", None, applied_hash=h) is False
-    assert read_state(paths, ORG).last_applied_config_hash is None
     # a failed apply records no hash
     assert settle_pending(paths, ORG, "id1", {"kind": "apply_failed", "reason": "r", "items": []}, applied_hash=h)
     assert read_state(paths, ORG).last_applied_config_hash is None
@@ -423,3 +420,44 @@ def test_dns_refresh_does_not_restore_a_cleared_hash(home):
     update_state(paths, ORG, lambda cur: dataclasses.replace(cur, last_verified_at="2026-01-01T00:00:00Z"))
     after = read_state(paths, ORG)
     assert stale.last_applied_config_hash == h and after.last_applied_config_hash is None
+
+
+def test_success_after_a_foreign_marker_records_the_hash_and_keeps_the_marker(home):
+    from aec.lib.org_config.apply import _stamp_applied
+    from aec.lib.org_config.state import read_state, settle_pending
+
+    paths = _enroll(home)
+    h = discover_enrolled_orgs(paths)[0].content_hash
+    _write_state(paths, pending={"kind": "verify_failed", "reason": "fetch failed: offline"})
+    _stamp_applied(paths, None, (), {ORG: h}, "id1")
+    assert read_state(paths, ORG).pending["kind"] == "verify_failed"  # foreign marker kept
+    settle_pending(paths, ORG, "id1", None, applied_hash=h)
+    st = read_state(paths, ORG)
+    assert st.last_applied_config_hash == h and st.pending["kind"] == "verify_failed"
+    # once the marker is cleared (the next successful refresh), the check passes
+    from aec.lib.org_config.state import update_pending
+
+    update_pending(paths, ORG, lambda cur: (True, None))
+    assert _check().exit_code == 0
+
+
+def test_org_operation_is_exclusive_across_processes_and_reentrant_within_one(home):
+    import fcntl
+
+    from aec.lib.org_config.state import OrgBusyError, org_operation
+
+    paths = _enroll(home)
+    lock = paths.state_lock_for(ORG)
+    op = lock.with_name(lock.name + ".op")
+    with org_operation(paths, [ORG]):
+        with org_operation(paths, [ORG]):  # re-entrant: a refresh inside an apply
+            pass
+        # still held after the inner exit: another open file description cannot take it
+        with open(op, "w") as other:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with open(op, "w") as other:  # released
+        fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(OrgBusyError):
+            with org_operation(paths, [ORG]):  # a second holder is refused, not blocked
+                pass

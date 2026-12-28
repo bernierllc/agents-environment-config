@@ -42,3 +42,7 @@ Each of the four has a test that reproduces the interleaving or the missing plug
 ## Remaining unlocked pending writers (pre-existing)
 
 `aec org apply --accept` and `--decline` (org.py, the `write_state(paths, dataclasses.replace(st, pending=None))` calls) still write a pre-read state back outside the state lock. Move them to `update_pending` like the refresh path.
+
+## Resolution of the race series (review rounds 2-12)
+
+Each round closed one interleaving of concurrent aec processes and the next found another, because no lock covered a whole operation. Root-cause fix: a per-org operation lock (`org_operation` in state.py, non-blocking flock on a `.op` sibling of the state lock, re-entrant per process) held across a whole `aec org apply` (promotion, apply, decline) and each org's refresh in `aec update`. A busy apply exits with an error; a busy refresh is skipped with a message. `settle_pending` is now simple: success records the hash and drops this apply's own marker, keeping a foreign review/verify_failed/trust_change marker; failure keeps the hash cleared. The `--accept`/`--decline` unlocked writers above now run under the apply command's lock. Still open: the DNS refresh in the propagation gate and `aec org enroll` take only the state lock; owner AEC, due 2027-01-15.

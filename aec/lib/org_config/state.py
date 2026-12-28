@@ -169,30 +169,75 @@ def update_pending(paths: OrgPaths, org_id: str, decide) -> Optional[OrgState]:
 def settle_pending(
     paths: OrgPaths, org_id: str, apply_id: str, pending: Optional[dict], applied_hash: Optional[str] = None,
 ) -> bool:
-    """Record how the apply ``apply_id`` ended. Returns whether it still owned the marker.
+    """Record how the apply ``apply_id`` ended (the caller holds ``org_operation`` for the org).
 
-    The owner replaces its marker, and records the applied hash only on success (the stamp cleared
-    it). An apply that lost its marker to a later one cannot certify anything, but a failure of
-    its own is never dropped: the hash stays cleared and, when no other marker is set, its failure
-    is recorded, because it may have disturbed what is installed."""
+    Success records the applied hash (the stamp cleared it) and drops this apply's own marker; a
+    foreign ``review``/``verify_failed``/``trust_change`` marker stays. Failure keeps the hash
+    cleared and records the failure unless another marker is already set. Returns whether the
+    marker on disk was this apply's."""
     owned = False
 
     def mutate(current: OrgState) -> Optional[OrgState]:
         nonlocal owned
-        if (current.pending or {}).get("apply_id") == apply_id:
-            owned = True
-            return dataclasses.replace(
-                current, pending=pending,
-                last_applied_config_hash=applied_hash if pending is None and applied_hash else current.last_applied_config_hash,
-            )
+        owned = (current.pending or {}).get("apply_id") == apply_id
         if pending is None:
-            return None
+            return dataclasses.replace(
+                current, pending=None if owned else current.pending,
+                last_applied_config_hash=applied_hash or current.last_applied_config_hash,
+            )
         return dataclasses.replace(
-            current, pending=current.pending or pending, last_applied_config_hash=None,
+            current, pending=pending if owned or not current.pending else current.pending,
+            last_applied_config_hash=None,
         )
 
     update_state(paths, org_id, mutate)
     return owned
+
+
+class OrgBusyError(OrgConfigError):
+    """Another aec process is applying, refreshing or deciding this org right now."""
+
+
+_held_ops: dict = {}  # op-lock path -> (open file, depth), for this process
+
+
+@contextmanager
+def org_operation(paths: OrgPaths, org_ids):
+    """Hold the per-org operation lock across a whole apply, refresh or accept/decline.
+
+    Non-blocking: if another process holds an org, raises ``OrgBusyError`` (nothing is held).
+    Re-entrant within a process, so an apply that runs a refresh or the propagation gate inside
+    it does not conflict with itself. Orgs are taken in sorted order."""
+    taken: list = []
+    try:
+        for org_id in sorted(set(org_ids)):
+            lock = paths.state_lock_for(org_id)
+            op = lock.with_name(lock.name + ".op")
+            held = _held_ops.get(op)
+            if held is not None:
+                _held_ops[op] = (held[0], held[1] + 1)
+            else:
+                op.parent.mkdir(parents=True, exist_ok=True)
+                fp = open(op, "w")
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    fp.close()
+                    raise OrgBusyError(
+                        f"another aec process is working on org '{org_id}'; try again in a moment"
+                    ) from None
+                _held_ops[op] = (fp, 1)
+            taken.append(op)
+        yield
+    finally:
+        for op in reversed(taken):
+            fp, depth = _held_ops[op]
+            if depth > 1:
+                _held_ops[op] = (fp, depth - 1)
+            else:
+                del _held_ops[op]
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                fp.close()
 
 
 # --- All-or-nothing changes to org files ----------------------------------
