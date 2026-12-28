@@ -104,7 +104,7 @@ def read_state_readonly(paths: OrgPaths, org_id: str) -> Optional[OrgState]:
                 raise TypeError(f"{key} is not a string")
         known = {f.name for f in dataclasses.fields(OrgState)}
         return OrgState(**{k: v for k, v in data.items() if k in known})
-    except (OSError, json.JSONDecodeError, TypeError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError, RecursionError, TypeError) as exc:  # ValueError covers JSON/Unicode decode and oversized ints
         raise OrgStateCorruptError(f"corrupt state file at {state_path}: {exc}") from exc
 
 
@@ -122,6 +122,29 @@ def write_state(paths: OrgPaths, state: OrgState) -> None:
         try:
             tmp_path.write_text(payload, encoding="utf-8")
             os.replace(tmp_path, state_path)
+        finally:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def settle_pending(paths: OrgPaths, org_id: str, apply_id: str, pending: Optional[dict]) -> bool:
+    """Replace the org's pending marker only if it is still the one ``apply_id`` stamped.
+
+    The compare and the write happen under the state lock, so an apply that started later
+    (and re-stamped its own marker) is never settled by an earlier one. Returns whether
+    the marker was replaced."""
+    state_path = paths.state_for(org_id)
+    lock_path = paths.state_lock_for(org_id)
+    tmp_path = state_path.with_name(f"{state_path.name}.tmp.{os.getpid()}")
+    with open(lock_path, "w") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            current = read_state_readonly(paths, org_id)
+            if current is None or (current.pending or {}).get("apply_id") != apply_id:
+                return False
+            new = dataclasses.replace(current, pending=pending)
+            tmp_path.write_text(json.dumps(dataclasses.asdict(new), indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp_path, state_path)
+            return True
         finally:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
