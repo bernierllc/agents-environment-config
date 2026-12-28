@@ -838,12 +838,21 @@ def _org_check_failures_locked(paths: OrgPaths, repo: Optional[Path]) -> tuple[l
                 f"{paths.state_for(org_id)}, then run `aec org enroll --replace {org_id} <source>`"
             )
             continue
-        if state is not None and state.pending:
-            failed.append(_one_line(pending_fix(state)))
-        elif state is not None and rotation_status(
-            pending=state.key_rotation_pending, now=_now_iso_utc(), org_id=org_id
-        ).state == "locked":
+        try:
+            locked = state is not None and rotation_status(
+                pending=state.key_rotation_pending, now=_now_iso_utc(), org_id=org_id
+            ).state == "locked"
+        except Exception as exc:  # noqa: BLE001 - a malformed rotation record is a FAIL line, never a traceback
+            failed.append(
+                f"org '{org_id}' key rotation record unreadable ({type(exc).__name__}: {_one_line(exc)}): "
+                f"restore or delete {paths.state_for(org_id)}, then run `aec org enroll --replace {org_id} <source>`"
+            )
+            continue
+        if locked:
+            # apply refuses while locked, so this outranks any pending item whose fix is `aec org apply`
             failed.append(f"org '{org_id}' is locked by an unacknowledged signing-key change: run `aec org trust-rotate {org_id}`")
+        elif state is not None and state.pending:
+            failed.append(_one_line(pending_fix(state)))
         elif state is None or not state.last_applied_at:
             failed.append(f"org '{org_id}' never applied: run `aec org apply`")
         elif state.last_applied_config_hash != enrolled.content_hash:
