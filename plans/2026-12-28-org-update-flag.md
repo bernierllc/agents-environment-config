@@ -47,14 +47,16 @@ and in `aec org check`; the missing piece is evidence of which org revision each
    other checkouts' markers, so untouched checkouts correctly show stale. Works without `.aec.json`; an older AEC
    ignores the file.
 4. **Manual vs pushed.** The flag is for orgs a person updates by hand. `source_of_record` (`local`, `url`,
-   `git`) cannot tell managed from manual. The signal is the existing `install.mode` (already read by apply for its
-   prompts); no new field. Its writers are the delivery channels: MDM or IT drops the org YAML with the mode set,
-   and enroll sets it for a self-enrolled org. An existing install with no `install.mode` is classified by where its
-   YAML lives: a file in the system-managed org directory counts as managed, anything else as manual. A managed
-   org is never flagged and never asks the question.
+   `git`) cannot tell managed from manual. `install.mode` keeps its current meaning (apply prompting, refresh
+   auto-apply) and is not the signal, since a user can self-enroll a signed config that says `managed`. The signal
+   is a new org-state field `delivery` (`self` or `managed`) recording who delivered the enrollment. `aec org
+   enroll` writes `self`; the managed-discovery path that reads the system-managed org directory writes `managed`
+   at read time, so existing MDM installs are classified without re-enrolling. A missing field means `self`. A
+   `managed` org is never flagged and never asks the question.
 5. **Where it shows.** `aec org status` lists stale checkouts. `aec org check` keeps its published contract (one
    PASS line per org, or FAIL lines with exit 14) for existing automation. Staleness appears there only with an
-   opt-in `--stale` flag, which adds a STALE line per checkout and exits 14 only when stale; candidate discovery
+   opt-in `--stale` flag, which adds a STALE line per checkout; exit 14 happens when an existing failure or a stale
+   checkout is present (a fetch failure with zero stale checkouts still exits 14); candidate discovery
    only with `--discover`, whose output never changes the exit code. A cheap SessionStart check prints
    one line ("org my-org is 1 version behind here; run aec org apply") from local state only (no network);
    `aec update` does the re-fetch.
@@ -66,7 +68,8 @@ and in `aec org check`; the missing piece is evidence of which org revision each
    (default: the parent folder of the current repo) that have no `.aec.json` and no marker, by calling the
    scanner helper behind `aec setup --all --dry-run` directly for the requested roots (not the CLI command, which
    runs startup processing and can write a version cache). Coverage is the immediate children of each named root
-   that have a `.git` directory, plus linked worktrees through the repo's `git_dirs()` helper. They are reported as "candidates, org membership unknown": neither stale nor
+   that have a `.git` directory, plus the linked worktrees each found repo lists (`git worktree list`, passed to the
+   repo's `git_dirs()` helper), including ones under `.worktrees/`. They are reported as "candidates, org membership unknown": neither stale nor
    unapplied, because a legacy checkout and an unrelated sibling look the same. `--all-repos` never modifies a
    candidate. A user adds a candidate only by naming it explicitly in a later `aec org apply`.
 8. **Hook install on apply.** Apply installs or refreshes the SessionStart check for the user through the
@@ -92,8 +95,9 @@ touches only recorded checkouts; managed org never flagged; no tty and no flag f
 SessionStart line reads local state and makes no network call; a catalog-only commit move and a custom-source tip
 move each stage a review; two orgs recorded in different checkouts apply only to their own; a partial apply leaves
 failed checkouts stale and a retry targets only them; `org check` output and exit code are unchanged without
-`--stale` and `--discover`; a managed org (explicit mode, and no mode but in the managed directory) is never flagged;
-discovery counts a linked worktree.
+`--stale` and `--discover`; a managed-delivery org is never flagged, and a self-enrolled org whose YAML says `install.mode: managed` is still
+flagged; `--stale` exits 14 for a fetch failure with zero stale checkouts and for stale checkouts with no failure;
+discovery counts a linked worktree under `.worktrees/`.
 
 ## Dates
 
