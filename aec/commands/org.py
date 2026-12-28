@@ -614,20 +614,26 @@ def refresh_remote_orgs(paths: OrgPaths) -> list[tuple[str, str]]:
     managed + verified changes are applied; everything else lands in
     ``pending`` for a person.
     """
+    enrolled_ids = [e.config.org_id for e in discover_enrolled_orgs(paths)]
+    try:
+        # One lock across fetch, promote, apply and the apply_failed marker, so no other
+        # command can interleave a state write between a promotion and its apply result.
+        with org_operation(paths, enrolled_ids):
+            return _refresh_remote_orgs_locked(paths, enrolled_ids)
+    except OrgBusyError:  # another aec process is applying or refreshing: it will see the result
+        return [(o, "skipped: another aec process is working on this org") for o in enrolled_ids]
+
+
+def _refresh_remote_orgs_locked(paths: OrgPaths, enrolled_ids: list[str]) -> list[tuple[str, str]]:
     results: list[tuple[str, str]] = []
     promoted = False
-    for enrolled in discover_enrolled_orgs(paths):
-        org_id = enrolled.config.org_id
+    for org_id in enrolled_ids:
         try:
-            with org_operation(paths, [org_id]):
-                st = read_state(paths, org_id)
-                if st is None or st.source_of_record not in ("url", "git"):
-                    continue
-                st = migrate_state(paths, org_id)
-                status, did_promote = _refresh_one(paths, st)
-        except OrgBusyError:  # another aec process is applying or refreshing it: it will see the result
-            results.append((org_id, "skipped: another aec process is working on this org"))
-            continue
+            st = read_state(paths, org_id)
+            if st is None or st.source_of_record not in ("url", "git"):
+                continue
+            st = migrate_state(paths, org_id)
+            status, did_promote = _refresh_one(paths, st)
         except OrgConfigError as exc:  # e.g. corrupt state: report it, refresh the rest
             results.append((org_id, f"error: {exc}"))
             continue
@@ -787,7 +793,22 @@ def _repo_is_tracked(repo: Path, find_tracked_repo) -> bool:
 
 
 def _org_check_failures(paths: OrgPaths, repo: Optional[Path]) -> tuple[list[str], list[str]]:
-    """Return (pass lines, failure reasons) for ``aec org check``. Writes nothing."""
+    """Return (pass lines, failure reasons) for ``aec org check``. Writes no org state.
+
+    Holds the org operation locks while it reads, so it never mixes the files of two
+    versions; if an apply or refresh is running it FAILs (fail-safe) instead of guessing."""
+    try:
+        ids = [e.config.org_id for e in discover_enrolled_orgs(paths)]
+    except Exception:  # noqa: BLE001 - reported by the unlocked read below as a FAIL line
+        ids = []
+    try:
+        with org_operation(paths, ids):
+            return _org_check_failures_locked(paths, repo)
+    except OrgBusyError as exc:
+        return [], [f"{_one_line(exc)}: rerun `aec org check` once it finishes"]
+
+
+def _org_check_failures_locked(paths: OrgPaths, repo: Optional[Path]) -> tuple[list[str], list[str]]:
     from ..lib.org_config.state import read_state_readonly
     from ..lib.scope import find_tracked_repo
 
@@ -935,6 +956,16 @@ def trust_rotate_cmd(
 ):
     """Acknowledge a rotated public key for a signed org (pinned_key or dns_anchor)."""
     paths = _paths()
+    try:
+        # Held from the first state read to the write, including the confirmation prompt.
+        with org_operation(paths, [org_id]):
+            _trust_rotate_locked(paths, org_id, signature, yes)
+    except OrgBusyError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+
+def _trust_rotate_locked(paths: OrgPaths, org_id: str, signature: Optional[str], yes: bool) -> None:
     cfg_path = paths.config_for(org_id)
     if not cfg_path.exists():
         typer.echo(f"error: org '{org_id}' is not enrolled", err=True)

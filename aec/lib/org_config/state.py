@@ -28,6 +28,7 @@ from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional
 
+from .. import file_lock
 from .errors import OrgConfigError
 from .paths import OrgPaths
 
@@ -217,15 +218,11 @@ def org_operation(paths: OrgPaths, org_ids):
             if held is not None:
                 _held_ops[op] = (held[0], held[1] + 1)
             else:
-                op.parent.mkdir(parents=True, exist_ok=True)
-                fp = open(op, "w")
-                try:
-                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    fp.close()
+                fp = file_lock.acquire(op, blocking=False)
+                if fp is None:
                     raise OrgBusyError(
                         f"another aec process is working on org '{org_id}'; try again in a moment"
-                    ) from None
+                    )
                 _held_ops[op] = (fp, 1)
             taken.append(op)
         yield
@@ -236,8 +233,7 @@ def org_operation(paths: OrgPaths, org_ids):
                 _held_ops[op] = (fp, depth - 1)
             else:
                 del _held_ops[op]
-                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
-                fp.close()
+                file_lock.release(fp)
 
 
 # --- All-or-nothing changes to org files ----------------------------------

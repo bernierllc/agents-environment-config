@@ -129,7 +129,9 @@ def test_malformed_enrolled_yaml_is_one_fail_line(home):
 
 def _snapshot(home: Path):
     return sorted(
-        (p.relative_to(home).as_posix(), p.stat().st_mtime_ns) for p in home.rglob("*") if p.is_file()
+        (p.relative_to(home).as_posix(), p.stat().st_mtime_ns)
+        for p in home.rglob("*")
+        if p.is_file() and not p.name.endswith(".lock.op")  # an empty lock file holds no state
     )
 
 
@@ -461,3 +463,22 @@ def test_org_operation_is_exclusive_across_processes_and_reentrant_within_one(ho
         with pytest.raises(OrgBusyError):
             with org_operation(paths, [ORG]):  # a second holder is refused, not blocked
                 pass
+
+
+def test_check_refresh_and_trust_rotate_refuse_while_another_process_holds_the_org(home):
+    import fcntl
+
+    from aec.commands.org import refresh_remote_orgs
+
+    paths = _enroll(home)
+    _write_state(paths)
+    lock = paths.state_lock_for(ORG)
+    with open(lock.with_name(lock.name + ".op"), "w") as other:
+        fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # check never guesses mid-operation: FAIL, not PASS
+        res = runner.invoke(app, ["org", "check"])
+        assert res.exit_code == EXIT_PENDING and "FAIL" in res.output and "PASS" not in res.output
+        assert refresh_remote_orgs(paths) == [(ORG, "skipped: another aec process is working on this org")]
+        res = runner.invoke(app, ["org", "trust-rotate", ORG, "--yes"])
+        assert res.exit_code != 0 and "another aec process" in res.output
+    assert runner.invoke(app, ["org", "check"]).exit_code == 0
