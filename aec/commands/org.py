@@ -839,6 +839,9 @@ def _org_check_failures_locked(paths: OrgPaths, repo: Optional[Path]) -> tuple[l
             )
             continue
         try:
+            rec = state.key_rotation_pending if state is not None else None
+            if rec is not None and not (isinstance(rec, dict) and rec.get("detected_at")):
+                raise ValueError("key_rotation_pending is not a record with detected_at")
             locked = state is not None and rotation_status(
                 pending=state.key_rotation_pending, now=_now_iso_utc(), org_id=org_id
             ).state == "locked"
@@ -848,8 +851,9 @@ def _org_check_failures_locked(paths: OrgPaths, repo: Optional[Path]) -> tuple[l
                 f"restore or delete {paths.state_for(org_id)}, then run `aec org enroll --replace {org_id} <source>`"
             )
             continue
-        if locked:
-            # apply refuses while locked, so this outranks any pending item whose fix is `aec org apply`
+        if locked and not (state.pending and state.pending.get("kind") == "trust_change"):
+            # apply refuses while locked, so this outranks a pending item whose fix is `aec org apply`;
+            # a trust_change is recovered by enroll --replace, which trust-rotate itself points to
             failed.append(f"org '{org_id}' is locked by an unacknowledged signing-key change: run `aec org trust-rotate {org_id}`")
         elif state is not None and state.pending:
             failed.append(_one_line(pending_fix(state)))

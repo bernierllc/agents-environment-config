@@ -562,9 +562,9 @@ def test_expired_key_rotation_grace_period_fails_and_names_trust_rotate(home):
     assert "aec org trust-rotate" in res.stdout
 
 
-@pytest.mark.parametrize("bad", [{}, {"detected_at": "not-a-date"}])
+@pytest.mark.parametrize("bad", [{}, [], False, {"x": 1}, {"detected_at": "not-a-date"}])
 def test_malformed_rotation_record_is_one_fail_line_not_a_traceback(home, bad):
-    _write_state(_enroll(home), key_rotation_pending=bad or {"x": 1})
+    _write_state(_enroll(home), key_rotation_pending=bad)
     res = _check()
     assert res.exit_code == EXIT_PENDING
     assert "Traceback" not in res.output
@@ -580,3 +580,15 @@ def test_expired_rotation_outranks_an_apply_failed_marker(home):
     res = _check()
     assert res.exit_code == EXIT_PENDING
     assert "aec org trust-rotate" in res.stdout
+
+
+def test_trust_change_outranks_an_expired_rotation(home):
+    _write_state(
+        _enroll(home),
+        pending={"kind": "trust_change"},
+        key_rotation_pending={"detected_at": "2020-01-01T00:00:00Z"},
+    )
+    res = _check()
+    assert res.exit_code == EXIT_PENDING
+    assert "enroll --replace" in res.stdout
+    assert "trust-rotate" not in res.stdout
