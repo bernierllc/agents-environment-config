@@ -237,8 +237,14 @@ def org_operation_shared(paths: OrgPaths):
     No lock file means no operation has ever run, so nothing can hold it. An existing one is
     opened read-only and share-locked without blocking; an exclusive holder raises ``OrgBusyError``."""
     op = paths.orgs_dir / ".org-operation.lock"
-    if fcntl is None or op in _held_ops or not op.exists():
+    if fcntl is None or op in _held_ops:
         yield
+        return
+    if not op.exists():
+        yield
+        # An operation that started during the read creates the lock file; the read is then not a snapshot.
+        if op.exists():
+            raise OrgBusyError("another aec process is working on the enrolled orgs; try again in a moment")
         return
     fd = os.open(op, os.O_RDONLY)
     try:

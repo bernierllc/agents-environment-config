@@ -536,3 +536,20 @@ def test_check_creates_no_lock_file_and_works_on_a_read_only_org_dir(home):
         paths.orgs_dir.chmod(0o700)
     assert "FAIL" not in res.output and not op.exists()
     assert _snapshot(home) == before
+
+
+def test_shared_read_without_a_lock_file_fails_if_an_operation_starts_during_it(home):
+    from aec.lib.org_config.state import OrgBusyError, org_operation, org_operation_shared
+
+    paths = OrgPaths.default()
+    paths.orgs_dir.mkdir(parents=True, exist_ok=True)
+    lock = paths.orgs_dir / ".org-operation.lock"
+    lock.unlink(missing_ok=True)
+    with pytest.raises(OrgBusyError):
+        with org_operation_shared(paths):
+            with org_operation(paths):  # an apply starts mid-read and creates the lock file
+                pass
+    lock.unlink()
+    with org_operation_shared(paths):  # no operation ran: a clean read, and no file is created
+        pass
+    assert not lock.exists()

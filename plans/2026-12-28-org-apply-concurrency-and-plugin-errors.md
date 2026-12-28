@@ -80,3 +80,7 @@ Open items (pre-existing AEC behavior outside `org check`; owner AEC, due 2027-0
 - State updates use the shared `atomic_write_text`, which removes its temp file on failure.
 - Known and accepted: `org apply --enroll` and `install --org-config` hold the org lock across the consent prompt, so a concurrent check or update skips while a person answers it. Owner AEC, due 2027-01-15 (split consent from apply).
 - Known and open: a refresh blocked by a rotation reports skipped once; a later update that fetches the same bytes says up to date while the promoted policy is unapplied. Same owner and date.
+
+### Round 18 (lock-file race)
+
+Check now fails busy when an operation creates the lock file during the read, so a PASS is never taken across an apply. Accepted: overlapping polling checks can starve a nonblocking apply or refresh (checks are short reads; owner AEC, due 2027-01-15, revisit if seen).
