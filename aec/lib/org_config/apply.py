@@ -718,14 +718,22 @@ def _stamp_applied(
             if st is not None:
                 commits = {s.source_id: s.commit for s in synced if s.org_id == org_id} or None
                 pending = st.pending
-                if not pending or pending.get("kind") == "apply_failed":
+                owns_marker = not pending or pending.get("kind") == "apply_failed"
+                if owns_marker:
                     pending = {
                         "kind": "apply_failed",
                         "reason": "apply interrupted before every install finished",
                         "items": [],
                         "apply_id": apply_id,
                     }
+                # Another marker (review, verify_failed, trust_change) stays and cannot record this
+                # apply's failures, so the hash is not stamped: clearing that marker must not make
+                # a failed apply look applied.
+                applied_hash = (
+                    (applied_hashes or {}).get(org_id, enrolled.content_hash)
+                    if owns_marker else st.last_applied_config_hash
+                )
                 write_state(paths, dataclasses.replace(
                     st, last_applied_at=stamp, source_commits=commits, pending=pending,
-                    last_applied_config_hash=(applied_hashes or {}).get(org_id, enrolled.content_hash),
+                    last_applied_config_hash=applied_hash,
                 ))

@@ -759,7 +759,8 @@ def status_cmd(
 
 
 def _one_line(text: object) -> str:
-    return " ".join(str(text).split())
+    # backslashreplace: a lone surrogate in recorded text must not make the echo itself fail.
+    return " ".join(str(text).split()).encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _repo_is_tracked(repo: Path, find_tracked_repo) -> bool:

@@ -97,11 +97,13 @@ def read_state_readonly(paths: OrgPaths, org_id: str) -> Optional[OrgState]:
         data = json.loads(state_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise TypeError("state is not a JSON object")
-        if data.get("pending") is not None and not isinstance(data["pending"], dict):
-            raise TypeError("pending is not an object")
+        if data.get("org_id") != org_id:
+            raise TypeError("org_id does not match the file name")
+        if data.get("pending") is not None and (not isinstance(data["pending"], dict) or not data["pending"]):
+            raise TypeError("pending is not a non-empty object")
         for key in ("last_applied_at", "last_applied_config_hash"):
-            if data.get(key) is not None and not isinstance(data[key], str):
-                raise TypeError(f"{key} is not a string")
+            if data.get(key) is not None and (not isinstance(data[key], str) or not data[key].strip()):
+                raise TypeError(f"{key} is not a non-blank string")
         known = {f.name for f in dataclasses.fields(OrgState)}
         return OrgState(**{k: v for k, v in data.items() if k in known})
     except (OSError, ValueError, RecursionError, TypeError) as exc:  # ValueError covers JSON/Unicode decode and oversized ints

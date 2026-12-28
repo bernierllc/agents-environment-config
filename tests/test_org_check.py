@@ -283,3 +283,37 @@ def test_settle_pending_only_replaces_the_marker_it_stamped(home):
     assert read_state_readonly(paths, ORG).pending == marker
     assert settle_pending(paths, ORG, "second", None) is True
     assert read_state_readonly(paths, ORG).pending is None
+
+
+def test_lone_surrogate_in_pending_reason_is_one_fail_line(home):
+    path = _write_state(_enroll(home), pending={"kind": "verify_failed", "reason": "bad"})
+    path.write_text(path.read_text(encoding="utf-8").replace('"bad"', '"bad\\udc80"'), encoding="utf-8")
+    res = _check()
+    assert res.exit_code == EXIT_PENDING, res.output
+    assert len(res.stdout.strip().splitlines()) == 1
+
+
+@pytest.mark.parametrize("over", [
+    {"pending": {}},
+    {"last_applied_at": "   "},
+    {"last_applied_config_hash": " "},
+    {"org_id": "someone-else"},
+])
+def test_corrupt_state_values_are_a_fail_not_a_pass(home, over):
+    _write_state(_enroll(home), **over)
+    res = _check()
+    assert res.exit_code == EXIT_PENDING, res.output
+    assert "PASS" not in res.stdout
+
+
+def test_stamp_leaves_hash_alone_when_another_marker_is_pending(home):
+    from aec.lib.org_config.apply import _stamp_applied
+    from aec.lib.org_config.state import read_state
+
+    paths = _enroll(home)
+    enrolled = discover_enrolled_orgs(paths)[0]
+    _write_state(paths, last_applied_config_hash="old", pending={"kind": "verify_failed", "reason": "x"})
+    _stamp_applied(paths, None, (), {ORG: enrolled.content_hash}, "id1")
+    st = read_state(paths, ORG)
+    assert st.last_applied_config_hash == "old"
+    assert st.pending["kind"] == "verify_failed"
