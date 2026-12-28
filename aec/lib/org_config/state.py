@@ -24,9 +24,12 @@ import itertools
 import json
 import os
 from contextlib import contextmanager
+from datetime import datetime
 from dataclasses import dataclass
 from typing import Optional
 
+from .. import file_lock
+from ..atomic_write import atomic_write_text
 from .errors import OrgConfigError
 from .paths import OrgPaths
 
@@ -60,6 +63,10 @@ class OrgState:
     # {custom_source_id: commit} last approved and applied, so a source pinned
     # only by ref stays put until a refresh's review approves where it moved.
     source_commits: Optional[dict] = None
+    # Hash of the enrolled config file the last apply stamped. ``config_hash`` moves at
+    # enroll and refresh; this moves only at apply, so the two differing means the
+    # enrolled config has not been applied. None on state written by an older AEC.
+    last_applied_config_hash: Optional[str] = None
 
 
 class OrgStateCorruptError(OrgConfigError):
@@ -82,6 +89,32 @@ def read_state(paths: OrgPaths, org_id: str) -> Optional[OrgState]:
     return OrgState(**{k: v for k, v in data.items() if k in known})
 
 
+def read_state_readonly(paths: OrgPaths, org_id: str) -> Optional[OrgState]:
+    """Like ``read_state`` but writes nothing: it does not roll back interrupted
+    snapshots. For read-only checks. A file that is not a JSON object with the
+    required fields raises ``OrgStateCorruptError``."""
+    state_path = paths.state_for(org_id)
+    if not state_path.exists():
+        return None
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TypeError("state is not a JSON object")
+        if data.get("org_id") != org_id:
+            raise TypeError("org_id does not match the file name")
+        if data.get("pending") is not None and (not isinstance(data["pending"], dict) or not data["pending"]):
+            raise TypeError("pending is not a non-empty object")
+        for key in ("last_applied_at", "last_applied_config_hash"):
+            if data.get(key) is not None and (not isinstance(data[key], str) or not data[key].strip()):
+                raise TypeError(f"{key} is not a non-blank string")
+        if data.get("last_applied_at") is not None:
+            datetime.fromisoformat(data["last_applied_at"].replace("Z", "+00:00"))  # ValueError -> corrupt
+        known = {f.name for f in dataclasses.fields(OrgState)}
+        return OrgState(**{k: v for k, v in data.items() if k in known})
+    except (OSError, ValueError, RecursionError, TypeError) as exc:  # ValueError covers JSON/Unicode decode and oversized ints
+        raise OrgStateCorruptError(f"corrupt state file at {state_path}: {exc}") from exc
+
+
 def write_state(paths: OrgPaths, state: OrgState) -> None:
     state_path = paths.state_for(state.org_id)
     lock_path = paths.state_lock_for(state.org_id)
@@ -98,6 +131,130 @@ def write_state(paths: OrgPaths, state: OrgState) -> None:
             os.replace(tmp_path, state_path)
         finally:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def update_state(paths: OrgPaths, org_id: str, mutate) -> Optional[OrgState]:
+    """Read-modify-write one org's state under its state lock.
+
+    ``mutate(current)`` gets the state on disk now (read leniently, so a repairable value never
+    blocks it) and returns the new state, or None to leave it alone. A caller that read the state
+    before a slow fetch or install therefore never writes an older apply record back. Returns the
+    state on disk afterwards, or None when the org has no state."""
+    state_path = paths.state_for(org_id)
+    lock_path = paths.state_lock_for(org_id)
+    with open(lock_path, "w") as lock_fp:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        try:
+            current = read_state(paths, org_id)
+            if current is None:
+                return None
+            new = mutate(current)
+            if new is None:
+                return current
+            atomic_write_text(state_path, json.dumps(dataclasses.asdict(new), indent=2, sort_keys=True))
+            return new
+        finally:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def update_pending(paths: OrgPaths, org_id: str, decide) -> Optional[OrgState]:
+    """Change only the pending marker: ``decide(current_pending)`` returns ``(changed, new_pending)``."""
+    def mutate(current: OrgState) -> Optional[OrgState]:
+        changed, new_pending = decide(current.pending)
+        return dataclasses.replace(current, pending=new_pending) if changed else None
+
+    return update_state(paths, org_id, mutate)
+
+
+def settle_pending(
+    paths: OrgPaths, org_id: str, apply_id: str, pending: Optional[dict], applied_hash: Optional[str] = None,
+) -> bool:
+    """Record how the apply ``apply_id`` ended (the caller holds ``org_operation`` for the org).
+
+    Success records the applied hash (the stamp cleared it) and drops this apply's own marker; a
+    foreign ``review``/``verify_failed``/``trust_change`` marker stays. Failure keeps the hash
+    cleared and records the failure unless another marker is already set. Returns whether the
+    marker on disk was this apply's."""
+    owned = False
+
+    def mutate(current: OrgState) -> Optional[OrgState]:
+        nonlocal owned
+        owned = (current.pending or {}).get("apply_id") == apply_id
+        if pending is None:
+            return dataclasses.replace(
+                current, pending=None if owned else current.pending,
+                last_applied_config_hash=applied_hash or current.last_applied_config_hash,
+            )
+        return dataclasses.replace(
+            current, pending=pending if owned or not current.pending else current.pending,
+            last_applied_config_hash=None,
+        )
+
+    update_state(paths, org_id, mutate)
+    return owned
+
+
+class OrgBusyError(OrgConfigError):
+    """Another aec process is applying, refreshing or deciding this org right now."""
+
+
+_held_ops: dict = {}  # op-lock path -> (open file, depth), for this process
+
+
+@contextmanager
+def org_operation(paths: OrgPaths):
+    """Hold the one org-operation lock across a whole enroll, apply, refresh, check, remove or decision.
+
+    A single lock for every org, taken BEFORE any org is discovered, so the set of orgs cannot
+    change between "which orgs" and "lock them". Non-blocking: if another process holds it,
+    raises ``OrgBusyError`` (nothing is held). Re-entrant within a process, so an apply that runs
+    a refresh or the propagation gate inside it does not conflict with itself."""
+    op = paths.orgs_dir / ".org-operation.lock"
+    held = _held_ops.get(op)
+    if held is not None:
+        _held_ops[op] = (held[0], held[1] + 1)
+    else:
+        op.parent.mkdir(parents=True, exist_ok=True)
+        fp = file_lock.acquire(op, blocking=False)
+        if fp is None:
+            raise OrgBusyError("another aec process is working on the enrolled orgs; try again in a moment")
+        _held_ops[op] = (fp, 1)
+    try:
+        yield
+    finally:
+        fp, depth = _held_ops[op]
+        if depth > 1:
+            _held_ops[op] = (fp, depth - 1)
+        else:
+            del _held_ops[op]
+            file_lock.release(fp)
+
+
+@contextmanager
+def org_operation_shared(paths: OrgPaths):
+    """Read-only counterpart of ``org_operation`` for ``aec org check``: writes no file.
+
+    No lock file means no operation has ever run, so nothing can hold it. An existing one is
+    opened read-only and share-locked without blocking; an exclusive holder raises ``OrgBusyError``."""
+    op = paths.orgs_dir / ".org-operation.lock"
+    if fcntl is None or op in _held_ops:
+        yield
+        return
+    if not op.exists():
+        yield
+        # An operation that started during the read creates the lock file; the read is then not a snapshot.
+        if op.exists():
+            raise OrgBusyError("an aec operation started while this check was reading; run the check again")
+        return
+    fd = os.open(op, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise OrgBusyError("another aec process is working on the enrolled orgs; try again in a moment") from exc
+        yield
+    finally:
+        os.close(fd)
 
 
 # --- All-or-nothing changes to org files ----------------------------------
