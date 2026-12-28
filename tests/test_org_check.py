@@ -131,7 +131,7 @@ def _snapshot(home: Path):
     return sorted(
         (p.relative_to(home).as_posix(), p.stat().st_mtime_ns)
         for p in home.rglob("*")
-        if p.is_file() and not p.name.endswith(".lock.op")  # an empty lock file holds no state
+        if p.is_file() and not p.name.endswith(".org-operation.lock")  # an empty lock file holds no state
     )
 
 
@@ -449,10 +449,9 @@ def test_org_operation_is_exclusive_across_processes_and_reentrant_within_one(ho
     from aec.lib.org_config.state import OrgBusyError, org_operation
 
     paths = _enroll(home)
-    lock = paths.state_lock_for(ORG)
-    op = lock.with_name(lock.name + ".op")
-    with org_operation(paths, [ORG]):
-        with org_operation(paths, [ORG]):  # re-entrant: a refresh inside an apply
+    op = paths.orgs_dir / ".org-operation.lock"
+    with org_operation(paths):
+        with org_operation(paths):  # re-entrant: a refresh inside an apply
             pass
         # still held after the inner exit: another open file description cannot take it
         with open(op, "w") as other:
@@ -461,7 +460,7 @@ def test_org_operation_is_exclusive_across_processes_and_reentrant_within_one(ho
     with open(op, "w") as other:  # released
         fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(OrgBusyError):
-            with org_operation(paths, [ORG]):  # a second holder is refused, not blocked
+            with org_operation(paths):  # a second holder is refused, not blocked
                 pass
 
 
@@ -472,13 +471,16 @@ def test_check_refresh_and_trust_rotate_refuse_while_another_process_holds_the_o
 
     paths = _enroll(home)
     _write_state(paths)
-    lock = paths.state_lock_for(ORG)
-    with open(lock.with_name(lock.name + ".op"), "w") as other:
+    with open(paths.orgs_dir / ".org-operation.lock", "w") as other:
         fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         # check never guesses mid-operation: FAIL, not PASS
         res = runner.invoke(app, ["org", "check"])
         assert res.exit_code == EXIT_PENDING and "FAIL" in res.output and "PASS" not in res.output
-        assert refresh_remote_orgs(paths) == [(ORG, "skipped: another aec process is working on this org")]
+        (_, status), = refresh_remote_orgs(paths)
+        assert status.startswith("skipped: another aec process")
+        # enroll takes the same lock, so an org cannot appear while another process works
+        res = runner.invoke(app, ["org", "enroll", str(paths.config_for(ORG)), "--allow-unsigned", "--yes"])
+        assert res.exit_code != 0 and "another aec process" in res.output
         res = runner.invoke(app, ["org", "trust-rotate", ORG, "--yes"])
         assert res.exit_code != 0 and "another aec process" in res.output
         # remove takes the same lock: it must not delete an org a rotation or apply is working on
@@ -500,19 +502,12 @@ def test_update_exits_nonzero_when_an_org_refresh_was_skipped(home, monkeypatch)
     assert update_cmd._refresh_org_configs() is False
 
 
-def test_check_fails_when_the_enrolled_orgs_change_while_it_takes_the_locks(home, monkeypatch):
-    from aec.commands import org as org_cmd
-
+def test_check_fails_when_the_org_lock_cannot_be_created(home):
     paths = _enroll(home)
     _write_state(paths)
-    real, calls = org_cmd.discover_enrolled_orgs, []
-
-    def vanishing(p):
-        calls.append(1)
-        if len(calls) >= 2:
-            raise FileNotFoundError("org yaml vanished")
-        return real(p)
-
-    monkeypatch.setattr(org_cmd, "discover_enrolled_orgs", vanishing)
-    res = runner.invoke(app, ["org", "check"])
+    paths.orgs_dir.chmod(0o500)  # read-only: the lock file cannot be created
+    try:
+        res = runner.invoke(app, ["org", "check"])
+    finally:
+        paths.orgs_dir.chmod(0o700)
     assert res.exit_code == EXIT_PENDING and "FAIL" in res.output and "PASS" not in res.output

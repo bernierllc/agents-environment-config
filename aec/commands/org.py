@@ -281,6 +281,17 @@ def perform_enroll(
     key, dns domain) needs a person at a prompt, so ``--yes`` refuses it.
     """
     paths = _paths()
+    try:
+        with org_operation(paths):
+            return _perform_enroll_locked(
+                paths, source, allow_unsigned, signature, trust_fingerprint, yes, replace
+            )
+    except OrgBusyError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=EXIT_VALIDATION) from exc
+
+
+def _perform_enroll_locked(paths, source, allow_unsigned, signature, trust_fingerprint, yes, replace) -> str:
     if replace is not None:
         if read_state(paths, replace) is None and not paths.config_for(replace).exists():
             typer.echo(f"error: org '{replace}' is not enrolled; --replace needs an enrolled org", err=True)
@@ -614,16 +625,14 @@ def refresh_remote_orgs(paths: OrgPaths) -> list[tuple[str, str]]:
     managed + verified changes are applied; everything else lands in
     ``pending`` for a person.
     """
-    enrolled_ids = [e.config.org_id for e in discover_enrolled_orgs(paths)]
     try:
-        # One lock across fetch, promote, apply and the apply_failed marker, so no other
-        # command can interleave a state write between a promotion and its apply result.
-        with org_operation(paths, enrolled_ids):
-            if sorted(e.config.org_id for e in discover_enrolled_orgs(paths)) != sorted(enrolled_ids):
-                return [(o, "skipped: the enrolled orgs changed; rerun `aec update`") for o in enrolled_ids]
+        # One lock across discovery, fetch, promote, apply and the apply_failed marker, so no other
+        # command can enroll, remove or write state between a promotion and its apply result.
+        with org_operation(paths):
+            enrolled_ids = [e.config.org_id for e in discover_enrolled_orgs(paths)]
             return _refresh_remote_orgs_locked(paths, enrolled_ids)
-    except OrgBusyError:  # another aec process is applying or refreshing: it will see the result
-        return [(o, "skipped: another aec process is working on this org") for o in enrolled_ids]
+    except OrgBusyError:  # another aec process is working on the orgs: it will see the result
+        return [("(all orgs)", "skipped: another aec process is working on the enrolled orgs")]
 
 
 def _refresh_remote_orgs_locked(paths: OrgPaths, enrolled_ids: list[str]) -> list[tuple[str, str]]:
@@ -800,17 +809,7 @@ def _org_check_failures(paths: OrgPaths, repo: Optional[Path]) -> tuple[list[str
     Holds the org operation locks while it reads, so it never mixes the files of two
     versions; if an apply or refresh is running it FAILs (fail-safe) instead of guessing."""
     try:
-        ids = [e.config.org_id for e in discover_enrolled_orgs(paths)]
-    except Exception:  # noqa: BLE001 - no org list means no locks to take; the unlocked read reports the FAIL line
-        return _org_check_failures_locked(paths, repo)
-    try:
-        with org_operation(paths, ids):
-            try:
-                locked_ids = [e.config.org_id for e in discover_enrolled_orgs(paths)]
-            except Exception as exc:  # noqa: BLE001 - enrollment changed under us: FAIL, never PASS
-                return [], [f"enrolled org config unreadable ({type(exc).__name__}: {_one_line(exc)}): rerun `aec org check`"]
-            if sorted(locked_ids) != sorted(ids):
-                return [], ["an org was enrolled or removed while checking: rerun `aec org check`"]
+        with org_operation(paths):
             return _org_check_failures_locked(paths, repo)
     except OrgBusyError as exc:
         return [], [f"{_one_line(exc)}: rerun `aec org check` once it finishes"]
@@ -947,7 +946,7 @@ def remove_cmd(
     try:
         # Same operation lock as apply, refresh and trust-rotate, so a rotation cannot recreate
         # the state of an org that is being removed. Lock files stay: other processes may hold them.
-        with org_operation(paths, [org_id]):
+        with org_operation(paths):
             # Revoke first: if it fails the org stays enrolled, so `aec org remove` can be retried.
             revoke_approved_prompts(paths, org_id)
             for p in (cfg_path, state_path):
@@ -974,7 +973,7 @@ def trust_rotate_cmd(
     paths = _paths()
     try:
         # Held from the first state read to the write, including the confirmation prompt.
-        with org_operation(paths, [org_id]):
+        with org_operation(paths):
             _trust_rotate_locked(paths, org_id, signature, yes)
     except OrgBusyError as exc:
         typer.echo(f"error: {exc}", err=True)
@@ -1190,7 +1189,7 @@ def apply_cmd(
     # One operation lock per enrolled org for the whole command (promotion, apply, decline), so a
     # refresh from `aec update` or a second apply cannot interleave with it.
     try:
-        with org_operation(paths, [e.config.org_id for e in discover_enrolled_orgs(paths)]):
+        with org_operation(paths):
             _apply_cmd_locked(paths, decline, managed, dry_run, yes)
     except OrgBusyError as exc:
         typer.echo(f"error: {exc}", err=True)

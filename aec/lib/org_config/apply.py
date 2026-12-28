@@ -481,10 +481,9 @@ def apply_org_policy(
     A second aec process applying or refreshing the same org meanwhile gets ``OrgBusyError``
     (apply) or skips it (refresh), so one apply's state writes never interleave with another's.
     """
-    from .discovery import discover_enrolled_orgs
     from .state import org_operation
 
-    with org_operation(paths, [e.config.org_id for e in discover_enrolled_orgs(paths)]):
+    with org_operation(paths):
         return _apply_org_policy_locked(
             paths, scope=scope, mode_override=mode_override, dry_run=dry_run, confirm=confirm,
             now=now, pubkey_fetcher=pubkey_fetcher, on_commit=on_commit,

@@ -203,37 +203,32 @@ _held_ops: dict = {}  # op-lock path -> (open file, depth), for this process
 
 
 @contextmanager
-def org_operation(paths: OrgPaths, org_ids):
-    """Hold the per-org operation lock across a whole apply, refresh or accept/decline.
+def org_operation(paths: OrgPaths):
+    """Hold the one org-operation lock across a whole enroll, apply, refresh, check, remove or decision.
 
-    Non-blocking: if another process holds an org, raises ``OrgBusyError`` (nothing is held).
-    Re-entrant within a process, so an apply that runs a refresh or the propagation gate inside
-    it does not conflict with itself. Orgs are taken in sorted order."""
-    taken: list = []
+    A single lock for every org, taken BEFORE any org is discovered, so the set of orgs cannot
+    change between "which orgs" and "lock them". Non-blocking: if another process holds it,
+    raises ``OrgBusyError`` (nothing is held). Re-entrant within a process, so an apply that runs
+    a refresh or the propagation gate inside it does not conflict with itself."""
+    op = paths.orgs_dir / ".org-operation.lock"
+    held = _held_ops.get(op)
+    if held is not None:
+        _held_ops[op] = (held[0], held[1] + 1)
+    else:
+        op.parent.mkdir(parents=True, exist_ok=True)
+        fp = file_lock.acquire(op, blocking=False)
+        if fp is None:
+            raise OrgBusyError("another aec process is working on the enrolled orgs; try again in a moment")
+        _held_ops[op] = (fp, 1)
     try:
-        for org_id in sorted(set(org_ids)):
-            lock = paths.state_lock_for(org_id)
-            op = lock.with_name(lock.name + ".op")
-            held = _held_ops.get(op)
-            if held is not None:
-                _held_ops[op] = (held[0], held[1] + 1)
-            else:
-                fp = file_lock.acquire(op, blocking=False)
-                if fp is None:
-                    raise OrgBusyError(
-                        f"another aec process is working on org '{org_id}'; try again in a moment"
-                    )
-                _held_ops[op] = (fp, 1)
-            taken.append(op)
         yield
     finally:
-        for op in reversed(taken):
-            fp, depth = _held_ops[op]
-            if depth > 1:
-                _held_ops[op] = (fp, depth - 1)
-            else:
-                del _held_ops[op]
-                file_lock.release(fp)
+        fp, depth = _held_ops[op]
+        if depth > 1:
+            _held_ops[op] = (fp, depth - 1)
+        else:
+            del _held_ops[op]
+            file_lock.release(fp)
 
 
 # --- All-or-nothing changes to org files ----------------------------------

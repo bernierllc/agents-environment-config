@@ -56,3 +56,7 @@ Refresh (fetch, promote, apply, apply_failed marker), `org check` and `trust-rot
 - org check and refresh re-verify enrolled-org membership under the lock; a change or unreadable config is a FAIL or skip, never PASS.
 - aec update exits non-zero when an org refresh was skipped.
 - Open: aec org enroll takes only the state lock (owner AEC, due 2027-01-15); update still prints "Everything is up to date" when an org is skipped (only the exit code changed); a read-only org directory is reported as FAIL, not relocated.
+
+### Round 15 (one org-operation lock)
+
+Rounds 2 to 15 each found a membership race because orgs were discovered before their per-org locks were taken. Replaced the per-org locks with ONE lock file (`orgs/.org-operation.lock`), taken first by enroll, apply, refresh, check, remove, decline and trust-rotate; discovery happens only inside it. Removed the membership rechecks. The earlier open item (enroll took only the state lock) is closed. Still open: the "Everything is up to date" text prints when an org refresh was skipped (owner AEC, due 2027-01-15).
