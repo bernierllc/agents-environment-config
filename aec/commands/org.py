@@ -747,6 +747,51 @@ def status_cmd(
         _print_status_for(paths, enrolled)
 
 
+def _org_check_failures(paths: OrgPaths, repo: Optional[Path]) -> tuple[list[str], list[str]]:
+    """Return (pass lines, failure reasons) for ``aec org check``."""
+    passed: list[str] = []
+    failed: list[str] = []
+    orgs = discover_enrolled_orgs(paths)
+    if not orgs:
+        failed.append("no org enrolled: run `aec org enroll <source>`")
+    for enrolled in orgs:
+        org_id = enrolled.config.org_id
+        state = read_state(paths, org_id)
+        if state is None or not state.last_applied_at:
+            failed.append(f"org '{org_id}' never applied: run `aec org apply`")
+        elif state.pending:
+            failed.append(pending_fix(state))
+        else:
+            passed.append(
+                f"org={org_id} config_version={enrolled.config.config_version} "
+                f"applied={state.last_applied_at}"
+            )
+    if repo is not None:
+        from ..lib.scope import _load_tracked_paths
+
+        if repo.resolve() not in _load_tracked_paths():
+            failed.append(f"repo {repo.resolve()} is not tracked by aec: run `aec setup` in it")
+    return passed, failed
+
+
+@app.command("check")
+def check_cmd(
+    repo: Annotated[
+        Optional[Path],
+        typer.Option("--repo", help="Also require this repo to be tracked by aec"),
+    ] = None,
+):
+    """Read-only: print one PASS line per org, or FAIL lines and exit non-zero."""
+    passed, failed = _org_check_failures(_paths(), repo)
+    if failed:
+        for reason in failed:
+            typer.echo(f"aec-org-check: FAIL {reason}")
+        raise typer.Exit(code=EXIT_PENDING)
+    where = f" repo={repo.resolve()} tracked=yes" if repo is not None else ""
+    for line in passed:
+        typer.echo(f"aec-org-check: PASS {line}{where}")
+
+
 @app.command("show")
 def show_cmd(
     org_id: str = typer.Argument(..., help="Org id to show"),
