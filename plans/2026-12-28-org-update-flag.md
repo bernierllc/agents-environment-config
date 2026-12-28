@@ -36,7 +36,9 @@ and in `aec org check`; the missing piece is evidence of which org revision each
    config bytes, the approved catalog commit, and every approved custom-source tip. Refresh today returns
    `unchanged` when only a commit moves while the YAML bytes and source tips match, and can miss a custom-source
    tip move; the build changes `_refresh_one` to compare the full revision and to stage any difference as the
-   existing `pending.kind == "review"`, so a catalog-only move is still a staged review. Approval stays per org:
+   existing `pending.kind == "review"`, so a catalog-only move is still a staged review. The existing signed `install.mode: managed` branch is
+   unchanged: it still promotes and applies automatically on any revision change, and its checkouts go stale
+   only until that auto-apply finishes. Approval stays per org:
    approving Org A's review applies A's policy to A's recorded checkouts only; Org B's staged review is untouched.
    If some checkouts fail, the org's approved revision advances, the failed checkouts get no new marker and stay
    stale, and a retry targets only the stale ones.
@@ -50,9 +52,12 @@ and in `aec org check`; the missing piece is evidence of which org revision each
    `git`) cannot tell managed from manual. `install.mode` keeps its current meaning (apply prompting, refresh
    auto-apply) and is not the signal, since a user can self-enroll a signed config that says `managed`. The signal
    is a new org-state field `delivery` (`self` or `managed`) recording who delivered the enrollment. `aec org
-   enroll` writes `self`; the managed-discovery path that reads the system-managed org directory writes `managed`
-   at read time, so existing MDM installs are classified without re-enrolling. A missing field means `self`. A
-   `managed` org is never flagged and never asks the question.
+   enroll` writes `self` unless the delivery channel passes the new `--delivery managed` option, which an IT
+   script or MDM job adds to its enroll call. AEC has no system-managed org directory, so nothing infers
+   `managed` from where the YAML sits. An existing install with no field is `self` and is flagged; an IT team
+   re-runs its enroll once with `--delivery managed` (or `aec org enroll --delivery managed` on that org) to
+   silence it. A `managed` org is never flagged and never asks the question. The build PR documents this one-time
+   step for IT.
 5. **Where it shows.** `aec org status` lists stale checkouts. `aec org check` keeps its published contract (one
    PASS line per org, or FAIL lines with exit 14) for existing automation. Staleness appears there only with an
    opt-in `--stale` flag, which adds a STALE line per checkout; exit 14 happens when an existing failure or a stale
@@ -62,8 +67,15 @@ and in `aec org check`; the missing piece is evidence of which org revision each
    `aec update` does the re-fetch.
 6. **Apply asks the scope.** In an interactive `aec org apply` for a stale org: "Just this repo or all repos this
    aec org is installed to?" `--repo-only` / `--all-repos` answer it unattended; with neither and no tty, apply the
-   current repo only and say so. "All repos" means recorded checkouts only. A recorded checkout that no longer
-   exists is skipped and reported.
+   current repo only and say so. The question and the approval are per org: with several orgs pending, apply asks
+   about each in turn, and `--org <id>` (repeatable) limits the run to the named orgs. Unattended, an org with a
+   staged review is applied only when named with `--org`; the others are listed as pending and left untouched.
+   "All repos" means recorded checkouts only. The durable list is a per-machine index, `org-checkouts.json` in the
+   org state directory, mapping `org_id` to checkout paths; apply adds a path there in the same step that writes
+   the checkout's marker, so a clone outside any discovery root is found from any other clone on that machine.
+   The marker stays the source of truth for a checkout's applied revision; the index only says where to look. A
+   recorded path that no longer exists is skipped, reported, and dropped from the index. A lost index falls back to
+   the current repo only and says so.
 7. **Discovery is read-only and separate.** `aec org check` can list git repos under project roots the user names
    (default: the parent folder of the current repo) that have no `.aec.json` and no marker, by calling the
    scanner helper behind `aec setup --all --dry-run` directly for the requested roots (not the CLI command, which
