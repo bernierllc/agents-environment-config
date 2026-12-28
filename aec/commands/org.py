@@ -281,17 +281,9 @@ def perform_enroll(
     key, dns domain) needs a person at a prompt, so ``--yes`` refuses it.
     """
     paths = _paths()
-    try:
-        with org_operation(paths):
-            return _perform_enroll_locked(
-                paths, source, allow_unsigned, signature, trust_fingerprint, yes, replace
-            )
-    except OrgBusyError as exc:
-        typer.echo(f"error: {exc}", err=True)
-        raise typer.Exit(code=EXIT_VALIDATION) from exc
-
-
-def _perform_enroll_locked(paths, source, allow_unsigned, signature, trust_fingerprint, yes, replace) -> str:
+    # Enroll takes only the per-org state lock, not the org-operation lock: it can wait on a consent
+    # prompt, which must not block checks and refreshes of every other org. Callers that enroll and
+    # then apply (`org apply --enroll`, `install --org-config`) hold org_operation around both.
     if replace is not None:
         if read_state(paths, replace) is None and not paths.config_for(replace).exists():
             typer.echo(f"error: org '{replace}' is not enrolled; --replace needs an enrolled org", err=True)
@@ -652,7 +644,12 @@ def _refresh_remote_orgs_locked(paths: OrgPaths, enrolled_ids: list[str]) -> lis
         promoted = promoted or did_promote
     if promoted:
         outcome = apply_org_policy(paths, mode_override="managed")
-        if outcome.skipped_reason in ("source_failed", "install_failed"):
+        if outcome.skipped_reason == "locked":
+            # A key rotation blocked the apply: the promoted config is enrolled but not applied.
+            for i, (org_id, status) in enumerate(results):
+                if status == "updated":
+                    results[i] = (org_id, "skipped: apply blocked by a key rotation; run aec org apply")
+        elif outcome.skipped_reason in ("source_failed", "install_failed"):
             # The new config is enrolled but not applied; keep saying so until an apply succeeds.
             reason = outcome.skipped_reason.replace("_", " ")
             for i, (org_id, status) in enumerate(results):
@@ -1184,12 +1181,12 @@ def apply_cmd(
     ``--decline <commit>`` discards it instead.
     """
     paths = _paths()
-    if decline is None and enroll:
-        perform_enroll(enroll, allow_unsigned=allow_unsigned, yes=yes)
-    # One operation lock per enrolled org for the whole command (promotion, apply, decline), so a
-    # refresh from `aec update` or a second apply cannot interleave with it.
+    # One operation lock for the whole command (enroll, promotion, apply, decline), so a refresh from
+    # `aec update`, a removal or a second apply cannot interleave with it.
     try:
         with org_operation(paths):
+            if decline is None and enroll:
+                perform_enroll(enroll, allow_unsigned=allow_unsigned, yes=yes)
             _apply_cmd_locked(paths, decline, managed, dry_run, yes)
     except OrgBusyError as exc:
         typer.echo(f"error: {exc}", err=True)

@@ -60,3 +60,16 @@ Refresh (fetch, promote, apply, apply_failed marker), `org check` and `trust-rot
 ### Round 15 (one org-operation lock)
 
 Rounds 2 to 15 each found a membership race because orgs were discovered before their per-org locks were taken. Replaced the per-org locks with ONE lock file (`orgs/.org-operation.lock`), taken first by enroll, apply, refresh, check, remove, decline and trust-rotate; discovery happens only inside it. Removed the membership rechecks. The earlier open item (enroll took only the state lock) is closed. Still open: the "Everything is up to date" text prints when an org refresh was skipped (owner AEC, due 2027-01-15).
+
+### Round 16 (enroll+apply under one lock; update honesty)
+
+Decision after 16 rounds in the same area: stop widening #291.
+
+- Enroll is back to the per-org state lock only (it can wait on a consent prompt and must not block checks and refreshes of other orgs). `org apply --enroll` and `install --org-config` hold the org-operation lock across enroll and apply, closing the gap where a removal could land between them.
+- `aec update` now reports a key-rotation-blocked apply (`skipped_reason="locked"`) as a skipped org, so it exits non-zero instead of printing "re-fetched, verified, and applied".
+- `org check` PASS means "recorded state as of the read". It is a snapshot; no read can be race-free against a later process. Documented, not patched.
+
+Open items (pre-existing AEC behavior outside `org check`; owner AEC, due 2027-01-15):
+1. The startup gate (`aec/cli.py`) can persist a legacy DNS migration, and `read_state()` can run rollback recovery, from callers that do not hold the org-operation lock (`org list`, `org status`, the pending scan after `update`).
+2. `org resolve --list` can prune a resolution against config a dry-run apply has staged and will roll back.
+3. "Everything is up to date" text can still print when a refresh was skipped.

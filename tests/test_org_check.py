@@ -478,8 +478,8 @@ def test_check_refresh_and_trust_rotate_refuse_while_another_process_holds_the_o
         assert res.exit_code == EXIT_PENDING and "FAIL" in res.output and "PASS" not in res.output
         (_, status), = refresh_remote_orgs(paths)
         assert status.startswith("skipped: another aec process")
-        # enroll takes the same lock, so an org cannot appear while another process works
-        res = runner.invoke(app, ["org", "enroll", str(paths.config_for(ORG)), "--allow-unsigned", "--yes"])
+        # apply --enroll holds the lock across enroll and apply, so it refuses before enrolling
+        res = runner.invoke(app, ["org", "apply", "--enroll", str(paths.config_for(ORG)), "--allow-unsigned", "--yes"])
         assert res.exit_code != 0 and "another aec process" in res.output
         res = runner.invoke(app, ["org", "trust-rotate", ORG, "--yes"])
         assert res.exit_code != 0 and "another aec process" in res.output
@@ -500,6 +500,27 @@ def test_update_exits_nonzero_when_an_org_refresh_was_skipped(home, monkeypatch)
     assert update_cmd._refresh_org_configs() is True
     monkeypatch.setattr(org_cmd, "refresh_remote_orgs", lambda p: [(ORG, "unchanged")])
     assert update_cmd._refresh_org_configs() is False
+
+
+def test_refresh_reports_a_rotation_blocked_apply_as_skipped(home, monkeypatch):
+    from types import SimpleNamespace
+
+    from aec.commands import org as org_cmd
+    from aec.commands import update as update_cmd
+    from aec.lib.org_config.apply import ApplyOutcome
+
+    paths = _enroll(home)
+    monkeypatch.setattr(org_cmd, "read_state", lambda p, o: SimpleNamespace(source_of_record="url"))
+    monkeypatch.setattr(org_cmd, "migrate_state", lambda p, o: SimpleNamespace(source_of_record="url"))
+    monkeypatch.setattr(org_cmd, "_refresh_one", lambda p, st: ("updated", True))
+    monkeypatch.setattr(
+        org_cmd, "apply_org_policy", lambda p, mode_override=None: ApplyOutcome(0, 0, (), [], skipped_reason="locked")
+    )
+    ((_, status),) = org_cmd._refresh_remote_orgs_locked(paths, [ORG])
+    assert status.startswith("skipped: apply blocked by a key rotation")
+    monkeypatch.setattr(org_cmd, "refresh_remote_orgs", lambda p: [(ORG, status)])
+    monkeypatch.setattr(org_cmd, "pending_orgs", lambda p: [])
+    assert update_cmd._refresh_org_configs() is True
 
 
 def test_check_fails_when_the_org_lock_cannot_be_created(home):

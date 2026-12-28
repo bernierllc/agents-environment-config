@@ -217,9 +217,18 @@ def install_cmd(
         from .lib.org_config import OrgPaths
         from .lib.org_config.apply import apply_org_policy
 
-        perform_enroll(org_config, allow_unsigned=allow_unsigned, yes=yes)
+        from .commands.org import OrgBusyError, org_operation
+
+        org_paths = OrgPaths.default()
         confirm = (lambda _policy: True) if yes else None
-        exit_for_outcome(apply_org_policy(OrgPaths.default(), confirm=confirm))
+        try:
+            with org_operation(org_paths):  # enroll and apply under one lock
+                perform_enroll(org_config, allow_unsigned=allow_unsigned, yes=yes)
+                outcome = apply_org_policy(org_paths, confirm=confirm)
+        except OrgBusyError as exc:
+            Console.error(str(exc))
+            raise typer.Exit(code=1) from exc
+        exit_for_outcome(outcome)
         return
     if not item_type and not name:
         from .commands.install import install
