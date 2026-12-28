@@ -29,7 +29,9 @@ A status flag plus a scope question on apply, not a new sync service: the data a
    - Per org: org state gains no new field; "stale" = `pending` is set, or the enrolled config hash differs from
      `last_applied_config_hash`.
    - Per repo: apply writes `<repo>/.aec/org-applied.json` with `org_id`, the applied `config_hash` and
-     `applied_at`. A repo is stale when its recorded hash differs from the org's enrolled hash. Works without
+     `applied_at`. A repo is stale when its recorded hash differs from the org's enrolled hash, or when the org has
+     a pending change (a refresh stages the new config as `pending` and leaves the enrolled hash unchanged, so a
+     hash comparison alone calls every repo current exactly when the update is announced). Works without
      `.aec.json` and on older AEC versions (an older AEC ignores the file).
    - Per machine: a list of repos an org was applied to, kept in the org's state directory, so "all repos" has a
      target list. A repo that no longer exists is skipped and reported.
@@ -49,7 +51,8 @@ A status flag plus a scope question on apply, not a new sync service: the data a
 
 ## Tests (behaviour, real files)
 
-Stale detection from hash difference; apply writes the repo marker; "all repos" applies to every recorded repo and
+Stale detection from hash difference; the sequence apply, upstream change, refresh (config staged as pending, enrolled
+hash unchanged), local status check reports every applied repo stale before anyone approves the change; apply writes the repo marker; "all repos" applies to every recorded repo and
 skips a missing one with a report; managed org never flagged; no tty and no flag falls back to current repo;
 SessionStart line reads local state and makes no network call.
 
