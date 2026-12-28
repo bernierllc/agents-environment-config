@@ -34,3 +34,7 @@ Medium. No live customers; the window is two concurrent AEC processes on one mac
 ## Done when
 
 Each of the four has a test that reproduces the interleaving or the missing plugin and fails before the fix.
+
+## Found in review round 9 (also pre-existing)
+
+- `aec update` after a failed apply that ran under a `review`/`verify_failed`/`trust_change` marker keeps that marker and loses the apply failure, so once the source serves the same config `aec update` says "up to date" while `aec org check` correctly still asks for an apply. Correct fix: pending becomes a list (or a separate `last_apply_failed` field), so a failed apply and a trust or verify marker are both recorded. Until then `org check` is the stricter, safe reader.

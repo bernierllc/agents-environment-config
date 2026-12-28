@@ -345,3 +345,18 @@ def test_malformed_applied_timestamp_is_a_fail(home):
     res = _check()
     assert res.exit_code == EXIT_PENDING, res.output
     assert "PASS" not in res.stdout
+
+
+def test_refresh_write_back_does_not_restore_a_hash_an_apply_cleared(home):
+    from aec.commands.org import _set_pending
+    from aec.lib.org_config.apply import _stamp_applied
+    from aec.lib.org_config.state import read_state
+
+    paths = _enroll(home)
+    h = discover_enrolled_orgs(paths)[0].content_hash
+    _write_state(paths)
+    stale = read_state(paths, ORG)  # a refresh read this before its fetch
+    _stamp_applied(paths, None, (), {ORG: h}, "id1")  # an apply then cleared the hash
+    _set_pending(paths, stale, {"kind": "verify_failed", "reason": "r", "items": []})
+    assert read_state(paths, ORG).last_applied_config_hash is None
+    assert _check().exit_code == EXIT_PENDING

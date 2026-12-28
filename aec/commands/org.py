@@ -430,7 +430,13 @@ def _set_pending(paths: OrgPaths, st: OrgState, pending: dict) -> OrgState:
     current = st.pending or {}
     if current.get("kind") == "trust_change" and pending["kind"] != "trust_change":
         return st
-    st = dataclasses.replace(st, pending=pending)
+    # ``st`` was read before a fetch: keep the fields an apply owns as they are on disk now, so a
+    # concurrent apply's cleared hash is not written back.
+    fresh = read_state(paths, st.org_id) or st
+    st = dataclasses.replace(
+        st, pending=pending, last_applied_config_hash=fresh.last_applied_config_hash,
+        last_applied_at=fresh.last_applied_at, source_commits=fresh.source_commits,
+    )
     write_state(paths, st)
     return st
 
