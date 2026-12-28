@@ -848,7 +848,7 @@ def _org_check_failures_locked(paths: OrgPaths, repo: Optional[Path]) -> tuple[l
         except Exception as exc:  # noqa: BLE001 - a malformed rotation record is a FAIL line, never a traceback
             failed.append(
                 f"org '{org_id}' key rotation record unreadable ({type(exc).__name__}: {_one_line(exc)}): "
-                f"restore or delete {paths.state_for(org_id)}, then run `aec org enroll --replace {org_id} <source>`"
+                f"run `aec org enroll --replace {org_id} <source>`"
             )
             continue
         if locked and not (state.pending and state.pending.get("kind") == "trust_change"):
