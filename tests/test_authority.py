@@ -50,13 +50,15 @@ def gate_args(**override):
     return out
 
 
+@pytest.mark.parametrize("key", ["merge.main.prod", "merge.staging.prod"])
 @pytest.mark.parametrize("actor", ["project_manager", "traffic_cop"])
-def test_example_accepts_canonical_and_legacy_role_name(compiled, actor):
-    assert check("merge.main.prod", "--actor", actor, "--policy", str(compiled), *gate_args()).exit_code == 0
+def test_example_accepts_canonical_and_legacy_role_name(compiled, actor, key):
+    assert check(key, "--actor", actor, "--policy", str(compiled), *gate_args()).exit_code == 0
 
 
-def test_example_rejects_unlisted_role_name(compiled):
-    assert check("merge.main.prod", "--actor", "intern", "--policy", str(compiled), *gate_args()).exit_code == 1
+@pytest.mark.parametrize("key", ["merge.main.prod", "merge.staging.prod"])
+def test_example_rejects_unlisted_role_name(compiled, key):
+    assert check(key, "--actor", "intern", "--policy", str(compiled), *gate_args()).exit_code == 1
 
 
 # --- precedence ---
