@@ -481,4 +481,38 @@ def test_check_refresh_and_trust_rotate_refuse_while_another_process_holds_the_o
         assert refresh_remote_orgs(paths) == [(ORG, "skipped: another aec process is working on this org")]
         res = runner.invoke(app, ["org", "trust-rotate", ORG, "--yes"])
         assert res.exit_code != 0 and "another aec process" in res.output
+        # remove takes the same lock: it must not delete an org a rotation or apply is working on
+        res = runner.invoke(app, ["org", "remove", ORG, "--yes"])
+        assert res.exit_code != 0 and "another aec process" in res.output
+        assert paths.config_for(ORG).exists() and paths.state_for(ORG).exists()
     assert runner.invoke(app, ["org", "check"]).exit_code == 0
+
+
+def test_update_exits_nonzero_when_an_org_refresh_was_skipped(home, monkeypatch):
+    from aec.commands import org as org_cmd
+    from aec.commands import update as update_cmd
+
+    paths = _enroll(home)
+    monkeypatch.setattr(org_cmd, "refresh_remote_orgs", lambda p: [(ORG, "skipped: another aec process is working on this org")])
+    monkeypatch.setattr(org_cmd, "pending_orgs", lambda p: [])
+    assert update_cmd._refresh_org_configs() is True
+    monkeypatch.setattr(org_cmd, "refresh_remote_orgs", lambda p: [(ORG, "unchanged")])
+    assert update_cmd._refresh_org_configs() is False
+
+
+def test_check_fails_when_the_enrolled_orgs_change_while_it_takes_the_locks(home, monkeypatch):
+    from aec.commands import org as org_cmd
+
+    paths = _enroll(home)
+    _write_state(paths)
+    real, calls = org_cmd.discover_enrolled_orgs, []
+
+    def vanishing(p):
+        calls.append(1)
+        if len(calls) >= 2:
+            raise FileNotFoundError("org yaml vanished")
+        return real(p)
+
+    monkeypatch.setattr(org_cmd, "discover_enrolled_orgs", vanishing)
+    res = runner.invoke(app, ["org", "check"])
+    assert res.exit_code == EXIT_PENDING and "FAIL" in res.output and "PASS" not in res.output

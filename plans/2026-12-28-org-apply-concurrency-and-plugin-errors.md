@@ -49,3 +49,10 @@ Each round closed one interleaving of concurrent aec processes and the next foun
 
 ### Round 13 (lock scope)
 Refresh (fetch, promote, apply, apply_failed marker), `org check` and `trust-rotate` now hold the same per-org operation lock as apply, via the shared `file_lock` helper. `org check` FAILs (never PASSes) while an operation runs. Still open: DNS refresh in the propagation gate and `aec org enroll` take only the state lock (owner AEC, due 2027-01-15).
+
+### Round 14 (membership and remove)
+
+- org remove now runs under the org operation lock (lock files are kept).
+- org check and refresh re-verify enrolled-org membership under the lock; a change or unreadable config is a FAIL or skip, never PASS.
+- aec update exits non-zero when an org refresh was skipped.
+- Open: aec org enroll takes only the state lock (owner AEC, due 2027-01-15); update still prints "Everything is up to date" when an org is skipped (only the exit code changed); a read-only org directory is reported as FAIL, not relocated.
