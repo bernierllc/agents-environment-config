@@ -378,3 +378,48 @@ def test_update_pending_decides_from_disk_and_keeps_apply_fields(home):
     assert _check().exit_code == EXIT_PENDING
     # an unchanged decision writes nothing
     assert update_pending(paths, ORG, lambda cur: (False, None)) == after
+
+
+def test_refresh_clear_leaves_a_newer_marker(home):
+    from aec.lib.org_config.state import read_state, update_pending
+
+    paths = _enroll(home)
+    old = {"kind": "verify_failed", "reason": "r", "items": []}
+    _write_state(paths, pending={"kind": "trust_change", "from": "a", "to": "b"})
+    # this refresh read ``old``; a newer refresh has since recorded a trust_change
+    update_pending(paths, ORG, lambda cur: (bool(cur) and cur == old and cur.get("kind") != "apply_failed", None))
+    assert read_state(paths, ORG).pending["kind"] == "trust_change"
+    assert _check().exit_code == EXIT_PENDING
+
+
+def test_superseded_apply_failure_is_recorded_and_clears_the_hash(home):
+    from aec.lib.org_config.apply import _stamp_applied
+    from aec.lib.org_config.state import read_state, settle_pending
+
+    paths = _enroll(home)
+    h = discover_enrolled_orgs(paths)[0].content_hash
+    _write_state(paths)
+    _stamp_applied(paths, None, (), {ORG: h}, "idA")
+    _stamp_applied(paths, None, (), {ORG: h}, "idB")
+    assert settle_pending(paths, ORG, "idB", None, applied_hash=h) is True  # B succeeds, hash restored
+    assert _check().exit_code == 0
+    failure = {"kind": "apply_failed", "reason": "installer died", "items": []}
+    assert settle_pending(paths, ORG, "idA", failure, applied_hash=h) is False  # A lost the marker, then failed
+    st = read_state(paths, ORG)
+    assert st.last_applied_config_hash is None and st.pending["kind"] == "apply_failed"
+    assert _check().exit_code == EXIT_PENDING
+
+
+def test_dns_refresh_does_not_restore_a_cleared_hash(home):
+    from aec.lib.org_config.apply import _stamp_applied
+    from aec.lib.org_config.state import read_state, update_state
+    import dataclasses
+
+    paths = _enroll(home)
+    h = discover_enrolled_orgs(paths)[0].content_hash
+    _write_state(paths)
+    stale = read_state(paths, ORG)
+    _stamp_applied(paths, None, (), {ORG: h}, "id1")
+    update_state(paths, ORG, lambda cur: dataclasses.replace(cur, last_verified_at="2026-01-01T00:00:00Z"))
+    after = read_state(paths, ORG)
+    assert stale.last_applied_config_hash == h and after.last_applied_config_hash is None

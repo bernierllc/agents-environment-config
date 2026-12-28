@@ -131,43 +131,13 @@ def write_state(paths: OrgPaths, state: OrgState) -> None:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
 
 
-def settle_pending(
-    paths: OrgPaths, org_id: str, apply_id: str, pending: Optional[dict], applied_hash: Optional[str] = None,
-) -> bool:
-    """Replace the org's pending marker only if it is still the one ``apply_id`` stamped.
+def update_state(paths: OrgPaths, org_id: str, mutate) -> Optional[OrgState]:
+    """Read-modify-write one org's state under its state lock.
 
-    The compare and the write happen under the state lock, so an apply that started later
-    (and re-stamped its own marker) is never settled by an earlier one. Returns whether
-    the marker was replaced."""
-    state_path = paths.state_for(org_id)
-    lock_path = paths.state_lock_for(org_id)
-    tmp_path = state_path.with_name(f"{state_path.name}.tmp.{os.getpid()}")
-    with open(lock_path, "w") as lock_fp:
-        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
-        try:
-            current = read_state(paths, org_id)  # lenient: a repairable value must not block settling
-            if current is None or (current.pending or {}).get("apply_id") != apply_id:
-                return False
-            # The hash is recorded only with the marker this apply owns and only on success; the
-            # stamp cleared it, so an apply that failed or lost its marker certifies nothing.
-            new = dataclasses.replace(
-                current, pending=pending,
-                last_applied_config_hash=applied_hash if pending is None and applied_hash else current.last_applied_config_hash,
-            )
-            tmp_path.write_text(json.dumps(dataclasses.asdict(new), indent=2, sort_keys=True), encoding="utf-8")
-            os.replace(tmp_path, state_path)
-            return True
-        finally:
-            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
-
-
-def update_pending(paths: OrgPaths, org_id: str, decide) -> Optional[OrgState]:
-    """Change only the org's pending marker, deciding from the marker on disk under the state lock.
-
-    ``decide(current_pending)`` returns ``(changed, new_pending)``. Every other field (the applied
-    hash, timestamps, source commits) stays as it is on disk now, so a caller that read the state
-    before a slow fetch can never write an older apply record back. Returns the state on disk
-    afterwards, or None when the org has no state."""
+    ``mutate(current)`` gets the state on disk now (read leniently, so a repairable value never
+    blocks it) and returns the new state, or None to leave it alone. A caller that read the state
+    before a slow fetch or install therefore never writes an older apply record back. Returns the
+    state on disk afterwards, or None when the org has no state."""
     state_path = paths.state_for(org_id)
     lock_path = paths.state_lock_for(org_id)
     tmp_path = state_path.with_name(f"{state_path.name}.tmp.{os.getpid()}")
@@ -177,15 +147,52 @@ def update_pending(paths: OrgPaths, org_id: str, decide) -> Optional[OrgState]:
             current = read_state(paths, org_id)
             if current is None:
                 return None
-            changed, new_pending = decide(current.pending)
-            if not changed:
+            new = mutate(current)
+            if new is None:
                 return current
-            new = dataclasses.replace(current, pending=new_pending)
             tmp_path.write_text(json.dumps(dataclasses.asdict(new), indent=2, sort_keys=True), encoding="utf-8")
             os.replace(tmp_path, state_path)
             return new
         finally:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+
+
+def update_pending(paths: OrgPaths, org_id: str, decide) -> Optional[OrgState]:
+    """Change only the pending marker: ``decide(current_pending)`` returns ``(changed, new_pending)``."""
+    def mutate(current: OrgState) -> Optional[OrgState]:
+        changed, new_pending = decide(current.pending)
+        return dataclasses.replace(current, pending=new_pending) if changed else None
+
+    return update_state(paths, org_id, mutate)
+
+
+def settle_pending(
+    paths: OrgPaths, org_id: str, apply_id: str, pending: Optional[dict], applied_hash: Optional[str] = None,
+) -> bool:
+    """Record how the apply ``apply_id`` ended. Returns whether it still owned the marker.
+
+    The owner replaces its marker, and records the applied hash only on success (the stamp cleared
+    it). An apply that lost its marker to a later one cannot certify anything, but a failure of
+    its own is never dropped: the hash stays cleared and, when no other marker is set, its failure
+    is recorded, because it may have disturbed what is installed."""
+    owned = False
+
+    def mutate(current: OrgState) -> Optional[OrgState]:
+        nonlocal owned
+        if (current.pending or {}).get("apply_id") == apply_id:
+            owned = True
+            return dataclasses.replace(
+                current, pending=pending,
+                last_applied_config_hash=applied_hash if pending is None and applied_hash else current.last_applied_config_hash,
+            )
+        if pending is None:
+            return None
+        return dataclasses.replace(
+            current, pending=current.pending or pending, last_applied_config_hash=None,
+        )
+
+    update_state(paths, org_id, mutate)
+    return owned
 
 
 # --- All-or-nothing changes to org files ----------------------------------

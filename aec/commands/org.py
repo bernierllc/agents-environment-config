@@ -511,8 +511,10 @@ def _refresh_one(paths: OrgPaths, st: OrgState) -> tuple[str, bool]:
             return "pending review", False
         # Back to the applied content: a stale review or verify failure no longer applies.
         # apply_failed stays: the enrolled config is right but still unapplied.
+        # Clear only the marker this refresh read: a newer one (trust_change, a later apply's) stays.
         update_pending(
-            paths, st.org_id, lambda cur: (bool(cur) and cur.get("kind") != "apply_failed", None)
+            paths, st.org_id,
+            lambda cur: (bool(cur) and cur == st.pending and cur.get("kind") != "apply_failed", None),
         )
         return "unchanged", False
 
