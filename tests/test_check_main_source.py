@@ -355,8 +355,12 @@ def _run_workflow_step(tmp_path, head_ref, list_fails=False, list_json=OWN_JOB_O
         "esac\n"
     )
     gh.chmod(0o755)
+    # Drop what changes how bash itself runs the step (startup file, options, exported functions)
+    # and the detector override. Everything else stays: version-manager shims for python3 need it.
+    bash_state = ("BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS", "PS4", "BASH_XTRACEFD", "EXTRA_PROTECTED_CHECKS")
+    inherited = {k: v for k, v in os.environ.items() if k not in bash_state and not k.startswith("BASH_FUNC_")}
     env = {
-        **os.environ,
+        **inherited,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "LIST_FAILS": "1" if list_fails else "",
         "LIST_JSON": list_json,
@@ -438,7 +442,10 @@ def test_an_opted_in_repo_reaches_the_trusted_replay(tmp_path):
 
 
 def test_staging_needs_no_config(tmp_path):
-    assert _run("staging") == 0
+    # Isolated work dir with no policy file: staging is admitted before any policy is read,
+    # so the result cannot depend on the policy file in pytest's cwd.
+    code, out = _run_workflow_step(tmp_path, "staging")
+    assert code == 0, out
 
 
 def test_this_repo_ships_slice_admission_off():
