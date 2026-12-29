@@ -548,6 +548,18 @@ def test_lsof_readlink_error_in_place_of_a_cwd_touches_nothing(env):
     assert wt.exists() and "cannot tell which worktrees are in use" in out, out
 
 
+def test_failed_ps_lookup_does_not_exempt_an_ssh(env, tmp_path):
+    # ps printed a mux-looking title but exited 1: the lookup failed, so the ssh still holds the worktree
+    wt = add_worktree(env["repo"], "psfail", push=True)
+    env["merged"].write_text(f"psfail {git(wt, 'rev-parse', 'HEAD')}\n")
+    _fake_ps_and_lsof(env, tmp_path, wt, "ssh: /h/.lima/default/ssh.sock [mux]")
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    (bindir / "ps").write_text("#!/bin/bash\necho 'ssh: /h/.lima/default/ssh.sock [mux]'\nexit 1\n")
+    (bindir / "ps").chmod(0o755)
+    out = run(env)
+    assert wt.exists() and "a process is running inside it: ssh 4242" in out, out
+
+
 def _fake_ps_and_lsof(env, tmp_path, wt, command_line):
     # a limactl-free setup: lsof reports an "ssh" in wt, ps reports its command line
     bindir = Path(env["env"]["PATH"].split(":")[0])
