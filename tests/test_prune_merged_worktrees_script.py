@@ -1344,6 +1344,27 @@ def test_a_worktree_directory_whose_name_contains_a_tab_is_pruned_without_a_hold
     assert not wt.exists() and "tabbed" not in git(repo, "branch", "--list", "tabbed"), out
 
 
+@pytest.mark.parametrize("dirname", ["tab\tdir", "back\\slash"], ids=["tab", "backslash"])
+def test_live_process_in_a_worktree_with_an_escaped_char_in_its_name_keeps_it(env, dirname):
+    # lsof -F prints a tab as \t and a backslash as \\: the path must be decoded before it is matched
+    repo = env["repo"]
+    wt = repo / ".worktrees" / dirname
+    git(repo, "worktree", "add", "-q", "-b", "escaped", str(wt), "main")
+    (wt / "escaped.txt").write_text("x")
+    git(wt, "add", ".")
+    git(wt, "commit", "-qm", "escaped")
+    git(wt, "push", "-q", "origin", "HEAD:refs/heads/escaped")
+    git(repo, "fetch", "-q", "origin")
+    env["merged"].write_text(f"escaped {git(wt, 'rev-parse', 'HEAD')}\n")
+    proc = subprocess.Popen(["sleep", "30"], cwd=wt)
+    try:
+        out = run(env)
+        assert wt.exists() and "a process is running inside it: sleep" in out and str(proc.pid) in out, out
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 def test_hold_matches_a_worktree_directory_whose_name_contains_a_tab(env, tmp_path):
     repo = env["repo"]
     wt = repo / ".worktrees" / "tab\tdir"

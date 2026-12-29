@@ -236,9 +236,9 @@ pr_heads() { # repo state -> "branch sha" lines; on failure prints why and retur
 # Every process cwd, once per run: a worktree with a shell, agent or dev server inside is in use.
 CAN_SEE_BUSY=1
 # One record per process cwd: pid<TAB>command<TAB>path. The path is last so a tab inside it survives;
-# an unknown command is "-", and a process whose cwd cannot be read yields no record.
+# lsof escapes tab, newline and backslash in paths, so they are decoded; an unknown command is "-", and a process whose cwd cannot be read yields no record.
 if command -v lsof >/dev/null; then
-  BUSY_RAW="$(lsof -a -d cwd -u "$(id -u)" -Fpcn 2>/dev/null | awk '/^p/{pid=substr($0,2); cmd="-"} /^c/{cmd=substr($0,2); gsub(/\t/,"",cmd); if(cmd=="")cmd="-"} /^n/{print pid "\t" cmd "\t" substr($0,2)}' | sort -u)"
+  BUSY_RAW="$(lsof -a -d cwd -u "$(id -u)" -Fpcn 2>/dev/null | awk 'function dec(s,  o,i,c,n){o="";for(i=1;i<=length(s);i++){c=substr(s,i,1);n=substr(s,i+1,1);if(c=="\\"&&n=="t"){o=o "\t";i++}else if(c=="\\"&&n=="n"){o=o "\n";i++}else if(c=="\\"&&n=="\\"){o=o "\\";i++}else o=o c}return o} /^p/{pid=substr($0,2); cmd="-"} /^c/{cmd=substr($0,2); gsub(/\t/,"",cmd); if(cmd=="")cmd="-"} /^n/{print pid "\t" cmd "\t" dec(substr($0,2))}' | sort -u)"
 elif [ -d /proc/self ]; then
   BUSY_RAW="$(for c in /proc/[0-9]*/cwd; do
     p="${c#/proc/}"; p="${p%/cwd}"
@@ -271,7 +271,7 @@ BUSY_BY=""
 is_busy() {
   BUSY_BY=""
   [ "$CAN_SEE_BUSY" = 1 ] || { BUSY_BY="unknown"; return 0; }
-  BUSY_BY="$(awk -F'\t' -v p="$1" '{path=$0; sub(/^[^\t]*\t[^\t]*\t/,"",path)} path==p || index(path, p"/")==1 {print $2 " " $1; exit}' <<<"$BUSY_CWDS")"
+  BUSY_BY="$(WT_PATH="$1" awk -F'\t' 'BEGIN{p=ENVIRON["WT_PATH"]} {path=$0; sub(/^[^\t]*\t[^\t]*\t/,"",path)} path==p || index(path, p"/")==1 {print $2 " " $1; exit}' <<<"$BUSY_CWDS")"
   [ -n "$BUSY_BY" ]
 }
 
