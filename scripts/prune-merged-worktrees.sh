@@ -241,7 +241,7 @@ CAN_SEE_BUSY=1
 # is "-", and a process whose cwd cannot be read yields no record. A failed lsof (even with partial output) is a failed listing.
 if command -v lsof >/dev/null; then
   BUSY_RAW="$(lsof -a -d cwd -u "$(id -u)" -Fpcn 2>/dev/null)" \
-    && BUSY_RAW="$(awk '/^p/{if(pend)bad=1; pend=1; pid=substr($0,2); cmd="-"} /^c/{cmd=substr($0,2); gsub(/\t/,"",cmd); if(cmd=="")cmd="-"} /^n/{pend=0; print pid "\t" cmd "\t" substr($0,2)} END{if(pend||bad)print "!"}' <<<"$BUSY_RAW" | sort -u)" \
+    && BUSY_RAW="$(awk '/^p/{if(pend)bad=1; pend=1; pid=substr($0,2); cmd="-"} /^c/{cmd=substr($0,2); gsub(/\t/,"",cmd); if(cmd=="")cmd="-"} /^n/{pend=0; if($0 ~ / \((readlink|stat): [^)]*\)$/)bad=1; print pid "\t" cmd "\t" substr($0,2)} END{if(pend||bad)print "!"}' <<<"$BUSY_RAW" | sort -u)" \
     || BUSY_RAW=""
   # a process with no cwd path (p without n) means the listing is incomplete: sentinel, same as the /proc branch
   case "$BUSY_RAW" in '!'*) BUSY_RAW="" ;; esac  # "!" sorts first

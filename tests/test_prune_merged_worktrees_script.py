@@ -537,6 +537,17 @@ def test_cwd_record_without_a_path_touches_nothing(env):
     assert wt.exists() and "cannot tell which worktrees are in use" in out, out
 
 
+def test_lsof_readlink_error_in_place_of_a_cwd_touches_nothing(env):
+    # Linux lsof exits 0 and prints the read error as the "path" when it cannot resolve a cwd
+    wt = add_worktree(env["repo"], "readerr", push=True)
+    env["merged"].write_text(f"readerr {git(wt, 'rev-parse', 'HEAD')}\n")
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    (bindir / "lsof").write_text("#!/bin/bash\nprintf 'p1\\ncinit\\nn/\\np8342\\ncnode\\nn/proc/8342/cwd (readlink: Permission denied)\\n'\n")
+    (bindir / "lsof").chmod(0o755)
+    out = run(env)
+    assert wt.exists() and "cannot tell which worktrees are in use" in out, out
+
+
 def _fake_ps_and_lsof(env, tmp_path, wt, command_line):
     # a limactl-free setup: lsof reports an "ssh" in wt, ps reports its command line
     bindir = Path(env["env"]["PATH"].split(":")[0])
