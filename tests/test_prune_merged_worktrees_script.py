@@ -201,7 +201,7 @@ def test_process_with_a_lima_like_name_still_keeps_the_worktree(env, tmp_path):
         proc.kill()
         proc.wait()
     assert wt.exists(), out
-    assert "a process is running inside it: lima-test-runner" in out
+    assert "a process is running inside it: lima-test-runne" in out  # /proc comm truncates to 15 characters
 
 
 def test_live_node_process_still_keeps_it_and_is_named(env, tmp_path):
@@ -539,11 +539,12 @@ def _fake_ps_and_lsof(env, tmp_path, wt, command_line):
     "command_line,kept",
     [
         ("ssh -i /tmp/.lima/backup-key build.example", True),
-        ("ssh -o ControlPath=.lima/default/ssh.sock host", True),
-        ("ssh -o ControlPath=/h/.lima/default/ssh.sock -N host", False),
-        ("ssh -F /h/.colima/ssh_config colima", False),
+        ("ssh deploy.example echo ControlPath=/tmp/.lima/default/ssh.sock", True),
+        ("ssh -o ControlPath=/h/.lima/default/ssh.sock -N host", True),
+        ("ssh: /h/.lima/default/ssh.sock [mux]", False),
+        ("ssh: /h/.colima/_lima/colima/ssh.sock [mux]", False),
     ],
-    ids=["key-under-lima-keeps", "relative-controlpath-keeps", "lima-socket-ignored", "colima-config-ignored"],
+    ids=["key-under-lima-keeps", "remote-command-text-keeps", "plain-controlpath-keeps", "lima-mux-ignored", "colima-mux-ignored"],
 )
 def test_ssh_is_a_vm_daemon_only_with_an_absolute_lima_or_colima_path(env, tmp_path, command_line, kept):
     wt = add_worktree(env["repo"], "sshtree", push=True)

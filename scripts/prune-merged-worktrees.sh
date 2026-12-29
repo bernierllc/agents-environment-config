@@ -244,14 +244,21 @@ if command -v lsof >/dev/null; then
     && BUSY_RAW="$(awk '/^p/{pid=substr($0,2); cmd="-"} /^c/{cmd=substr($0,2); gsub(/\t/,"",cmd); if(cmd=="")cmd="-"} /^n/{print pid "\t" cmd "\t" substr($0,2)}' <<<"$BUSY_RAW" | sort -u)" \
     || BUSY_RAW=""
 elif [ -d /proc/self ]; then
-  BUSY_RAW="$(for c in /proc/[0-9]*/cwd; do
-    p="${c#/proc/}"; p="${p%/cwd}"
-    d="$(readlink "$c" 2>/dev/null)" || continue
-    [ -n "$d" ] || continue
-    case "$d" in *$'\t'*|*$'\n'*) d='\x' ;; esac  # a tab or newline would split the record: flag it like an lsof escape
-    n="$(tr -d '\t\n' <"/proc/$p/comm" 2>/dev/null)"; [ -n "$n" ] || n=-
-    printf '%s\t%s\t%s\n' "$p" "$n" "$d"
-  done | sort -u)"
+  # a function, not an inline $( ): bash 3.2 mis-parses $'\t' inside a command substitution
+  proc_cwd_records() {
+    local c p d n
+    for c in /proc/[0-9]*/cwd; do
+      p="${c#/proc/}"; p="${p%/cwd}"
+      [ -O "/proc/$p" ] || continue  # same scope as lsof -u: only this user's processes
+      d="$(readlink "$c" 2>/dev/null)" || { [ -e "/proc/$p" ] && echo '!'; continue; }  # unreadable but alive: sentinel, listing failed
+      [ -n "$d" ] || continue
+      d="${d//$'\t'/\\t}"; d="${d//$'\n'/\\n}"  # spelled like lsof does, so the prefix survives and the record is flagged
+      n="$(tr -d '\t\n' <"/proc/$p/comm" 2>/dev/null)"; [ -n "$n" ] || n=-
+      printf '%s\t%s\t%s\n' "$p" "$n" "$d"
+    done
+  }
+  BUSY_RAW="$(proc_cwd_records | sort -u)"
+  case "$BUSY_RAW" in '!'*) BUSY_RAW="" ;; esac
 else
   BUSY_RAW=""
 fi
@@ -268,9 +275,10 @@ while IFS=$'\t' read -r bpid bcmd bpath; do
   [ -n "$bpath" ] || continue
   case "$bcmd" in
     limactl|colima|qemu-system-*) continue ;;
-    # an ssh is a VM daemon only when it names an absolute Lima/Colima control socket or config; a key path under .lima is not enough
+    # an ssh is a VM daemon only when its process title is the multiplexing master of a Lima/Colima socket
+    # ("ssh: /abs/.colima/.../ssh.sock [mux]"); a path or text elsewhere on its command line is not enough
     ssh) case "$(ps -o command= -p "$bpid" 2>/dev/null)" in
-           *ControlPath=/*/.lima/*ssh.sock*|*ControlPath=/*/.colima/*ssh.sock*|*" -F /"*/.lima/*|*" -F /"*/.colima/*) continue ;;
+           "ssh: /"*/.lima/*ssh.sock*|"ssh: /"*/.colima/*ssh.sock*) continue ;;
          esac ;;
   esac
   case "$bpath" in *\\*|*^*) BUSY_ESCAPED=1 ;; esac
