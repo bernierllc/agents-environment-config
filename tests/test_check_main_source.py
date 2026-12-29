@@ -355,10 +355,10 @@ def _run_workflow_step(tmp_path, head_ref, list_fails=False, list_json=OWN_JOB_O
         "esac\n"
     )
     gh.chmod(0o755)
-    # Drop shell-startup and detector overrides so the developer's environment cannot change the result.
-    inherited = {k: v for k, v in os.environ.items() if k not in ("BASH_ENV", "ENV", "EXTRA_PROTECTED_CHECKS")}
+    # Start from a minimal environment (allowlist), so no shell option, startup file, exported
+    # function or detector override from the developer's shell can change the result.
     env = {
-        **inherited,
+        "HOME": str(tmp_path),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "LIST_FAILS": "1" if list_fails else "",
         "LIST_JSON": list_json,
