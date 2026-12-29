@@ -17,7 +17,7 @@
 # and lsof or /proc to see busy worktrees (without either, nothing is touched).
 # Kept and reported: dirty worktrees, unpushed commits, open-PR branches, busy or recent worktrees.
 # Busy = a process whose cwd is inside the tree; the refusal line names it (command and pid). VM daemons
-# (limactl, colima, lima, qemu, vz, and ssh run by a Lima/Colima instance) hold a cwd but run no work, so they are ignored.
+# (limactl, colima, qemu-system-*, and ssh run against a Lima/Colima instance directory) hold a cwd but run no work, so they are ignored.
 # A second pass deletes local branches that no worktree holds any more on the merged proof (merged PR, tip == merged head,
 # no open PR; never main, master, staging, develop or the default branch).
 # Submodules of a scanned checkout are scanned like any repo (their worktrees live under the submodule, e.g.
@@ -235,10 +235,18 @@ pr_heads() { # repo state -> "branch sha" lines; on failure prints why and retur
 
 # Every process cwd, once per run: a worktree with a shell, agent or dev server inside is in use.
 CAN_SEE_BUSY=1
+# One record per process cwd: pid<TAB>command<TAB>path. The path is last so a tab inside it survives;
+# an unknown command is "-", and a process whose cwd cannot be read yields no record.
 if command -v lsof >/dev/null; then
-  BUSY_RAW="$(lsof -a -d cwd -u "$(id -u)" -Fpcn 2>/dev/null | awk '/^p/{pid=substr($0,2)} /^c/{cmd=substr($0,2)} /^n/{print substr($0,2) "\t" cmd "\t" pid}' | sort -u)"
+  BUSY_RAW="$(lsof -a -d cwd -u "$(id -u)" -Fpcn 2>/dev/null | awk '/^p/{pid=substr($0,2); cmd="-"} /^c/{cmd=substr($0,2); gsub(/\t/,"",cmd); if(cmd=="")cmd="-"} /^n/{print pid "\t" cmd "\t" substr($0,2)}' | sort -u)"
 elif [ -d /proc/self ]; then
-  BUSY_RAW="$(for c in /proc/[0-9]*/cwd; do p="${c#/proc/}"; p="${p%/cwd}"; printf '%s\t%s\t%s\n' "$(readlink "$c")" "$(cat "/proc/$p/comm" 2>/dev/null)" "$p"; done 2>/dev/null | sort -u)"
+  BUSY_RAW="$(for c in /proc/[0-9]*/cwd; do
+    p="${c#/proc/}"; p="${p%/cwd}"
+    d="$(readlink "$c" 2>/dev/null)" || continue
+    [ -n "$d" ] || continue
+    n="$(tr -d '\t\n' <"/proc/$p/comm" 2>/dev/null)"; [ -n "$n" ] || n=-
+    printf '%s\t%s\t%s\n' "$p" "$n" "$d"
+  done | sort -u)"
 else
   BUSY_RAW=""
 fi
@@ -246,23 +254,24 @@ fi
 if [ -z "$BUSY_RAW" ]; then
   CAN_SEE_BUSY=0; echo "could not list process cwds (lsof or /proc): cannot tell which worktrees are in use, leaving all of them alone"
 fi
-# A VM daemon (Lima, Colima, QEMU) keeps its cwd in whatever tree started it but runs no work there.
-# Match by process name; ssh only when its command line belongs to a Lima/Colima instance.
+# A VM daemon keeps its cwd in whatever tree started it but runs no work there. Only a positively identified
+# one is ignored: the exact limactl or colima executable, qemu-system-*, or an ssh whose command line runs
+# against a Lima or Colima instance directory. Anything else, however named, keeps the worktree.
 BUSY_CWDS=""
-while IFS=$'\t' read -r bpath bcmd bpid; do
+while IFS=$'\t' read -r bpid bcmd bpath; do
   [ -n "$bpath" ] || continue
   case "$bcmd" in
-    limactl*|colima*|lima*|qemu*|vz*) continue ;;
-    ssh) case "$(ps -o command= -p "$bpid" 2>/dev/null)" in */.lima/*|*/.colima*) continue ;; esac ;;
+    limactl|colima|qemu-system-*) continue ;;
+    ssh) case "$(ps -o command= -p "$bpid" 2>/dev/null)" in */.lima/*|*/.colima/*) continue ;; esac ;;
   esac
-  BUSY_CWDS+="$bpath"$'\t'"$bcmd $bpid"$'\n'
+  BUSY_CWDS+="$bpid"$'\t'"$bcmd"$'\t'"$bpath"$'\n'
 done <<<"$BUSY_RAW"
-# sets BUSY_BY to the first "cmd pid" inside $1; "unknown" when the process list could not be read
+# sets BUSY_BY to "cmd pid" of the first process inside $1; "unknown" when the process list could not be read
 BUSY_BY=""
 is_busy() {
   BUSY_BY=""
   [ "$CAN_SEE_BUSY" = 1 ] || { BUSY_BY="unknown"; return 0; }
-  BUSY_BY="$(awk -F'\t' -v p="$1" '$1==p || index($1, p"/")==1 {print $2; exit}' <<<"$BUSY_CWDS")"
+  BUSY_BY="$(awk -F'\t' -v p="$1" '{path=$0; sub(/^[^\t]*\t[^\t]*\t/,"",path)} path==p || index(path, p"/")==1 {print $2 " " $1; exit}' <<<"$BUSY_CWDS")"
   [ -n "$BUSY_BY" ]
 }
 

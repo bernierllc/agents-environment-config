@@ -181,10 +181,27 @@ def test_vm_daemon_inside_a_worktree_does_not_keep_it(env, tmp_path):
     env["merged"].write_text(f"vmholder {git(wt, 'rev-parse', 'HEAD')}\n")
     proc = _named_sleeper(tmp_path, "limactl", wt)
     try:
+        assert proc.poll() is None  # the holder is really running
+        out = run(env)
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait()
+    assert not wt.exists(), out
+
+
+def test_process_with_a_lima_like_name_still_keeps_the_worktree(env, tmp_path):
+    wt = add_worktree(env["repo"], "limalike", push=True)
+    env["merged"].write_text(f"limalike {git(wt, 'rev-parse', 'HEAD')}\n")
+    proc = _named_sleeper(tmp_path, "lima-test-runner", wt)
+    try:
+        assert proc.poll() is None
         out = run(env)
     finally:
         proc.kill()
-    assert not wt.exists(), out
+        proc.wait()
+    assert wt.exists(), out
+    assert "a process is running inside it: lima-test-runner" in out
 
 
 def test_live_node_process_still_keeps_it_and_is_named(env, tmp_path):
