@@ -526,6 +526,17 @@ def test_partial_process_listing_then_failure_touches_nothing(env):
     assert wt.exists() and "cannot tell which worktrees are in use" in out, out
 
 
+def test_cwd_record_without_a_path_touches_nothing(env):
+    # lsof exited 0 but one process printed its cwd fd with no name: that holder is unknown
+    wt = add_worktree(env["repo"], "nopath", push=True)
+    env["merged"].write_text(f"nopath {git(wt, 'rev-parse', 'HEAD')}\n")
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    (bindir / "lsof").write_text("#!/bin/bash\nprintf 'p1\\ncinit\\nn/\\np2\\ncnode\\n'\n")
+    (bindir / "lsof").chmod(0o755)
+    out = run(env)
+    assert wt.exists() and "cannot tell which worktrees are in use" in out, out
+
+
 def _fake_ps_and_lsof(env, tmp_path, wt, command_line):
     # a limactl-free setup: lsof reports an "ssh" in wt, ps reports its command line
     bindir = Path(env["env"]["PATH"].split(":")[0])
@@ -543,8 +554,9 @@ def _fake_ps_and_lsof(env, tmp_path, wt, command_line):
         ("ssh -o ControlPath=/h/.lima/default/ssh.sock -N host", True),
         ("ssh: /h/.lima/default/ssh.sock [mux]", False),
         ("ssh: /h/.colima/_lima/colima/ssh.sock [mux]", False),
+        ("ssh: /h/.lima/default/ssh.sock.proxy", True),
     ],
-    ids=["key-under-lima-keeps", "remote-command-text-keeps", "plain-controlpath-keeps", "lima-mux-ignored", "colima-mux-ignored"],
+    ids=["key-under-lima-keeps", "remote-command-text-keeps", "plain-controlpath-keeps", "lima-mux-ignored", "colima-mux-ignored", "title-with-suffix-keeps"],
 )
 def test_ssh_is_a_vm_daemon_only_with_an_absolute_lima_or_colima_path(env, tmp_path, command_line, kept):
     wt = add_worktree(env["repo"], "sshtree", push=True)

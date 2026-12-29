@@ -241,8 +241,10 @@ CAN_SEE_BUSY=1
 # is "-", and a process whose cwd cannot be read yields no record. A failed lsof (even with partial output) is a failed listing.
 if command -v lsof >/dev/null; then
   BUSY_RAW="$(lsof -a -d cwd -u "$(id -u)" -Fpcn 2>/dev/null)" \
-    && BUSY_RAW="$(awk '/^p/{pid=substr($0,2); cmd="-"} /^c/{cmd=substr($0,2); gsub(/\t/,"",cmd); if(cmd=="")cmd="-"} /^n/{print pid "\t" cmd "\t" substr($0,2)}' <<<"$BUSY_RAW" | sort -u)" \
+    && BUSY_RAW="$(awk '/^p/{if(pend)bad=1; pend=1; pid=substr($0,2); cmd="-"} /^c/{cmd=substr($0,2); gsub(/\t/,"",cmd); if(cmd=="")cmd="-"} /^n/{pend=0; print pid "\t" cmd "\t" substr($0,2)} END{if(pend||bad)print "!"}' <<<"$BUSY_RAW" | sort -u)" \
     || BUSY_RAW=""
+  # a process with no cwd path (p without n) means the listing is incomplete: sentinel, same as the /proc branch
+  case "$BUSY_RAW" in '!'*) BUSY_RAW="" ;; esac  # "!" sorts first
 elif [ -d /proc/self ]; then
   # a function, not an inline $( ): bash 3.2 mis-parses $'\t' inside a command substitution
   proc_cwd_records() {
@@ -250,7 +252,8 @@ elif [ -d /proc/self ]; then
     for c in /proc/[0-9]*/cwd; do
       p="${c#/proc/}"; p="${p%/cwd}"
       [ -O "/proc/$p" ] || continue  # same scope as lsof -u: only this user's processes
-      d="$(readlink "$c" 2>/dev/null)" || { [ -e "/proc/$p" ] && echo '!'; continue; }  # unreadable but alive: sentinel, listing failed
+      # a zombie has no cwd and is no work; any other unreadable-but-alive process: sentinel, listing failed
+      d="$(readlink "$c" 2>/dev/null)" || { grep -q '^State:[[:space:]]*Z' "/proc/$p/status" 2>/dev/null || { [ -e "/proc/$p" ] && echo '!'; }; continue; }
       [ -n "$d" ] || continue
       d="${d//$'\t'/\\t}"; d="${d//$'\n'/\\n}"  # spelled like lsof does, so the prefix survives and the record is flagged
       n="$(tr -d '\t\n' <"/proc/$p/comm" 2>/dev/null)"; [ -n "$n" ] || n=-
@@ -278,7 +281,7 @@ while IFS=$'\t' read -r bpid bcmd bpath; do
     # an ssh is a VM daemon only when its process title is the multiplexing master of a Lima/Colima socket
     # ("ssh: /abs/.colima/.../ssh.sock [mux]"); a path or text elsewhere on its command line is not enough
     ssh) case "$(ps -o command= -p "$bpid" 2>/dev/null)" in
-           "ssh: /"*/.lima/*ssh.sock*|"ssh: /"*/.colima/*ssh.sock*) continue ;;
+           "ssh: /"*/.lima/*ssh.sock" [mux]"|"ssh: /"*/.colima/*ssh.sock" [mux]") continue ;;
          esac ;;
   esac
   case "$bpath" in *\\*|*^*) BUSY_ESCAPED=1 ;; esac
