@@ -16,6 +16,8 @@
 # Works on macOS and Linux. Needs gh to remove worktrees (without it, only node_modules is stripped)
 # and lsof or /proc to see busy worktrees (without either, nothing is touched).
 # Kept and reported: dirty worktrees, unpushed commits, open-PR branches, busy or recent worktrees.
+# Busy = a process whose cwd is inside the tree; the refusal line names it (command and pid). VM daemons
+# (limactl, colima, lima, qemu, vz, and ssh run by a Lima/Colima instance) hold a cwd but run no work, so they are ignored.
 # A second pass deletes local branches that no worktree holds any more on the merged proof (merged PR, tip == merged head,
 # no open PR; never main, master, staging, develop or the default branch).
 # Submodules of a scanned checkout are scanned like any repo (their worktrees live under the submodule, e.g.
@@ -234,17 +236,35 @@ pr_heads() { # repo state -> "branch sha" lines; on failure prints why and retur
 # Every process cwd, once per run: a worktree with a shell, agent or dev server inside is in use.
 CAN_SEE_BUSY=1
 if command -v lsof >/dev/null; then
-  BUSY_CWDS="$(lsof -a -d cwd -u "$(id -u)" -Fn 2>/dev/null | sed -n 's/^n//p' | sort -u)"
+  BUSY_RAW="$(lsof -a -d cwd -u "$(id -u)" -Fpcn 2>/dev/null | awk '/^p/{pid=substr($0,2)} /^c/{cmd=substr($0,2)} /^n/{print substr($0,2) "\t" cmd "\t" pid}' | sort -u)"
 elif [ -d /proc/self ]; then
-  BUSY_CWDS="$(for c in /proc/[0-9]*/cwd; do readlink "$c"; done 2>/dev/null | sort -u)"
+  BUSY_RAW="$(for c in /proc/[0-9]*/cwd; do p="${c#/proc/}"; p="${p%/cwd}"; printf '%s\t%s\t%s\n' "$(readlink "$c")" "$(cat "/proc/$p/comm" 2>/dev/null)" "$p"; done 2>/dev/null | sort -u)"
 else
-  BUSY_CWDS=""
+  BUSY_RAW=""
 fi
 # this script's own process always has a cwd, so an empty list means collection failed
-if [ -z "$BUSY_CWDS" ]; then
+if [ -z "$BUSY_RAW" ]; then
   CAN_SEE_BUSY=0; echo "could not list process cwds (lsof or /proc): cannot tell which worktrees are in use, leaving all of them alone"
 fi
-is_busy() { [ "$CAN_SEE_BUSY" = 1 ] || return 0; awk -v p="$1" '$0==p || index($0, p"/")==1 {f=1; exit} END{exit !f}' <<<"$BUSY_CWDS"; }
+# A VM daemon (Lima, Colima, QEMU) keeps its cwd in whatever tree started it but runs no work there.
+# Match by process name; ssh only when its command line belongs to a Lima/Colima instance.
+BUSY_CWDS=""
+while IFS=$'\t' read -r bpath bcmd bpid; do
+  [ -n "$bpath" ] || continue
+  case "$bcmd" in
+    limactl*|colima*|lima*|qemu*|vz*) continue ;;
+    ssh) case "$(ps -o command= -p "$bpid" 2>/dev/null)" in */.lima/*|*/.colima*) continue ;; esac ;;
+  esac
+  BUSY_CWDS+="$bpath"$'\t'"$bcmd $bpid"$'\n'
+done <<<"$BUSY_RAW"
+# sets BUSY_BY to the first "cmd pid" inside $1; "unknown" when the process list could not be read
+BUSY_BY=""
+is_busy() {
+  BUSY_BY=""
+  [ "$CAN_SEE_BUSY" = 1 ] || { BUSY_BY="unknown"; return 0; }
+  BUSY_BY="$(awk -F'\t' -v p="$1" '$1==p || index($1, p"/")==1 {print $2; exit}' <<<"$BUSY_CWDS")"
+  [ -n "$BUSY_BY" ]
+}
 
 # Hours since git last touched the worktree (checkout, commit, add, status with a refresh).
 idle_hours() {
@@ -550,7 +570,7 @@ scan_repo() { # main checkout of a repo or submodule
         label="${branch:-detached}"
         # a hold outranks everything below: no removal, no branch deletion, no node_modules stripping
         if why="$(held_reason "$path" "$branch")"; then echo "keep    $path  (held: $why)"; continue; fi
-        if is_busy "$path"; then echo "keep    $path  ($label: a process is running inside it)"; continue; fi
+        if is_busy "$path"; then echo "keep    $path  ($label: a process is running inside it: $BUSY_BY)"; continue; fi
         idle="$(idle_hours "$path")"
         removed=0
         # every path below that leaves the worktree in place says why (keepwhy), so no worktree is skipped silently

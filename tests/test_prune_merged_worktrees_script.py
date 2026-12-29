@@ -163,6 +163,40 @@ def test_worktree_with_a_process_inside_is_left_alone(env):
         proc.kill()
     assert wt.exists() and (wt / "node_modules").exists(), out
     assert "a process is running inside it" in out
+    assert "sleep" in out and str(proc.pid) in out  # the refusal names its holder
+
+
+def _named_sleeper(tmp_path, name, cwd):
+    """A sleeping process whose executable name is `name` (a copy of sleep: a symlink reports the target's name)."""
+    exe = tmp_path / "bin" / name
+    exe.parent.mkdir(exist_ok=True)
+    shutil.copy(shutil.which("sleep"), exe)
+    if shutil.which("codesign"):  # macOS kills a copied platform binary unless it is re-signed
+        subprocess.run(["codesign", "-s", "-", "--force", str(exe)], check=True, capture_output=True)
+    return subprocess.Popen([str(exe), "30"], cwd=cwd)
+
+
+def test_vm_daemon_inside_a_worktree_does_not_keep_it(env, tmp_path):
+    wt = add_worktree(env["repo"], "vmholder", push=True)
+    env["merged"].write_text(f"vmholder {git(wt, 'rev-parse', 'HEAD')}\n")
+    proc = _named_sleeper(tmp_path, "limactl", wt)
+    try:
+        out = run(env)
+    finally:
+        proc.kill()
+    assert not wt.exists(), out
+
+
+def test_live_node_process_still_keeps_it_and_is_named(env, tmp_path):
+    wt = add_worktree(env["repo"], "nodeholder", push=True)
+    env["merged"].write_text(f"nodeholder {git(wt, 'rev-parse', 'HEAD')}\n")
+    proc = _named_sleeper(tmp_path, "node", wt)
+    try:
+        out = run(env)
+    finally:
+        proc.kill()
+    assert wt.exists(), out
+    assert f"a process is running inside it: node {proc.pid}" in out
 
 
 def test_dry_run_changes_nothing(env):
