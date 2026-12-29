@@ -280,7 +280,8 @@ while IFS=$'\t' read -r bpid bcmd bpath; do
     limactl|colima|qemu-system-*) continue ;;
     # an ssh is a VM daemon only when its process title is the multiplexing master of a Lima/Colima socket
     # ("ssh: /abs/.colima/.../ssh.sock [mux]"); a path or text elsewhere on its command line is not enough
-    ssh) case "$(ps -o command= -p "$bpid" 2>/dev/null)" in
+    ssh) btitle="$(ps -o command= -p "$bpid" 2>/dev/null)"; btitle="${btitle%"${btitle##*[![:space:]]}"}"  # macOS ps pads the title
+         case "$btitle" in
            "ssh: /"*/.lima/*ssh.sock" [mux]"|"ssh: /"*/.colima/*ssh.sock" [mux]") continue ;;
          esac ;;
   esac

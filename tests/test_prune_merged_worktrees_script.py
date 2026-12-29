@@ -553,7 +553,7 @@ def _fake_ps_and_lsof(env, tmp_path, wt, command_line):
     bindir = Path(env["env"]["PATH"].split(":")[0])
     (bindir / "lsof").write_text(f"#!/bin/bash\nprintf 'p4242\\ncssh\\nn{wt}\\n'\n")
     (bindir / "lsof").chmod(0o755)
-    (bindir / "ps").write_text(f"#!/bin/bash\necho '{command_line}'\n")
+    (bindir / "ps").write_text(f"#!/bin/bash\necho '{command_line}    '\n")  # macOS ps pads the title with spaces
     (bindir / "ps").chmod(0o755)
 
 
