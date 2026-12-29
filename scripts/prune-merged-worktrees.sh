@@ -236,14 +236,19 @@ pr_heads() { # repo state -> "branch sha" lines; on failure prints why and retur
 # Every process cwd, once per run: a worktree with a shell, agent or dev server inside is in use.
 CAN_SEE_BUSY=1
 # One record per process cwd: pid<TAB>command<TAB>path. The path is last so a tab inside it survives;
-# lsof escapes tab, newline and backslash in paths, so they are decoded; an unknown command is "-", and a process whose cwd cannot be read yields no record.
+# lsof prints unusual bytes in a path as escapes (\t, \n, \\, \xHH, ^A), which are not decoded here: such a record is
+# flagged and, for a worktree whose own name is unusual, treated as "cannot tell" (see is_busy). An unknown command
+# is "-", and a process whose cwd cannot be read yields no record. A failed lsof (even with partial output) is a failed listing.
 if command -v lsof >/dev/null; then
-  BUSY_RAW="$(lsof -a -d cwd -u "$(id -u)" -Fpcn 2>/dev/null | awk 'function dec(s,  o,i,c,n){o="";for(i=1;i<=length(s);i++){c=substr(s,i,1);n=substr(s,i+1,1);if(c=="\\"&&n=="t"){o=o "\t";i++}else if(c=="\\"&&n=="n"){o=o "\n";i++}else if(c=="\\"&&n=="\\"){o=o "\\";i++}else o=o c}return o} /^p/{pid=substr($0,2); cmd="-"} /^c/{cmd=substr($0,2); gsub(/\t/,"",cmd); if(cmd=="")cmd="-"} /^n/{print pid "\t" cmd "\t" dec(substr($0,2))}' | sort -u)"
+  BUSY_RAW="$(lsof -a -d cwd -u "$(id -u)" -Fpcn 2>/dev/null)" \
+    && BUSY_RAW="$(awk '/^p/{pid=substr($0,2); cmd="-"} /^c/{cmd=substr($0,2); gsub(/\t/,"",cmd); if(cmd=="")cmd="-"} /^n/{print pid "\t" cmd "\t" substr($0,2)}' <<<"$BUSY_RAW" | sort -u)" \
+    || BUSY_RAW=""
 elif [ -d /proc/self ]; then
   BUSY_RAW="$(for c in /proc/[0-9]*/cwd; do
     p="${c#/proc/}"; p="${p%/cwd}"
     d="$(readlink "$c" 2>/dev/null)" || continue
     [ -n "$d" ] || continue
+    case "$d" in *$'\t'*|*$'\n'*) d='\x' ;; esac  # a tab or newline would split the record: flag it like an lsof escape
     n="$(tr -d '\t\n' <"/proc/$p/comm" 2>/dev/null)"; [ -n "$n" ] || n=-
     printf '%s\t%s\t%s\n' "$p" "$n" "$d"
   done | sort -u)"
@@ -258,12 +263,17 @@ fi
 # one is ignored: the exact limactl or colima executable, qemu-system-*, or an ssh whose command line runs
 # against a Lima or Colima instance directory. Anything else, however named, keeps the worktree.
 BUSY_CWDS=""
+BUSY_ESCAPED=0
 while IFS=$'\t' read -r bpid bcmd bpath; do
   [ -n "$bpath" ] || continue
   case "$bcmd" in
     limactl|colima|qemu-system-*) continue ;;
-    ssh) case "$(ps -o command= -p "$bpid" 2>/dev/null)" in */.lima/*|*/.colima/*) continue ;; esac ;;
+    # an ssh is a VM daemon only when it names an absolute Lima/Colima control socket or config; a key path under .lima is not enough
+    ssh) case "$(ps -o command= -p "$bpid" 2>/dev/null)" in
+           *ControlPath=/*/.lima/*ssh.sock*|*ControlPath=/*/.colima/*ssh.sock*|*" -F /"*/.lima/*|*" -F /"*/.colima/*) continue ;;
+         esac ;;
   esac
+  case "$bpath" in *\\*|*^*) BUSY_ESCAPED=1 ;; esac
   BUSY_CWDS+="$bpid"$'\t'"$bcmd"$'\t'"$bpath"$'\n'
 done <<<"$BUSY_RAW"
 # sets BUSY_BY to "cmd pid" of the first process inside $1; "unknown" when the process list could not be read
@@ -272,7 +282,10 @@ is_busy() {
   BUSY_BY=""
   [ "$CAN_SEE_BUSY" = 1 ] || { BUSY_BY="unknown"; return 0; }
   BUSY_BY="$(WT_PATH="$1" awk -F'\t' 'BEGIN{p=ENVIRON["WT_PATH"]} {path=$0; sub(/^[^\t]*\t[^\t]*\t/,"",path)} path==p || index(path, p"/")==1 {print $2 " " $1; exit}' <<<"$BUSY_CWDS")"
-  [ -n "$BUSY_BY" ]
+  [ -n "$BUSY_BY" ] && return 0
+  # an escaped cwd cannot be matched to a worktree whose own name has unusual characters: keep it rather than guess
+  case "$1" in *[!A-Za-z0-9\ ._/+@,:=-]*) [ "$BUSY_ESCAPED" = 1 ] && { BUSY_BY="unknown (a process cwd with escaped characters)"; return 0; } ;; esac
+  return 1
 }
 
 # Hours since git last touched the worktree (checkout, commit, add, status with a refresh).
