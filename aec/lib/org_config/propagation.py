@@ -141,7 +141,7 @@ def run_propagation_gate(
     pubkey cache is fresh, keeping the common path off the wire.
     """
     from .rotation import rotation_status
-    from .state import read_state, write_state
+    from .state import read_state, update_state
 
     now = now or _now_iso()
     if pubkey_fetcher is None:
@@ -189,12 +189,14 @@ def run_propagation_gate(
                 pending = None
             else:
                 if pending:
-                    st = dataclasses.replace(st, key_rotation_pending=pending)
-                    write_state(paths, st)
+                    st = update_state(
+                        paths, cfg.org_id, lambda cur: dataclasses.replace(cur, key_rotation_pending=pending)
+                    ) or st
                     rotations_detected.append(cfg.org_id)
                 else:
-                    st = dataclasses.replace(st, last_verified_at=now)
-                    write_state(paths, st)
+                    st = update_state(
+                        paths, cfg.org_id, lambda cur: dataclasses.replace(cur, last_verified_at=now)
+                    ) or st
 
         rs = rotation_status(pending=st.key_rotation_pending, now=now, org_id=cfg.org_id)
         if rs.state == "warn":

@@ -1,0 +1,22 @@
+{
+  "schema": "loadout/v1",
+  "item_type": "plugin",
+  "name": "adoption-planner",
+  "version": "0.1.0",
+  "description": "Plan how an existing repository adopts a service platform: inventory the repo, map each capability to a catalog service or a gap, and write slices as a plan.",
+  "source": "https://github.com/bernierllc/agents-environment-config",
+  "homepage": "https://github.com/bernierllc/agents-environment-config/tree/main/plugins/adoption-planner",
+  "license": "MIT",
+  "supports": ["claude"],
+  "usage": "In Claude Code, run /adoption-planner:adoption-planner with a goal, or ask the adoption-planner agent to plan a repository.",
+  "install_type": "marketplace",
+  "install": {
+    "marketplace": "bernierllc/agents-environment-config",
+    "plugin": "adoption-planner@bernier-environment-config"
+  },
+  "uninstall": {
+    "tools": {
+      "claude": { "run": ["claude", "plugin", "uninstall", "adoption-planner@bernier-environment-config"] }
+    }
+  }
+}

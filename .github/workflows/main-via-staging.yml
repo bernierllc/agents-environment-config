@@ -82,7 +82,7 @@ jobs:
   guard:
     # This job IS the required check: its exit code is the guard result.
     name: PRs into main must come from staging
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }} # holds the checks-App key; vars is set by people with write access or org admins, never by a PR; CI_RUNNER must be an ephemeral one-job-per-VM runner, or one that never runs PR code (review-gate SKILL.md, 5.4.0)
     # The App id (variable) and private key (secret) exist only in this Environment, limited to main and staging.
     environment: guard-checks
     steps:
