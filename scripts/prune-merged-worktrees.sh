@@ -16,6 +16,8 @@
 # Works on macOS and Linux. Needs gh to remove worktrees (without it, only node_modules is stripped)
 # and lsof or /proc to see busy worktrees (without either, nothing is touched).
 # Kept and reported: dirty worktrees, unpushed commits, open-PR branches, busy or recent worktrees.
+# Busy = a process whose cwd is inside the tree; the refusal line names it (command and pid). VM daemons
+# (limactl, colima, qemu-system-*, and ssh run against a Lima/Colima instance directory) hold a cwd but run no work, so they are ignored.
 # A second pass deletes local branches that no worktree holds any more on the merged proof (merged PR, tip == merged head,
 # no open PR; never main, master, staging, develop or the default branch).
 # Submodules of a scanned checkout are scanned like any repo (their worktrees live under the submodule, e.g.
@@ -233,18 +235,70 @@ pr_heads() { # repo state -> "branch sha" lines; on failure prints why and retur
 
 # Every process cwd, once per run: a worktree with a shell, agent or dev server inside is in use.
 CAN_SEE_BUSY=1
+# One record per process cwd: pid<TAB>command<TAB>path. The path is last so a tab inside it survives;
+# lsof prints unusual bytes in a path as escapes (\t, \n, \\, \xHH, ^A), which are not decoded here: such a record is
+# flagged and, for a worktree whose own name is unusual, treated as "cannot tell" (see is_busy). An unknown command
+# is "-", and a process whose cwd cannot be read yields no record. A failed lsof (even with partial output) is a failed listing.
 if command -v lsof >/dev/null; then
-  BUSY_CWDS="$(lsof -a -d cwd -u "$(id -u)" -Fn 2>/dev/null | sed -n 's/^n//p' | sort -u)"
+  BUSY_RAW="$(lsof -a -d cwd -u "$(id -u)" -Fpcn 2>/dev/null)" \
+    && BUSY_RAW="$(awk '/^p/{if(pend)bad=1; pend=1; pid=substr($0,2); cmd="-"} /^c/{cmd=substr($0,2); gsub(/\t/,"",cmd); if(cmd=="")cmd="-"} /^n/{pend=0; if($0 ~ / \((readlink|stat): [^)]*\)$/)bad=1; print pid "\t" cmd "\t" substr($0,2)} END{if(pend||bad)print "!"}' <<<"$BUSY_RAW" | sort -u)" \
+    || BUSY_RAW=""
+  # a process with no cwd path (p without n) means the listing is incomplete: sentinel, same as the /proc branch
+  case "$BUSY_RAW" in '!'*) BUSY_RAW="" ;; esac  # "!" sorts first
 elif [ -d /proc/self ]; then
-  BUSY_CWDS="$(for c in /proc/[0-9]*/cwd; do readlink "$c"; done 2>/dev/null | sort -u)"
+  # a function, not an inline $( ): bash 3.2 mis-parses $'\t' inside a command substitution
+  proc_cwd_records() {
+    local c p d n
+    for c in /proc/[0-9]*/cwd; do
+      p="${c#/proc/}"; p="${p%/cwd}"
+      [ -O "/proc/$p" ] || continue  # same scope as lsof -u: only this user's processes
+      # a zombie has no cwd and is no work; any other unreadable-but-alive process: sentinel, listing failed
+      d="$(readlink "$c" 2>/dev/null)" || { grep -q '^State:[[:space:]]*Z' "/proc/$p/status" 2>/dev/null || { [ -e "/proc/$p" ] && echo '!'; }; continue; }
+      [ -n "$d" ] || continue
+      d="${d//$'\t'/\\t}"; d="${d//$'\n'/\\n}"  # spelled like lsof does, so the prefix survives and the record is flagged
+      n="$(tr -d '\t\n' <"/proc/$p/comm" 2>/dev/null)"; [ -n "$n" ] || n=-
+      printf '%s\t%s\t%s\n' "$p" "$n" "$d"
+    done
+  }
+  BUSY_RAW="$(proc_cwd_records | sort -u)"
+  case "$BUSY_RAW" in '!'*) BUSY_RAW="" ;; esac
 else
-  BUSY_CWDS=""
+  BUSY_RAW=""
 fi
 # this script's own process always has a cwd, so an empty list means collection failed
-if [ -z "$BUSY_CWDS" ]; then
+if [ -z "$BUSY_RAW" ]; then
   CAN_SEE_BUSY=0; echo "could not list process cwds (lsof or /proc): cannot tell which worktrees are in use, leaving all of them alone"
 fi
-is_busy() { [ "$CAN_SEE_BUSY" = 1 ] || return 0; awk -v p="$1" '$0==p || index($0, p"/")==1 {f=1; exit} END{exit !f}' <<<"$BUSY_CWDS"; }
+# A VM daemon keeps its cwd in whatever tree started it but runs no work there. Only a positively identified
+# one is ignored: the exact limactl or colima executable, qemu-system-*, or an ssh whose command line runs
+# against a Lima or Colima instance directory. Anything else, however named, keeps the worktree.
+BUSY_CWDS=""
+BUSY_ESCAPED=0
+while IFS=$'\t' read -r bpid bcmd bpath; do
+  [ -n "$bpath" ] || continue
+  case "$bcmd" in
+    limactl|colima|qemu-system-*) continue ;;
+    # an ssh is a VM daemon only when its process title is the multiplexing master of a Lima/Colima socket
+    # ("ssh: /abs/.colima/.../ssh.sock [mux]"); a path or text elsewhere on its command line is not enough
+    ssh) btitle="$(ps -o command= -p "$bpid" 2>/dev/null)" || btitle=""; btitle="${btitle%"${btitle##*[![:space:]]}"}"  # macOS ps pads the title
+         case "$btitle" in
+           "ssh: /"*/.lima/*ssh.sock" [mux]"|"ssh: /"*/.colima/*ssh.sock" [mux]") continue ;;
+         esac ;;
+  esac
+  case "$bpath" in *\\*|*^*) BUSY_ESCAPED=1 ;; esac
+  BUSY_CWDS+="$bpid"$'\t'"$bcmd"$'\t'"$bpath"$'\n'
+done <<<"$BUSY_RAW"
+# sets BUSY_BY to "cmd pid" of the first process inside $1; "unknown" when the process list could not be read
+BUSY_BY=""
+is_busy() {
+  BUSY_BY=""
+  [ "$CAN_SEE_BUSY" = 1 ] || { BUSY_BY="unknown"; return 0; }
+  BUSY_BY="$(WT_PATH="$1" awk -F'\t' 'BEGIN{p=ENVIRON["WT_PATH"]} {path=$0; sub(/^[^\t]*\t[^\t]*\t/,"",path)} path==p || index(path, p"/")==1 {print $2 " " $1; exit}' <<<"$BUSY_CWDS")"
+  [ -n "$BUSY_BY" ] && return 0
+  # an escaped cwd cannot be matched to a worktree whose own name has unusual characters: keep it rather than guess
+  case "$1" in *[!A-Za-z0-9\ ._/+@,:=-]*) [ "$BUSY_ESCAPED" = 1 ] && { BUSY_BY="unknown (a process cwd with escaped characters)"; return 0; } ;; esac
+  return 1
+}
 
 # Hours since git last touched the worktree (checkout, commit, add, status with a refresh).
 idle_hours() {
@@ -550,7 +604,7 @@ scan_repo() { # main checkout of a repo or submodule
         label="${branch:-detached}"
         # a hold outranks everything below: no removal, no branch deletion, no node_modules stripping
         if why="$(held_reason "$path" "$branch")"; then echo "keep    $path  (held: $why)"; continue; fi
-        if is_busy "$path"; then echo "keep    $path  ($label: a process is running inside it)"; continue; fi
+        if is_busy "$path"; then echo "keep    $path  ($label: a process is running inside it: $BUSY_BY)"; continue; fi
         idle="$(idle_hours "$path")"
         removed=0
         # every path below that leaves the worktree in place says why (keepwhy), so no worktree is skipped silently

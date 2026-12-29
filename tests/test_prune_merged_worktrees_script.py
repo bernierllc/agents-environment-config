@@ -163,6 +163,57 @@ def test_worktree_with_a_process_inside_is_left_alone(env):
         proc.kill()
     assert wt.exists() and (wt / "node_modules").exists(), out
     assert "a process is running inside it" in out
+    assert "sleep" in out and str(proc.pid) in out  # the refusal names its holder
+
+
+def _named_sleeper(tmp_path, name, cwd):
+    """A sleeping process whose executable name is `name` (a copy of sleep: a symlink reports the target's name)."""
+    exe = tmp_path / "bin" / name
+    exe.parent.mkdir(exist_ok=True)
+    shutil.copy(shutil.which("sleep"), exe)
+    if shutil.which("codesign"):  # macOS kills a copied platform binary unless it is re-signed
+        subprocess.run(["codesign", "-s", "-", "--force", str(exe)], check=True, capture_output=True)
+    return subprocess.Popen([str(exe), "30"], cwd=cwd)
+
+
+def test_vm_daemon_inside_a_worktree_does_not_keep_it(env, tmp_path):
+    wt = add_worktree(env["repo"], "vmholder", push=True)
+    env["merged"].write_text(f"vmholder {git(wt, 'rev-parse', 'HEAD')}\n")
+    proc = _named_sleeper(tmp_path, "limactl", wt)
+    try:
+        assert proc.poll() is None  # the holder is really running
+        out = run(env)
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait()
+    assert not wt.exists(), out
+
+
+def test_process_with_a_lima_like_name_still_keeps_the_worktree(env, tmp_path):
+    wt = add_worktree(env["repo"], "limalike", push=True)
+    env["merged"].write_text(f"limalike {git(wt, 'rev-parse', 'HEAD')}\n")
+    proc = _named_sleeper(tmp_path, "lima-test-runner", wt)
+    try:
+        assert proc.poll() is None
+        out = run(env)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert wt.exists(), out
+    assert "a process is running inside it: lima-test-runne" in out  # /proc comm truncates to 15 characters
+
+
+def test_live_node_process_still_keeps_it_and_is_named(env, tmp_path):
+    wt = add_worktree(env["repo"], "nodeholder", push=True)
+    env["merged"].write_text(f"nodeholder {git(wt, 'rev-parse', 'HEAD')}\n")
+    proc = _named_sleeper(tmp_path, "node", wt)
+    try:
+        out = run(env)
+    finally:
+        proc.kill()
+    assert wt.exists(), out
+    assert f"a process is running inside it: node {proc.pid}" in out
 
 
 def test_dry_run_changes_nothing(env):
@@ -462,6 +513,80 @@ def test_failed_process_listing_touches_nothing(env, tmp_path):
     out = run(env)
     assert wt.exists() and (wt / "node_modules").exists(), out
     assert "cannot tell which worktrees are in use" in out
+
+
+def test_partial_process_listing_then_failure_touches_nothing(env):
+    # lsof printed one unrelated cwd, then failed: the holder may be among the missing records
+    wt = add_worktree(env["repo"], "partial", push=True)
+    env["merged"].write_text(f"partial {git(wt, 'rev-parse', 'HEAD')}\n")
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    (bindir / "lsof").write_text("#!/bin/bash\nprintf 'p1\\ncinit\\nn/\\n'\nexit 1\n")
+    (bindir / "lsof").chmod(0o755)
+    out = run(env)
+    assert wt.exists() and "cannot tell which worktrees are in use" in out, out
+
+
+def test_cwd_record_without_a_path_touches_nothing(env):
+    # lsof exited 0 but one process printed its cwd fd with no name: that holder is unknown
+    wt = add_worktree(env["repo"], "nopath", push=True)
+    env["merged"].write_text(f"nopath {git(wt, 'rev-parse', 'HEAD')}\n")
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    (bindir / "lsof").write_text("#!/bin/bash\nprintf 'p1\\ncinit\\nn/\\np2\\ncnode\\n'\n")
+    (bindir / "lsof").chmod(0o755)
+    out = run(env)
+    assert wt.exists() and "cannot tell which worktrees are in use" in out, out
+
+
+def test_lsof_readlink_error_in_place_of_a_cwd_touches_nothing(env):
+    # Linux lsof exits 0 and prints the read error as the "path" when it cannot resolve a cwd
+    wt = add_worktree(env["repo"], "readerr", push=True)
+    env["merged"].write_text(f"readerr {git(wt, 'rev-parse', 'HEAD')}\n")
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    (bindir / "lsof").write_text("#!/bin/bash\nprintf 'p1\\ncinit\\nn/\\np8342\\ncnode\\nn/proc/8342/cwd (readlink: Permission denied)\\n'\n")
+    (bindir / "lsof").chmod(0o755)
+    out = run(env)
+    assert wt.exists() and "cannot tell which worktrees are in use" in out, out
+
+
+def test_failed_ps_lookup_does_not_exempt_an_ssh(env, tmp_path):
+    # ps printed a mux-looking title but exited 1: the lookup failed, so the ssh still holds the worktree
+    wt = add_worktree(env["repo"], "psfail", push=True)
+    env["merged"].write_text(f"psfail {git(wt, 'rev-parse', 'HEAD')}\n")
+    _fake_ps_and_lsof(env, tmp_path, wt, "ssh: /h/.lima/default/ssh.sock [mux]")
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    (bindir / "ps").write_text("#!/bin/bash\necho 'ssh: /h/.lima/default/ssh.sock [mux]'\nexit 1\n")
+    (bindir / "ps").chmod(0o755)
+    out = run(env)
+    assert wt.exists() and "a process is running inside it: ssh 4242" in out, out
+
+
+def _fake_ps_and_lsof(env, tmp_path, wt, command_line):
+    # a limactl-free setup: lsof reports an "ssh" in wt, ps reports its command line
+    bindir = Path(env["env"]["PATH"].split(":")[0])
+    (bindir / "lsof").write_text(f"#!/bin/bash\nprintf 'p4242\\ncssh\\nn{wt}\\n'\n")
+    (bindir / "lsof").chmod(0o755)
+    (bindir / "ps").write_text(f"#!/bin/bash\necho '{command_line}    '\n")  # macOS ps pads the title with spaces
+    (bindir / "ps").chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "command_line,kept",
+    [
+        ("ssh -i /tmp/.lima/backup-key build.example", True),
+        ("ssh deploy.example echo ControlPath=/tmp/.lima/default/ssh.sock", True),
+        ("ssh -o ControlPath=/h/.lima/default/ssh.sock -N host", True),
+        ("ssh: /h/.lima/default/ssh.sock [mux]", False),
+        ("ssh: /h/.colima/_lima/colima/ssh.sock [mux]", False),
+        ("ssh: /h/.lima/default/ssh.sock.proxy", True),
+    ],
+    ids=["key-under-lima-keeps", "remote-command-text-keeps", "plain-controlpath-keeps", "lima-mux-ignored", "colima-mux-ignored", "title-with-suffix-keeps"],
+)
+def test_ssh_is_a_vm_daemon_only_with_an_absolute_lima_or_colima_path(env, tmp_path, command_line, kept):
+    wt = add_worktree(env["repo"], "sshtree", push=True)
+    env["merged"].write_text(f"sshtree {git(wt, 'rev-parse', 'HEAD')}\n")
+    _fake_ps_and_lsof(env, tmp_path, wt, command_line)
+    out = run(env)
+    assert wt.exists() == kept, out
 
 
 def test_node_modules_holding_a_git_checkout_is_not_stripped(env):
@@ -1291,6 +1416,27 @@ def test_a_worktree_directory_whose_name_contains_a_tab_is_pruned_without_a_hold
     env["merged"].write_text(f"tabbed {git(wt, 'rev-parse', 'HEAD')}\n")
     out = run(env)
     assert not wt.exists() and "tabbed" not in git(repo, "branch", "--list", "tabbed"), out
+
+
+@pytest.mark.parametrize("dirname", ["tab\tdir", "back\\slash"], ids=["tab", "backslash"])
+def test_live_process_in_a_worktree_with_an_escaped_char_in_its_name_keeps_it(env, dirname):
+    # lsof -F prints a tab as \t and a backslash as \\: such a cwd is not decoded, so a worktree with an unusual name is kept
+    repo = env["repo"]
+    wt = repo / ".worktrees" / dirname
+    git(repo, "worktree", "add", "-q", "-b", "escaped", str(wt), "main")
+    (wt / "escaped.txt").write_text("x")
+    git(wt, "add", ".")
+    git(wt, "commit", "-qm", "escaped")
+    git(wt, "push", "-q", "origin", "HEAD:refs/heads/escaped")
+    git(repo, "fetch", "-q", "origin")
+    env["merged"].write_text(f"escaped {git(wt, 'rev-parse', 'HEAD')}\n")
+    proc = subprocess.Popen(["sleep", "30"], cwd=wt)
+    try:
+        out = run(env)
+        assert wt.exists() and "a process is running inside it" in out, out
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 def test_hold_matches_a_worktree_directory_whose_name_contains_a_tab(env, tmp_path):
