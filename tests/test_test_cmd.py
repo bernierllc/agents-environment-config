@@ -208,7 +208,7 @@ class TestRunTestDetect:
             saved_data.update(data)
 
         monkeypatch.setattr(
-            "aec.commands.test_detect_impl.load_aec_json",
+            "aec.commands.test_detect_impl.read_aec_json",
             lambda p: {},
         )
         monkeypatch.setattr(
@@ -270,7 +270,7 @@ class TestRunTestDetect:
             saved_data.update(data)
 
         monkeypatch.setattr(
-            "aec.commands.test_detect_impl.load_aec_json",
+            "aec.commands.test_detect_impl.read_aec_json",
             lambda p: {
                 "test": {
                     "suites": {"legacy": {"command": "echo legacy", "cleanup": None}},
