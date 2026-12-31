@@ -78,7 +78,7 @@ def active_ports(lsof_text: str) -> Set[int]:
 
 def group_containers(inspect: list) -> Dict[str, dict]:
     """`docker inspect <running ids>` -> {group key: {kind, target, names, ports, udp, auto_remove, anon,
-    state_key}}. state_key is the group key plus a hash of its container ids.
+    state_key}}. state_key is the group key plus a hash of its container ids and their StartedAt.
 
     Raises ValueError when the JSON does not have docker inspect's shape.
     """
@@ -206,19 +206,26 @@ def read_lsof() -> str:
         # failed outright; only output that is there can tell the two apart
         if (e.stdout or "").strip():
             return e.stdout
+        if e.returncode == 1 and not (e.stderr or "").strip():
+            return ""  # lsof exits 1 silently when there are no established connections at all
         raise RuntimeError(f"lsof returned nothing: {why(e)}") from e
     except (subprocess.SubprocessError, OSError) as e:
         raise RuntimeError(f"lsof failed: {why(e)}") from e
 
 
+def inspect_groups(ids: List[str], env: dict) -> Dict[str, dict]:
+    return group_containers(json.loads(run(["docker", "inspect", *ids], env, 60))) if ids else {}
+
+
 def main() -> int:
     STATE.parent.mkdir(parents=True, exist_ok=True)
-    with STATE.with_name(STATE.name + ".lock").open("w") as lock:  # released on close, even on a crash
+    fd = os.open(STATE.with_name(STATE.name + ".lock"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a") as lock:  # released on close, even on a crash
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("stop-idle-containers: another run holds the lock, so this one did nothing", file=sys.stderr)
-            return 1
+        except BlockingIOError:  # a long stop can outlast the schedule interval; that run finishes the job
+            print("stop-idle-containers: another run holds the lock, so this one did nothing")
+            return 0
         return run_once()
 
 
@@ -257,7 +264,7 @@ def run_once() -> int:
         print(f"stop-idle-containers: docker ps failed, stopping nothing: {why(e)}", file=sys.stderr)
         return 1
     try:
-        groups = group_containers(json.loads(run(["docker", "inspect", *ids], env, 60))) if ids else {}
+        groups = inspect_groups(ids, env)
         active = read_lsof()
     except (subprocess.SubprocessError, OSError, ValueError, RuntimeError) as e:
         # json.JSONDecodeError is a ValueError
@@ -274,6 +281,23 @@ def run_once() -> int:
         print(n)
 
     ok = True
+    interrupted = False
+    try:
+        ok = stop_groups(stop, groups, new_state, now, env)
+    except KeyboardInterrupt:  # keep the clocks of what was already handled
+        interrupted = True
+
+
+    tmp = STATE.with_name(STATE.name + ".tmp")
+    tmp.write_text(json.dumps(new_state, indent=1, sort_keys=True))
+    os.replace(tmp, STATE)
+    print(f"stop-idle-containers: {len(groups)} groups, {len(stop)} idle {idle_s / 3600:g}h+, "
+          f"{'stopping enabled' if ENABLED else 'report only'}")
+    return 130 if interrupted else 0 if ok else 1
+
+
+def stop_groups(stop: List[str], groups: Dict[str, dict], new_state: dict, now: float, env: dict) -> bool:
+    ok = True
     for key in stop:
         g = groups[key]
         idle_h = (now - new_state[g["state_key"]]) / 3600
@@ -283,6 +307,21 @@ def run_once() -> int:
             continue
         if not ENABLED:
             print(f"would stop {key} (idle {idle_h:.1f}h): {' '.join(cmd)}  [set STOP_IDLE_CONTAINERS=1]")
+            continue
+        try:  # the group may have been restarted since the first sample, or during an earlier stop
+            current = inspect_groups(run(["docker", "ps", "-q", "--no-trunc"], env, 30).split(), env).get(key)
+        except (subprocess.SubprocessError, OSError, ValueError) as e:
+            print(f"FAILED to re-inspect {key} before stopping, kept it: {why(e)}", file=sys.stderr)
+            ok = False
+            continue
+        if current is None:
+            print(f"skip {key}: no longer running")
+            del new_state[g["state_key"]]
+            continue
+        if current["state_key"] != g["state_key"]:
+            print(f"skip {key}: restarted or recreated during this run, clock reset")
+            del new_state[g["state_key"]]
+            new_state[current["state_key"]] = time.time()
             continue
         try:  # a client may have connected since the first sample, or during an earlier stop
             in_use = g["ports"] & active_ports(read_lsof())
@@ -301,13 +340,7 @@ def run_once() -> int:
         except (subprocess.SubprocessError, OSError) as e:
             print(f"FAILED to stop {key}: {why(e)}", file=sys.stderr)
             ok = False
-
-    tmp = STATE.with_name(STATE.name + ".tmp")
-    tmp.write_text(json.dumps(new_state, indent=1, sort_keys=True))
-    os.replace(tmp, STATE)
-    print(f"stop-idle-containers: {len(groups)} groups, {len(stop)} idle {idle_s / 3600:g}h+, "
-          f"{'stopping enabled' if ENABLED else 'report only'}")
-    return 0 if ok else 1
+    return ok
 
 
 if __name__ == "__main__":

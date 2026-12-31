@@ -173,6 +173,7 @@ def test_report_only_by_default(docker, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "would stop compose:app" in out and "would stop container:loose-db" in out
     assert "would stop supabase:shop" not in out and "would stop container:lan-db" not in out
+    assert oct(docker["state"].with_name("state.json.lock").stat().st_mode & 0o777) == "0o600"
 
 
 def test_enabled_stops_idle_groups_on_the_pinned_socket(docker, monkeypatch):
@@ -208,7 +209,7 @@ def test_bad_idle_hours_stop_nothing(docker, monkeypatch, hours):
     ("inspect", '{"Name": "x"}'),
     ("lsof", FileNotFoundError(2, "No such file or directory")),
     ("lsof", subprocess.TimeoutExpired(["lsof"], 60)),
-    ("lsof", subprocess.CalledProcessError(1, ["lsof"], output="")),  # exit 1 with nothing: a failure
+    ("lsof", subprocess.CalledProcessError(1, ["lsof"], output="", stderr="lsof: WARNING: can't stat()\n")),
 ])
 def test_unreadable_inputs_stop_nothing(docker, monkeypatch, capsys, which, value):
     monkeypatch.setattr(sic, "ENABLED", True)
@@ -305,14 +306,14 @@ def test_a_failed_recheck_keeps_the_group_and_fails_the_run(docker, monkeypatch)
     assert stops(docker["calls"]) == []
 
 
-def test_an_overlapping_run_exits_1_and_does_nothing(docker, monkeypatch, capsys):
+def test_an_overlapping_run_exits_0_and_does_nothing(docker, monkeypatch, capsys):
     monkeypatch.setattr(sic, "ENABLED", True)
     before = docker["state"].read_text()
     with docker["state"].with_name("state.json.lock").open("w") as held:
         sic.fcntl.flock(held, sic.fcntl.LOCK_EX | sic.fcntl.LOCK_NB)
-        assert sic.main() == 1
+        assert sic.main() == 0
     assert docker["calls"] == [] and docker["state"].read_text() == before
-    assert "another run holds the lock" in capsys.readouterr().err
+    assert "another run holds the lock" in capsys.readouterr().out
 
 
 def test_unreadable_state_file_exits_1(docker, monkeypatch, capsys):
@@ -329,3 +330,50 @@ def test_a_restarted_container_starts_a_fresh_clock():
                  for c in INSPECT]
     assert (sic.group_containers(restarted)["container:loose-db"]["state_key"]
             != sic.group_containers(INSPECT)["container:loose-db"]["state_key"])
+
+
+RESTARTED = json.dumps([dict(c, State={"StartedAt": "2026-12-31T19:30:00Z"}) if c["Name"] == "/loose-db" else c
+                        for c in INSPECT])
+
+
+@pytest.mark.parametrize("when", ["before the first stop", "during the first stop"])
+def test_a_group_restarted_during_the_run_is_kept_with_a_fresh_clock(docker, monkeypatch, when):
+    monkeypatch.setattr(sic, "ENABLED", True)
+    inner = sic.run
+
+    def restart_loose_db(cmd, env=None, timeout=120):
+        if when == "before the first stop" and cmd[0] == "lsof":
+            docker["fake"]["inspect"] = RESTARTED  # restarted while the first sample was taken
+        if "compose" in cmd:
+            docker["fake"]["inspect"] = RESTARTED  # restarted while compose:app was stopping
+        return inner(cmd, env, timeout)
+
+    monkeypatch.setattr(sic, "run", restart_loose_db)
+    assert sic.main() == 0
+    assert stops(docker["calls"]) == [["docker", "compose", "-p", "app", "stop"]]
+    state = json.loads(docker["state"].read_text())
+    old = sic.group_containers(INSPECT)["container:loose-db"]["state_key"]
+    new = sic.group_containers(json.loads(RESTARTED))["container:loose-db"]["state_key"]
+    assert old not in state and state[new] > sic.time.time() - 60
+
+
+def test_no_established_connections_at_all_is_idle_not_a_failure(docker, monkeypatch):
+    monkeypatch.setattr(sic, "ENABLED", True)
+    docker["fake"]["lsof"] = subprocess.CalledProcessError(1, ["lsof"], output="", stderr="")  # real lsof, none
+    assert sic.main() == 0
+    assert ["docker", "stop", "loose-db"] in stops(docker["calls"])
+
+
+def test_an_interrupted_run_saves_its_clocks_and_exits_130(docker, monkeypatch):
+    monkeypatch.setattr(sic, "ENABLED", True)
+    inner = sic.run
+
+    def interrupt_second_stop(cmd, env=None, timeout=120):
+        if cmd[:2] == ["docker", "stop"]:
+            raise KeyboardInterrupt
+        return inner(cmd, env, timeout)
+
+    monkeypatch.setattr(sic, "run", interrupt_second_stop)
+    assert sic.main() == 130
+    state = json.loads(docker["state"].read_text())
+    assert sic.group_containers(INSPECT)["compose:app"]["state_key"] not in state  # stopped before the interrupt

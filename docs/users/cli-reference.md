@@ -200,4 +200,4 @@ Most operations are available through both the Python CLI and shell scripts:
 | Health check | `aec doctor` | — |
 | Install git hooks | — | `scripts/install-git-hooks.sh` |
 | Cleanup hung processes | — | `scripts/cleanup-hung-processes.sh` (macOS/Linux) or `scripts/cleanup-hung-processes.ps1` (Windows) |
-| Stop idle local containers | — | `scripts/stop-idle-containers.py` (see [Raycast integration](raycast.md#stopping-idle-containers)) |
+| Stop idle local containers | — | `scripts/stop-idle-containers.py` (macOS/Linux; see [Raycast integration](raycast.md#stopping-idle-containers)) |
