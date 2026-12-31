@@ -8,6 +8,7 @@ import pytest
 from typer.testing import CliRunner
 
 from aec.cli import app
+from aec.lib.hooks import user_drift
 from aec.lib.hooks.drift import Drift
 from aec.lib.hooks.user_drift import shipped_guards, verify_user_hooks
 from aec.lib.sources import get_source_dirs
@@ -34,8 +35,11 @@ def home(tmp_path, monkeypatch) -> Path:
 
 
 @pytest.fixture
-def skills(tmp_path) -> Path:
+def skills(tmp_path, monkeypatch) -> Path:
     root = tmp_path / "skills"
+    monkeypatch.setattr(user_drift, "_SHIPPED_HOOKS", {
+        "alpha": ("alpha-guard.py",), "pair": ("pair-guard.py", "pair_helper_guard.py"),
+    })
     _write(root / "alpha" / "SKILL.md", "---\nversion: 2.0.0\n---\n")
     _write(root / "alpha" / "scripts" / "alpha-guard.py", "HOOK_VERSION = '2.0.0'\n")
     _write(root / "pair" / "scripts" / "pair-guard.py", "a\n")
@@ -112,10 +116,56 @@ def test_missing_sibling_guard_is_reported(home, skills):
     }
 
 
-@pytest.mark.parametrize("settings", [".gemini/settings.json", ".cursor/hooks.json"])
-def test_other_agents_settings_are_read(home, skills, settings):
-    _wire(home, "python3 ~/x/alpha-guard.py", settings=settings)
+def test_gemini_settings_are_read(home, skills):
+    _wire(home, "python3 ~/x/alpha-guard.py", settings=".gemini/settings.json")
     assert _statuses(home, skills) == {"alpha-guard.py": Drift.MISSING}
+
+
+def _cursor(home: Path, *commands: str) -> None:
+    entries = [{"command": c} for c in commands]
+    _write(home / ".cursor/hooks.json",
+           json.dumps({"version": 1, "hooks": {"beforeShellExecution": entries}}))
+
+
+@pytest.mark.parametrize("command", ["./hooks/alpha-guard.py", "python3 hooks/alpha-guard.py"])
+@pytest.mark.parametrize("installed,expected", [
+    ("HOOK_VERSION = '2.0.0'\n", Drift.OK),
+    ("HOOK_VERSION = '2.0.0'\nimport sys\n", Drift.MODIFIED),
+])
+def test_cursor_relative_paths_resolve_against_its_config_dir(home, skills, command,
+                                                              installed, expected):
+    _write(home / ".cursor/hooks/alpha-guard.py", installed)
+    _cursor(home, command)
+    assert [(h.path.name, h.status) for h in verify_user_hooks(home, skills)] == [
+        ("alpha-guard.py", expected)
+    ]
+
+
+def test_cursor_run_script_name_is_not_a_relative_path(home, skills):
+    _cursor(home, "aec run-script skill:alpha alpha-guard.py")
+    assert [h.path for h in verify_user_hooks(home, skills)] == [
+        home / ".claude/skills/alpha/scripts/alpha-guard.py"
+    ]
+
+
+def test_claude_local_settings_are_read(home, skills):
+    _write(home / ".claude/settings.json", "{}")
+    _wire(home, "python3 ~/.claude/hooks/alpha-guard.py", settings=".claude/settings.local.json")
+
+    [hook] = verify_user_hooks(home, skills)
+
+    assert hook.status is Drift.MISSING and "settings.local.json" in hook.detail
+
+
+@pytest.mark.parametrize("flag_file", [".claude/settings.json", ".claude/settings.local.json"])
+def test_disable_all_hooks_is_reported(home, skills, flag_file):
+    _write(home / ".claude/hooks/alpha-guard.py", "HOOK_VERSION = '2.0.0'\n")
+    _wire(home, "python3 ~/.claude/hooks/alpha-guard.py")
+    path = home / flag_file
+    data = json.loads(path.read_text()) if path.exists() else {}
+    _write(path, json.dumps({**data, "disableAllHooks": True}))
+
+    _assert_error(home, skills)
 
 
 def test_unreadable_inputs_are_errors_not_passes(home, skills, tmp_path):
@@ -183,10 +233,22 @@ def test_fifo_is_refused_not_read(home, skills, fifo):
     _assert_error(home, skills)
 
 
-def test_shipped_guard_names_are_unique():
+def test_shipped_hook_list_matches_the_catalog():
     skills_dir = get_source_dirs()["skills"]
-    scripts = list(skills_dir.glob("*/scripts/*guard*.py"))
-    assert scripts and len(shipped_guards(skills_dir)) == len(scripts)
+    listed = shipped_guards(skills_dir)
+    assert len(listed) == sum(map(len, user_drift._SHIPPED_HOOKS.values()))
+    # A new guard script has to be listed, or named here as not a hook.
+    found = {p.name for p in skills_dir.glob("*/scripts/*guard*.py")}
+    assert found - set(listed) == {"check-guard-freshness.py"}
+
+
+def test_pr_guard_alone_is_ok(home):
+    skills_dir = get_source_dirs()["skills"]
+    source = shipped_guards(skills_dir)["pr-guard.py"]
+    _write(home / ".claude/hooks/pr-guard.py", source.read_text(encoding="utf-8"))
+    _wire(home, "python3 ~/.claude/hooks/pr-guard.py")
+
+    assert [h.status for h in verify_user_hooks(home, skills_dir)] == [Drift.OK]
 
 
 def test_cli_reports_drift_without_writing_or_printing_commands(home):

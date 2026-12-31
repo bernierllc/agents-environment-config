@@ -19,11 +19,20 @@ from typing import Dict, List, Optional
 
 from .drift import Drift
 
-# agent -> (user settings file, hooks directory), both relative to home
+# agent -> (user settings files, hooks directory), all relative to home
 _USER_CONFIGS = {
-    "claude": (".claude/settings.json", ".claude/hooks"),
-    "gemini": (".gemini/settings.json", ".gemini/hooks"),
-    "cursor": (".cursor/hooks.json", ".cursor/hooks"),
+    "claude": ((".claude/settings.json", ".claude/settings.local.json"), ".claude/hooks"),
+    "gemini": ((".gemini/settings.json",), ".gemini/hooks"),
+    "cursor": ((".cursor/hooks.json",), ".cursor/hooks"),
+}
+# skill -> the hook script it ships, then the files that script cannot load without.
+# An explicit list: other skill scripts have "guard" in their name and are not hooks.
+_SHIPPED_HOOKS = {
+    "destructive-guard": ("destructive-guard.py", "vendored_pr_guard.py"),
+    "gh-api-write-guard": ("gh-api-write-guard.py",),
+    "pr-merge-flow": ("pr-guard.py",),
+    "railway-backup-guard": ("railway-backup-guard.py",),
+    "review-gate": ("merge-guard.py", "check-review-gate.py"),
 }
 _SCRIPT_SUFFIXES = {".py", ".sh", ".js", ".mjs", ".cjs", ".ts", ".ps1", ".rb"}
 _VERSION_RE = re.compile(r"""^(?:HOOK_VERSION|__version__)\s*=\s*["']([^"']+)["']""", re.M)
@@ -49,8 +58,10 @@ class UserHook:
 
 
 def shipped_guards(skills_dir: Path) -> Dict[str, Path]:
-    """File name -> source for every guard script a shipped skill carries."""
-    return {p.name: p for p in sorted(skills_dir.glob("*/scripts/*guard*.py"))}
+    """File name -> source for every hook script a shipped skill carries."""
+    paths = (skills_dir / skill / "scripts" / name
+             for skill, names in _SHIPPED_HOOKS.items() for name in names)
+    return {p.name: p for p in paths if p.is_file()}
 
 
 def _version(path: Path) -> Optional[str]:
@@ -142,22 +153,35 @@ def _commands(section):
                     yield event, hook["command"]
 
 
-def _script_paths(command: str, home: Path, shipped: Dict[str, Path]) -> List[Path]:
-    """User-global script files a command runs. Raises ValueError on bad quoting."""
+def _script_paths(command: str, home: Path, shipped: Dict[str, Path],
+                  base: Optional[Path] = None) -> List[Path]:
+    """User-global script files a command runs. Raises ValueError on bad quoting.
+
+    `base` is the directory the agent runs user hooks from, when it has a fixed one.
+    """
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     # shortcut: POSIX quoting only, so unquoted Windows backslash paths are not resolved.
     tokens = list(lexer)
     found: List[Path] = []
+    skill_script = -1
     for i, token in enumerate(tokens):
+        if i == skill_script:
+            continue
         if token.startswith("skill:") and i + 1 < len(tokens) and i and tokens[i - 1] == "run-script":
             found.append(home / ".claude" / "skills" / token[len("skill:"):] / "scripts" / tokens[i + 1])
+            skill_script = i + 1
             continue
         expanded = re.sub(r"^(~|\$HOME|\$\{HOME\})(?=/)", lambda _: home.as_posix(), token)
         path = Path(expanded)
-        # Relative and $PROJECT_DIR paths belong to a repo, not the user.
-        if path.is_absolute() and (path.suffix in _SCRIPT_SUFFIXES or path.name in shipped):
+        if not (path.suffix in _SCRIPT_SUFFIXES or path.name in shipped):
+            continue
+        if path.is_absolute():
             found.append(path)
+        # Without a base, relative paths follow the project, as $PROJECT_DIR ones do.
+        elif (base and not expanded.startswith(("$", "-")) and "://" not in expanded
+              and ("/" in expanded or expanded in shipped)):
+            found.append(base / path)
     return found
 
 
@@ -168,40 +192,56 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
     seen = set()
     configured = False
 
-    for agent, (settings_rel, hooks_rel) in _USER_CONFIGS.items():
-        settings = home / settings_rel
-        problem = _problem(settings)
-        if problem == "absent":
-            continue
-        configured = True
-        try:
-            if problem:
-                raise OSError(problem)
-            data = json.loads(settings.read_text(encoding="utf-8"))
-            if not isinstance(data, dict):
-                raise ValueError("root is not an object")
-        except (OSError, ValueError, RecursionError) as exc:
-            hooks.append(UserHook(Drift.ERROR, agent, path=settings,
-                                  detail=f"cannot read settings: {exc}"))
-            continue
-        for event, command in _commands(data.get("hooks", {})):
-            if command is None:
-                hooks.append(UserHook(Drift.ERROR, agent, event, path=settings,
-                                      detail="malformed hooks entry"))
+    for agent, (settings_rels, _) in _USER_CONFIGS.items():
+        # Cursor runs user hooks from ~/.cursor; Claude and Gemini run theirs in the project.
+        base = home / ".cursor" if agent == "cursor" else None
+        wired = False
+        disabled: List[Path] = []
+        for settings_rel in settings_rels:
+            settings = home / settings_rel
+            problem = _problem(settings)
+            if problem == "absent":
                 continue
+            configured = True
             try:
-                paths = _script_paths(command, home, shipped)
-            except ValueError as exc:
-                hooks.append(UserHook(Drift.ERROR, agent, event, path=settings,
-                                      detail=f"cannot parse a hook command: {exc}"))
+                if problem:
+                    raise OSError(problem)
+                data = json.loads(settings.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("root is not an object")
+            except (OSError, ValueError, RecursionError) as exc:
+                hooks.append(UserHook(Drift.ERROR, agent, path=settings,
+                                      detail=f"cannot read settings: {exc}"))
                 continue
-            if not paths:
-                hooks.append(UserHook(Drift.UNMANAGED, agent, event,
-                                      detail="inline command, no script file"))
-            for path in paths:
-                if (agent, path) not in seen:
-                    seen.add((agent, path))
-                    hooks.append(_inspect(path, shipped.get(path.name), agent, event))
+            if agent == "claude" and data.get("disableAllHooks") is True:
+                disabled.append(settings)
+            note = ("wired in settings.local.json, which Claude Code reads only in sessions "
+                    "started in the home directory") if settings.name == "settings.local.json" else ""
+            for event, command in _commands(data.get("hooks", {})):
+                if command is None:
+                    hooks.append(UserHook(Drift.ERROR, agent, event, path=settings,
+                                          detail="malformed hooks entry"))
+                    continue
+                wired = True
+                try:
+                    paths = _script_paths(command, home, shipped, base)
+                except ValueError as exc:
+                    hooks.append(UserHook(Drift.ERROR, agent, event, path=settings,
+                                          detail=f"cannot parse a hook command: {exc}"))
+                    continue
+                if not paths:
+                    hooks.append(UserHook(Drift.UNMANAGED, agent, event,
+                                          detail=note or "inline command, no script file"))
+                for path in paths:
+                    if (agent, path) not in seen:
+                        seen.add((agent, path))
+                        hook = _inspect(path, shipped.get(path.name), agent, event)
+                        hook.detail = "; ".join(filter(None, (hook.detail, note)))
+                        hooks.append(hook)
+        if wired:
+            hooks.extend(UserHook(Drift.ERROR, agent, path=path,
+                                  detail="disableAllHooks is true: Claude Code skips these hooks")
+                         for path in disabled)
 
     referenced = {h.path for h in hooks if h.path}
 

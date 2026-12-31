@@ -61,6 +61,8 @@ Use a throwaway `HOME` for every step.
 5. Restore the copy and remove the settings entry; it reports `EXTRA`.
 6. Add `--repair`; exit 2, nothing changes.
 7. Write `[]` to `$HOME/.claude/settings.json`; it reports `ERROR`, exit 1.
+8. Restore the settings entry, add `"disableAllHooks": true`; it reports `ERROR`, exit 1. Move the entry and flag to `$HOME/.claude/settings.local.json` (with `{}` in `settings.json`) and drop the flag; the guard reports `OK` and says it applies only to sessions started in the home directory.
+9. Copy the guard into `$HOME/.cursor/hooks/` and wire `./hooks/gh-api-write-guard.py` in `$HOME/.cursor/hooks.json` as `{"version": 1, "hooks": {"beforeShellExecution": [{"command": "..."}]}}`; it reports `OK`, not `EXTRA`.
 
 ### Required MCP servers
 1. In `~/.agents-environment-config/preferences.json` set `"settings": {"required_mcp_servers": ["my-server"]}`.
