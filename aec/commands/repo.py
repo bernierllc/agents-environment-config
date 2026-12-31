@@ -54,6 +54,7 @@ from ..lib.prompts import parse_selection, prompt, selection_validator
 import subprocess
 from ..lib.config import load_env_file
 from ..lib.confine import escapes
+from ..lib.errors import AecJsonError
 from ..lib.git import clone_repo
 from ..lib.git_providers import detect_git_provider, scan_git_essentials, GIT_PROVIDERS
 from ..lib.git_setup import (
@@ -697,7 +698,7 @@ def _setup_lint_hooks(project_dir: Path, batch: bool = False) -> None:
 def _create_or_update_aec_json(
     project_dir: Path,
     dry_run: bool = False,
-) -> dict:
+) -> Optional[dict]:
     """Create or load .aec.json for the project.
 
     Args:
@@ -705,17 +706,21 @@ def _create_or_update_aec_json(
         dry_run: If True, report what would happen without making changes.
 
     Returns:
-        The loaded or created aec_json data dict.
+        The loaded or created aec_json data dict, or None if the existing file
+        cannot be read and so must be left alone.
     """
-    from ..lib.aec_json import (
-        aec_json_exists,
-        load_aec_json,
-        create_skeleton,
-    )
+    from ..lib.aec_json import read_aec_json, create_skeleton
 
     with Console.section("Project configuration (.aec.json)"):
-        if aec_json_exists(project_dir):
-            aec_data = load_aec_json(project_dir)
+        try:
+            aec_data = read_aec_json(project_dir)
+        except AecJsonError as exc:
+            Console.warning(str(exc))
+            Console.warning(
+                "Leaving .aec.json unchanged: skipping test suite detection and port registration."
+            )
+            return None
+        if aec_data is not None:
             Console.info("Found existing .aec.json")
         else:
             aec_data = create_skeleton(project_dir.name)
@@ -995,8 +1000,8 @@ def _inject_port_registry(
     # A missing marker cannot tell "never added" from "declined"; the repo says which.
     try:
         opt = (read_aec_json(project_dir) or {}).get("port_registry")
-    except (OSError, ValueError) as exc:
-        Console.warning(f"Skipping the Port Registry section in {name}: cannot read .aec.json: {exc}")
+    except AecJsonError as exc:
+        Console.warning(f"Skipping the Port Registry section in {name}: {exc}")
         return
     if opt is False:
         return
@@ -1422,24 +1427,19 @@ def setup(
     # Create or load .aec.json
     aec_data = _create_or_update_aec_json(project_dir, dry_run)
 
-    # Detect test suites
-    aec_data = _detect_and_prompt_test_suites(project_dir, aec_data, dry_run, batch_mode=batch)
+    if aec_data is not None:
+        # Detect test suites
+        aec_data = _detect_and_prompt_test_suites(project_dir, aec_data, dry_run, batch_mode=batch)
 
-    # Register ports
-    _register_ports(project_dir, aec_data, dry_run)
+        # Register ports
+        _register_ports(project_dir, aec_data, dry_run)
 
-    # Sync installed section from manifest
-    aec_data = _sync_installed_section(aec_data)
+        # Sync installed section from manifest
+        aec_data = _sync_installed_section(aec_data)
 
-    # Save updated .aec.json (if we modified it)
-    if not dry_run:
-        from ..lib.aec_json import read_aec_json, save_aec_json
-        try:
-            read_aec_json(project_dir)
-        except (OSError, ValueError) as exc:
-            # aec_data is a skeleton here; saving it would erase what the file says.
-            Console.warning(f"Leaving .aec.json unchanged, it cannot be read: {exc}")
-        else:
+        # Save updated .aec.json (if we modified it)
+        if not dry_run:
+            from ..lib.aec_json import save_aec_json
             save_aec_json(project_dir, aec_data)
 
     # Git essentials creation (runs after test suite detection so language data is available)
@@ -1456,7 +1456,7 @@ def setup(
         dry_run=dry_run,
         test_commands=[
             suite["command"]
-            for suite in aec_data.get("test", {}).get("suites", {}).values()
+            for suite in (aec_data or {}).get("test", {}).get("suites", {}).values()
             if suite.get("command")
         ],
     )

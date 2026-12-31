@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import List
 
-from ..lib.aec_json import create_skeleton, load_aec_json, save_aec_json, update_test_section
+from ..lib.aec_json import create_skeleton, read_aec_json, save_aec_json, update_test_section
 from ..lib.console import Console
 from ..lib.prompt_catalog.test_area import TEST_DETECT_SCHEDULED_SUITES
 from ..lib.prompts import prompt, selection_validator
@@ -23,7 +23,7 @@ def run_test_detect() -> None:
 
     Console.info(f"Detecting test frameworks in {repo.name}...")
 
-    data = load_aec_json(repo)
+    data = read_aec_json(repo)
     if data is None:
         data = create_skeleton(repo.name)
 

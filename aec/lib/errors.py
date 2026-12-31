@@ -41,5 +41,9 @@ class AecError(Exception):
         self.remedy = remedy
 
 
+class AecJsonError(AecError):
+    """A repo's .aec.json exists but cannot be read, so AEC must not overwrite it."""
+
+
 class RepoSyncError(AecError):
     """Pulling the AEC repo or its submodules failed."""

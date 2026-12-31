@@ -487,7 +487,7 @@ class TestPortRegistryOptOut:
 
         assert (tmp_path / "AGENTS.md").read_text().count("## Port Registry") == sections
 
-    def test_setup_keeps_a_corrupt_config(self, tmp_path, monkeypatch):
+    def test_setup_keeps_a_corrupt_config(self, tmp_path, monkeypatch, capsys):
         from aec.commands.repo import setup
 
         _enable_port_registry(monkeypatch)
@@ -506,7 +506,13 @@ class TestPortRegistryOptOut:
         corrupt = '{"port_registry": false,}\n'
         (project / ".aec.json").write_text(corrupt)
 
+        (project / "package.json").write_text('{"scripts": {"test": "jest"}}')
+
         setup(str(project), skip_raycast=True)
 
+        out = capsys.readouterr().out
+        assert "Found existing .aec.json" not in out
+        assert "test suite(s)" not in out
+        assert "Leaving .aec.json unchanged" in out
         assert (project / ".aec.json").read_text() == corrupt
         assert "## Port Registry" not in (project / "AGENTS.md").read_text()
