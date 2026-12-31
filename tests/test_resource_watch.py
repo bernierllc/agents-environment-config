@@ -146,18 +146,18 @@ def test_real_run_escalates_once(machine):
     _, logs = machine
     for _ in range(3):
         assert rw.main() == 0
-    keys = [json_line["key"] for json_line in rw.read_jsonl(logs / "events.jsonl")]
+    keys = [json_line["key"] for json_line in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
     assert keys.count("escalated:pressure") == 1
     assert "recurred 3x" in (logs / "recurring.log").read_text()
     assert rw.main() == 0
-    keys = [json_line["key"] for json_line in rw.read_jsonl(logs / "events.jsonl")]
+    keys = [json_line["key"] for json_line in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
     assert keys.count("escalated:pressure") == 1
 
 
 def test_sample_uses_full_process_names(machine):
     _, logs = machine
     assert rw.main() == 0
-    top = rw.read_jsonl(logs / "samples.jsonl")[-1]["top"]
+    top = rw.read_jsonl(logs / "samples.jsonl", rw.SAMPLE_SHAPE)[-1]["top"]
     assert top[0] == ["com.apple.Virtualization.VirtualMachine", 8213]
     assert ["T3 Code (Beta)", 1536] in top
 
@@ -178,4 +178,29 @@ def test_malformed_rows_are_skipped_not_fatal(machine, capsys):
     (logs / "events.jsonl").write_text('[]\n"x"\n{"key": "no-ts"}\n{"ts": 1, "key": "old"}\nnot json\n')
     assert rw.main() == 0
     assert "skipping malformed row" in capsys.readouterr().err
-    assert all(isinstance(r, dict) for r in rw.read_jsonl(logs / "events.jsonl"))
+    assert all(isinstance(r, dict) for r in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE))
+
+
+def test_rows_of_the_wrong_shape_never_reach_the_rules(machine, capsys):
+    """bool ts, missing/non-str key, samples without labels: skipped on read, so no KeyError later."""
+    _, logs = machine
+    logs.mkdir()
+    now = rw.time.time()
+    (logs / "events.jsonl").write_text(
+        f'{{"ts": true, "key": "pressure"}}\n{{"ts": {now}}}\n{{"ts": {now}, "key": 7}}\n'
+        + "".join(f'{{"ts": {now - i}, "key": "restart:com.example.svc"}}\n' for i in range(3)))
+    (logs / "samples.jsonl").write_text(f'{{"ts": {now}}}\n{{"ts": {now}, "labels": {{}}}}\n')
+    assert rw.main() == 0
+    assert capsys.readouterr().err.count("skipping malformed row") == 5
+    assert all(rw.has_shape(r, rw.EVENT_SHAPE) for r in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE))
+    assert len((logs / "events.jsonl").read_text().splitlines()) == len(
+        rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE))  # bad rows were rewritten away
+
+
+def test_failure_log_names_the_command_not_its_argv():
+    token_cmd = ["/bin/bash", "-c", "curl -H 'Authorization: Bearer api_secret123' https://x"]
+    failed = rw.why(rw.subprocess.CalledProcessError(22, token_cmd, stderr="curl: (22) 401\n"))
+    assert failed == "bash exited 22: curl: (22) 401"
+    timed_out = rw.why(rw.subprocess.TimeoutExpired(token_cmd, 120, stderr=b"partial\n"))
+    assert timed_out == "bash timed out after 120s: partial"
+    assert "secret123" not in failed + timed_out

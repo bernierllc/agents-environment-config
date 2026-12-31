@@ -153,12 +153,35 @@ def run(cmd: List[str], timeout: int = 60, stdin: Optional[str] = None, env: Opt
 
 
 def why(e: Exception) -> str:
-    """The error plus the failed command's trimmed stderr, so a log line says why it failed."""
-    err = (getattr(e, "stderr", None) or "").strip()
-    return f"{e}: {err[-300:]}" if err else str(e)
+    """Why a command failed: its name (never its argv, which may carry a token), exit status, stderr tail."""
+    cmd = getattr(e, "cmd", None)
+    if cmd:
+        name = os.path.basename(cmd[0] if isinstance(cmd, (list, tuple)) else str(cmd).split()[0])
+        what = (f"{name} timed out after {e.timeout}s" if isinstance(e, subprocess.TimeoutExpired)
+                else f"{name} exited {getattr(e, 'returncode', '?')}")
+    else:
+        what = str(e)
+    err = getattr(e, "stderr", None) or ""
+    if isinstance(err, bytes):  # TimeoutExpired carries bytes even with text=True
+        err = err.decode(errors="replace")
+    err = err.strip()
+    return f"{what}: {err[-300:]}" if err else what
 
 
-def read_jsonl(path: Path) -> List[dict]:
+NUM = (int, float)
+EVENT_SHAPE = {"ts": NUM, "key": str}
+SAMPLE_SHAPE = {"ts": NUM, "labels": dict, "swap_used_mb": NUM, "swap_total_mb": NUM,
+                "mem_free_pct": NUM, "disk_free_pct": NUM}
+
+
+def has_shape(row, shape: Dict[str, object]) -> bool:
+    """Every field present with its type; bool is not a number here even though Python says it is."""
+    return isinstance(row, dict) and all(
+        isinstance(row.get(k), t) and not isinstance(row.get(k), bool) for k, t in shape.items())
+
+
+def read_jsonl(path: Path, shape: Dict[str, object]) -> List[dict]:
+    """Rows of the given shape; anything else is skipped (and dropped on the next write)."""
     if not path.exists():
         return []
     out = []
@@ -168,7 +191,7 @@ def read_jsonl(path: Path) -> List[dict]:
         except json.JSONDecodeError:
             print(f"skipping corrupt line in {path}: {line[:80]!r}", file=sys.stderr)
             continue
-        if isinstance(row, dict) and isinstance(row.get("ts"), (int, float)):
+        if has_shape(row, shape):
             out.append(row)
         else:
             print(f"skipping malformed row in {path}: {line[:80]!r}", file=sys.stderr)
@@ -292,8 +315,8 @@ def main() -> int:
         notify("Memory pressure", f"swap {swap_pct:.0f}%, free {free_pct}%. Biggest: {tops}")
 
     # 4. recurrence -> route the root cause to its owner
-    history = [e for e in read_jsonl(EVENTS) if now - e.get("ts", 0) <= WINDOW_S]
-    samples = [r for r in read_jsonl(SAMPLES) if now - r.get("ts", 0) <= WINDOW_S] + [sample]
+    history = [e for e in read_jsonl(EVENTS, EVENT_SHAPE) if now - e.get("ts", 0) <= WINDOW_S]
+    samples = [r for r in read_jsonl(SAMPLES, SAMPLE_SHAPE) if now - r.get("ts", 0) <= WINDOW_S] + [sample]
     events = history + new_events
     for key, count in due_escalations(events, now):
         if escalate(key, count, events, samples):
