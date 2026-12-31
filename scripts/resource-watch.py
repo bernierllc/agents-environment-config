@@ -9,16 +9,17 @@ Each run:
    comma-separated; unset means none) whose process tree is over RESTART_CEILING_MB.
    `launchctl kickstart -k` is the service's own restart path: reversible, no state lost beyond the
    process. Motivating incident: a local MCP server grew to ~6 GB in 12 days and exhausted swap.
-3. Under memory pressure, stops (never removes) Docker containers named like test databases that
-   have been up 24h+ (`docker start <name>` brings one back), and notifies with the top consumers.
-   Other processes (claude, codex, browsers, the Colima VM) are reported, never killed.
-4. Records every action in events.jsonl. When one kind of event recurs ESCALATE_AFTER times within
+3. Under memory pressure, notifies with the top consumers. With RESOURCE_WATCH_STOP_TEST_CONTAINERS=1
+   it also stops (never removes) Docker containers named like test databases that have been up 24h+
+   (`docker start <name>` brings one back). Other processes are reported, never killed.
+4. Records every action in events.jsonl. When one event key recurs ESCALATE_AFTER times within
    7 days, the cleanup is treating a symptom: it reports the key with its evidence, once per key per
    7 days, so someone fixes the root cause. The report goes to RESOURCE_WATCH_ESCALATE_CMD (run with
    bash, report on stdin, key in $RESOURCE_WATCH_KEY; e.g. a script that files an issue), else to a
    notification and recurring.log in the log dir.
 
-Env: RESOURCE_WATCH_DRY_RUN=1 prints actions without taking them. Exit 0 ok, 1 an action failed.
+Env: RESOURCE_WATCH_DRY_RUN=1 prints actions without taking them and writes no logs.
+Exit 0 ok, 1 an action failed.
 """
 
 from __future__ import annotations
@@ -35,7 +36,8 @@ from typing import Dict, List, Optional, Tuple
 LOG_DIR = Path(os.environ.get("RESOURCE_WATCH_DIR", str(Path.home() / "Library/Logs/resource-watch")))
 SAMPLES = LOG_DIR / "samples.jsonl"
 EVENTS = LOG_DIR / "events.jsonl"
-RESTART_PREFIXES = tuple(p for p in os.environ.get("RESOURCE_WATCH_RESTART_PREFIXES", "").split(",") if p)
+RESTART_PREFIXES = tuple(p.strip() for p in os.environ.get("RESOURCE_WATCH_RESTART_PREFIXES", "").split(",")
+                         if p.strip())
 RESTART_CEILING_MB = int(os.environ.get("RESOURCE_WATCH_RESTART_CEILING_MB", "2048"))
 SWAP_PRESSURE_PCT = 80
 FREE_PRESSURE_PCT = 20
@@ -44,6 +46,10 @@ DISK_LOW_PCT = int(os.environ.get("CLEANUP_MIN_FREE_PERCENT", "15"))
 # payments-latest and contest-api are not test containers. Override with RESOURCE_WATCH_TEST_CONTAINER_RE.
 TEST_CONTAINER = re.compile(
     os.environ.get("RESOURCE_WATCH_TEST_CONTAINER_RE", r"(^|[-_.])(test|vitest)([-_.0-9]|$)"), re.I)
+STOP_TEST_CONTAINERS = os.environ.get("RESOURCE_WATCH_STOP_TEST_CONTAINERS") == "1"
+# shortcut: only the top 200 processes by footprint are sampled; a leak smaller than the 200th process is
+# not counted, which is fine for a watch that acts at RESTART_CEILING_MB.
+TOP_N = 200
 ESCALATE_AFTER = 3
 WINDOW_S = 7 * 86400
 ESCALATE_CMD = os.environ.get("RESOURCE_WATCH_ESCALATE_CMD", "")
@@ -98,7 +104,7 @@ def parse_ppids(text: str) -> Dict[int, int]:
 
 def label_footprints(top: Dict[int, Tuple[float, str]], ppids: Dict[int, int],
                      labels: Dict[int, str]) -> Dict[str, float]:
-    """Sum each launchd job's footprint over its whole process tree (notion-mcp is npm -> node)."""
+    """Sum each launchd job's footprint over its whole process tree (e.g. a job that runs npm -> node)."""
     out: Dict[str, float] = {}
     for pid, (mb, _cmd) in top.items():
         cur, seen = pid, set()
@@ -108,6 +114,11 @@ def label_footprints(top: Dict[int, Tuple[float, str]], ppids: Dict[int, int],
         if cur in labels:
             out[labels[cur]] = out.get(labels[cur], 0.0) + mb
     return out
+
+
+def restart_eligible(label: str, prefixes: Tuple[str, ...]) -> bool:
+    """Prefix match on whole label segments: 'com.example' matches com.example.x, never com.exampleevil."""
+    return any(label == p.rstrip(".") or label.startswith(p if p.endswith(".") else p + ".") for p in prefixes)
 
 
 def parse_swap(text: str) -> Tuple[float, float]:
@@ -263,7 +274,7 @@ def main() -> int:
     ok = True
     print(f"== {time.strftime('%F %T')} resource-watch{' (dry run)' if DRY_RUN else ''}")
 
-    top = parse_top(run(["top", "-l", "1", "-o", "mem", "-n", "60", "-stats", "pid,mem,command"]))
+    top = parse_top(run(["top", "-l", "1", "-o", "mem", "-n", str(TOP_N), "-stats", "pid,mem,command"]))
     labels = parse_launchctl(run(["launchctl", "list"]))
     ppids = parse_ppids(run(["ps", "-axo", "pid=,ppid="]))
     swap_used, swap_total = parse_swap(run(["sysctl", "vm.swapusage"]))
@@ -275,7 +286,8 @@ def main() -> int:
     sample = {"ts": now, "swap_used_mb": swap_used, "swap_total_mb": swap_total, "mem_free_pct": free_pct,
               "disk_free_pct": disk_free_pct, "labels": {k: round(v) for k, v in by_label.items()},
               "top": [[cmd, round(mb)] for _pid, (mb, cmd) in sorted(top.items(), key=lambda x: -x[1][0])[:10]]}
-    append_jsonl(SAMPLES, sample)
+    if not DRY_RUN:
+        append_jsonl(SAMPLES, sample)
     print(f"swap {swap_used:.0f}/{swap_total:.0f} MB · mem free {free_pct}% · disk free {disk_free_pct}%")
     print("top: " + ", ".join(f"{c} {m}MB" for c, m in sample["top"][:6]))
 
@@ -287,7 +299,7 @@ def main() -> int:
     # 2. our own launchd services over the ceiling
     uid = os.getuid()
     for label, mb in sorted(by_label.items()):
-        if RESTART_PREFIXES and label.startswith(RESTART_PREFIXES) and mb >= RESTART_CEILING_MB:
+        if restart_eligible(label, RESTART_PREFIXES) and mb >= RESTART_CEILING_MB:
             if act(f"restart {label} ({mb:.0f} MB >= {RESTART_CEILING_MB} MB)",
                    ["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"]):
                 event(f"restart:{label}", f"{mb:.0f} MB")
@@ -298,26 +310,29 @@ def main() -> int:
     swap_pct = swap_used * 100 / swap_total if swap_total else 0
     if swap_pct >= SWAP_PRESSURE_PCT or free_pct < FREE_PRESSURE_PCT:
         event("pressure", f"swap {swap_pct:.0f}%, free {free_pct}%")
-        try:
-            stale = stale_test_containers(run(["docker", "ps", "--format", "{{.Names}}\t{{.Status}}"], 30))
-        except (subprocess.SubprocessError, OSError) as e:
-            stale = []
-            print(f"docker ps failed (Docker down?): {e}")
-        if stale:
-            if act(f"stop test containers up 24h+: {' '.join(stale)}", ["docker", "stop", *stale]):
-                event("stop-test-containers", " ".join(stale))
-            else:
+        if STOP_TEST_CONTAINERS:  # opt-in: stopping someone's containers is never a default
+            try:
+                stale = stale_test_containers(run(["docker", "ps", "--format", "{{.Names}}\t{{.Status}}"], 30))
+            except (subprocess.SubprocessError, OSError) as e:
+                stale = []
                 ok = False
+                print(f"docker ps failed, test containers not checked: {e}", file=sys.stderr)
+            if stale:
+                if act(f"stop test containers up 24h+: {' '.join(stale)}", ["docker", "stop", *stale]):
+                    event("stop-test-containers", " ".join(stale))
+                else:
+                    ok = False
         tops = ", ".join(f"{c} {m / 1024:.1f}G" for c, m in sample["top"][:4])
         notify("Memory pressure", f"swap {swap_pct:.0f}%, free {free_pct}%. Biggest: {tops}")
 
     if disk_free_pct < DISK_LOW_PCT and not any(
             e["key"] == "disk-low" and now - e["ts"] < 86400 for e in read_jsonl(EVENTS)):
-        event("disk-low", f"{disk_free_pct}% free")  # once a day: disk-floor-guard owns the 15-min alerts
+        event("disk-low", f"{disk_free_pct}% free")  # once a day: a trend signal, not an alert
 
     # 4. recurrence -> route the root cause to its owner
-    trim_jsonl(SAMPLES, now)
-    trim_jsonl(EVENTS, now)
+    if not DRY_RUN:
+        trim_jsonl(SAMPLES, now)
+        trim_jsonl(EVENTS, now)
     events, samples = read_jsonl(EVENTS), read_jsonl(SAMPLES)
     for key, count in due_escalations(events, now):
         if escalate(key, count, events, samples):

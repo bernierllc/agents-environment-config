@@ -200,3 +200,4 @@ Most operations are available through both the Python CLI and shell scripts:
 | Health check | `aec doctor` | — |
 | Install git hooks | — | `scripts/install-git-hooks.sh` |
 | Cleanup hung processes | — | `scripts/cleanup-hung-processes.sh` (macOS/Linux) or `scripts/cleanup-hung-processes.ps1` (Windows) |
+| Hourly memory and disk watch | — | `scripts/resource-watch.py` (macOS; see [Raycast integration](raycast.md#memory-and-disk-watch-macos)) |

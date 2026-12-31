@@ -78,3 +78,80 @@ def test_escalates_recurring_key_once_per_window():
     assert rw.due_escalations(ev, now) == [("restart:com.example.my-mcp", 3)]
     ev.append({"ts": now, "key": "escalated:restart:com.example.my-mcp"})
     assert rw.due_escalations(ev, now) == []
+
+
+def test_restart_prefix_matches_whole_label_segments():
+    assert rw.restart_eligible("com.example.my-mcp", ("com.example",))
+    assert rw.restart_eligible("com.example.my-mcp", ("com.example.",))
+    assert not rw.restart_eligible("com.exampleevil.x", ("com.example",))
+    assert not rw.restart_eligible("com.example.my-mcp", ())
+
+
+@pytest.fixture
+def machine(tmp_path, monkeypatch):
+    """Run main() against a machine under memory pressure with a leaking service and a stale test DB."""
+    calls = []
+    outputs = {
+        "top": TOP,
+        "launchctl": "PID\tStatus\tLabel\n1158\t0\tcom.example.my-mcp\n",
+        "ps": "1611 1158\n1158 1\n33173 1\n68413 1\n900 1\n",
+        "sysctl": "vm.swapusage: total = 5120.00M  used = 4900.00M  free = 220.00M",
+        "memory_pressure": "System-wide memory free percentage: 9%\n",
+        "df": "Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 100 50 50 50% /\n",
+        "docker": "my-api-test-db\tUp 2 days\n",
+    }
+
+    def fake_run(cmd, timeout=60, stdin=None, env=None):
+        calls.append(cmd)
+        return outputs.get(cmd[0], "")
+
+    monkeypatch.setattr(rw, "run", fake_run)
+    monkeypatch.setattr(rw, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(rw, "SAMPLES", tmp_path / "samples.jsonl")
+    monkeypatch.setattr(rw, "EVENTS", tmp_path / "events.jsonl")
+    monkeypatch.setattr(rw, "RESTART_PREFIXES", ())
+    monkeypatch.setattr(rw, "STOP_TEST_CONTAINERS", False)
+    monkeypatch.setattr(rw, "DRY_RUN", False)
+    return calls, tmp_path
+
+
+def test_default_env_never_restarts_or_stops(machine):
+    calls, logs = machine
+    assert rw.main() == 0
+    assert not [c for c in calls if c[0] == "docker" or c[:2] == ["launchctl", "kickstart"]]
+    assert "pressure" in (logs / "events.jsonl").read_text()
+
+
+def test_opted_in_restarts_and_stops(machine, monkeypatch):
+    calls, _ = machine
+    monkeypatch.setattr(rw, "RESTART_PREFIXES", ("com.example.",))
+    monkeypatch.setattr(rw, "STOP_TEST_CONTAINERS", True)
+    assert rw.main() == 0
+    assert ["docker", "stop", "my-api-test-db"] in calls
+    assert ["launchctl", "kickstart", "-k", f"gui/{rw.os.getuid()}/com.example.my-mcp"] in calls
+
+
+def test_dry_run_takes_no_action_and_writes_no_logs(machine, monkeypatch):
+    calls, logs = machine
+    monkeypatch.setattr(rw, "RESTART_PREFIXES", ("com.example.",))
+    monkeypatch.setattr(rw, "STOP_TEST_CONTAINERS", True)
+    monkeypatch.setattr(rw, "DRY_RUN", True)
+    (logs / "events.jsonl").write_text('{"ts": 0, "key": "old"}\n')
+    assert rw.main() == 0
+    assert not [c for c in calls if c[:2] == ["docker", "stop"] or c[:2] == ["launchctl", "kickstart"]]
+    assert (logs / "events.jsonl").read_text() == '{"ts": 0, "key": "old"}\n'
+    assert not (logs / "samples.jsonl").exists()
+
+
+def test_docker_ps_failure_exits_nonzero(machine, monkeypatch):
+    calls, _ = machine
+    monkeypatch.setattr(rw, "STOP_TEST_CONTAINERS", True)
+    real = rw.run
+
+    def failing(cmd, *a, **k):
+        if cmd[0] == "docker":
+            raise rw.subprocess.CalledProcessError(1, cmd)
+        return real(cmd, *a, **k)
+
+    monkeypatch.setattr(rw, "run", failing)
+    assert rw.main() == 1
