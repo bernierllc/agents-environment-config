@@ -127,7 +127,7 @@ def test_dry_run_writes_nothing(machine, monkeypatch):
     monkeypatch.setattr(rw, "RESTART_PREFIXES", ("com.example.",))
     monkeypatch.setattr(rw, "DRY_RUN", True)
     assert rw.main() == 0
-    assert not [c for c in calls if c[:2] == ["launchctl", "kickstart"]]
+    assert not [c for c in calls if c[:2] == ["launchctl", "kickstart"] or c[0] == "osascript"]
     assert not logs.exists()
 
 
@@ -314,3 +314,60 @@ def test_stale_tmp_from_a_killed_write_is_replaced(machine):
     assert rw.main() == 0
     assert not (logs / "events.jsonl.tmp").exists()
     assert "pressure" in (logs / "events.jsonl").read_text()
+
+
+def test_numbers_too_big_for_a_float_are_rejected_not_fatal(machine, capsys):
+    _, logs = machine
+    logs.mkdir()
+    now, huge = rw.time.time(), "9" * 400
+    good = '"swap_total_mb": 2, "mem_free_pct": 3, "disk_free_pct": 4'
+    (logs / "events.jsonl").write_text(f'{{"ts": {huge}, "key": "pressure"}}\n')
+    (logs / "samples.jsonl").write_text(
+        f'{{"ts": {now}, "labels": {{"com.example.svc": {huge}}}, "swap_used_mb": 1, {good}}}\n'
+        f'{{"ts": {now}, "labels": {{"com.example.svc": -5}}, "swap_used_mb": 1, {good}}}\n'
+        f'{{"ts": {now}, "labels": {{}}, "swap_used_mb": {huge}, {good}}}\n')
+    assert rw.main() == 0
+    assert capsys.readouterr().err.count("skipping malformed row") == 4
+
+
+def test_failed_banner_still_records_the_escalation(machine, monkeypatch):
+    calls, logs = machine
+    inner = rw.run
+
+    def no_osascript(cmd, *a, **k):
+        if cmd[0] == "osascript":
+            raise rw.subprocess.CalledProcessError(1, cmd, stderr="not allowed\n")
+        return inner(cmd, *a, **k)
+
+    monkeypatch.setattr(rw, "run", no_osascript)
+    for _ in range(5):
+        assert rw.main() == 1  # the banner failure stays visible
+    assert (logs / "recurring.log").read_text().count("recurred") == 1
+    keys = [e["key"] for e in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
+    assert keys.count("escalated:pressure") == 1
+
+
+def test_recurring_log_rotates(machine, monkeypatch):
+    _, logs = machine
+    logs.mkdir()
+    (logs / "recurring.log").write_text("old report\n" * 10)
+    monkeypatch.setattr(rw, "RECURRING_MAX_BYTES", 50)
+    assert rw.escalate("pressure", 3, [], []) == (True, True)
+    assert (logs / "recurring.log.1").read_text().startswith("old report")
+    assert "old report" not in (logs / "recurring.log").read_text()
+
+
+def test_a_second_run_skips_while_one_holds_the_lock(machine):
+    calls, logs = machine
+    logs.mkdir()
+    with (logs / ".lock").open("w") as held:
+        rw.fcntl.flock(held, rw.fcntl.LOCK_EX | rw.fcntl.LOCK_NB)
+        assert rw.main() == 0
+    assert calls == [] and not (logs / "events.jsonl").exists()
+
+
+@pytest.mark.skipif(not shutil.which("osascript"), reason="macOS only")
+def test_osascript_double_dash_keeps_dash_text_as_argv():
+    out = rw.subprocess.run(["osascript", "-e", "on run argv", "-e", "return item 1 of argv", "-e", "end run",
+                             "--", "-e"], capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "-e"

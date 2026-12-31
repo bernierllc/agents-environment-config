@@ -18,12 +18,14 @@ Each run:
    bash, report on stdin, key in $RESOURCE_WATCH_KEY; e.g. a script that files an issue), else to a
    notification and recurring.log in the log dir.
 
+A run holds a lock on the log dir, so a second run started while one is going skips (exit 0).
 Env: RESOURCE_WATCH_DRY_RUN=1 prints actions without taking them and writes nothing to disk.
 Exit 0 ok, 1 an action failed.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
@@ -45,6 +47,7 @@ FREE_PRESSURE_PCT = 20
 ESCALATE_AFTER = 3
 WINDOW_S = 7 * 86400
 ESCALATE_CMD = os.environ.get("RESOURCE_WATCH_ESCALATE_CMD", "")
+RECURRING_MAX_BYTES = 1048576  # recurring.log rotates to recurring.log.1 past this
 DRY_RUN = os.environ.get("RESOURCE_WATCH_DRY_RUN") == "1"
 
 
@@ -171,7 +174,12 @@ def why(e: Exception) -> str:
 
 def is_num(v) -> bool:
     """A finite number; bool is not one here even though Python says it is."""
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:  # an int too big for a float (JSON allows any number of digits)
+        return False
 
 
 CLOCK_SKEW_S = 300
@@ -187,7 +195,8 @@ def is_ts(v) -> bool:
 EVENT_SHAPE: Dict[str, Callable[[object], bool]] = {"ts": is_ts, "key": lambda v: isinstance(v, str)}
 SAMPLE_SHAPE: Dict[str, Callable[[object], bool]] = {
     "ts": is_ts,
-    "labels": lambda v: isinstance(v, dict) and all(isinstance(k, str) and is_num(n) for k, n in v.items()),
+    "labels": lambda v: isinstance(v, dict) and all(isinstance(k, str) and is_num(n) and n >= 0
+                                                    for k, n in v.items()),
     "swap_used_mb": is_num, "swap_total_mb": is_num, "mem_free_pct": is_num, "disk_free_pct": is_num,
 }
 
@@ -220,7 +229,8 @@ def write_jsonl(path: Path, rows: List[dict]) -> None:
     """Write beside the file, then rename over it, so a kill mid-write never loses the log.
 
     A kill before the rename leaves <name>.tmp beside an intact log; the next run's write
-    overwrites and renames it, so nothing needs cleaning up."""
+    overwrites and renames it, so nothing needs cleaning up. The run lock in main() keeps two
+    runs from sharing the .tmp."""
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text("".join(json.dumps(r) + "\n" for r in rows))
     os.replace(tmp, path)
@@ -228,7 +238,7 @@ def write_jsonl(path: Path, rows: List[dict]) -> None:
 
 # Text goes in as argv, never spliced into the script, so no quoting or non-ASCII text can break it.
 NOTIFY_SCRIPT = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
-                 "-e", "end run"]
+                 "-e", "end run", "--"]  # `--`: a message starting with "-" is not an osascript flag
 
 
 def notify(title: str, msg: str) -> bool:
@@ -277,29 +287,48 @@ BETTER = {
 }
 
 
-def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> bool:
+def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> Tuple[bool, bool]:
+    """-> (recorded, ok). Recorded means the report reached its destination, so the key is marked
+    escalated and not reported again for 7 days; ok False fails the run."""
     kind = key.split(":", 1)[0]
     body = (f"BETTER PRACTICE: '{key}' recurred {count}x in 7 days on {os.uname().nodename} "
             f"(resource-watch). {BETTER.get(kind, 'recurring cleanup means a root cause is unfixed')}.\n\n"
             f"Evidence:\n{evidence(key, events, samples)}\n")
     print(("DRY-RUN would escalate:\n" if DRY_RUN else "Escalating:\n") + body)
     if DRY_RUN:
-        return True
+        return True, True
     if not ESCALATE_CMD:
+        log = LOG_DIR / "recurring.log"
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        with (LOG_DIR / "recurring.log").open("a") as f:
+        if log.exists() and log.stat().st_size > RECURRING_MAX_BYTES:
+            os.replace(log, log.with_name("recurring.log.1"))
+        with log.open("a") as f:
             f.write(f"== {time.strftime('%F %T')}\n{body}\n")
-        return notify("resource-watch", f"'{key}' recurred {count}x in 7d; see {LOG_DIR}/recurring.log")
+        # the report is in the log, so it is recorded even if the banner pointing at it fails
+        return True, notify("resource-watch", f"'{key}' recurred {count}x in 7d; see {log}")
     try:
         run(["/bin/bash", "-c", ESCALATE_CMD], 120, stdin=body, env={**os.environ, "RESOURCE_WATCH_KEY": key})
-        return True
+        return True, True
     except (subprocess.SubprocessError, OSError) as e:
         print(f"escalation command failed for {key}: {why(e)}", file=sys.stderr)
         notify("resource-watch", f"'{key}' recurred {count}x in 7d; escalation failed, see {LOG_DIR}")
-        return False
+        return False, False
 
 
 def main() -> int:
+    if DRY_RUN:
+        return run_once()
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with (LOG_DIR / ".lock").open("w") as lock:  # released when the file closes, even on a crash
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("resource-watch: another run holds the lock; skipping this one")
+            return 0
+        return run_once()
+
+
+def run_once() -> int:
     now = time.time()
     ok = True
     print(f"== {time.strftime('%F %T')} resource-watch{' (dry run)' if DRY_RUN else ''}")
@@ -349,10 +378,10 @@ def main() -> int:
     samples = [r for r in read_jsonl(SAMPLES, SAMPLE_SHAPE) if now - r.get("ts", 0) <= WINDOW_S] + [sample]
     events = history + new_events
     for key, count in due_escalations(events, now):
-        if escalate(key, count, events, samples):
+        recorded, delivered = escalate(key, count, events, samples)
+        if recorded:
             event(f"escalated:{key}", f"{count}x in 7d")
-        else:
-            ok = False
+        ok &= delivered
 
     if not DRY_RUN:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
