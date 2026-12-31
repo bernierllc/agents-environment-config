@@ -205,3 +205,11 @@ Use a throwaway `HOME` (for example `HOME=$(mktemp -d)`) so your real links are 
 ### Migrate script reruns
 1. With an alias link as above, run `scripts/migrate-to-agent-tools.sh`. It prints `Left alone: Claude agents` and exits 0.
 2. Run it again and answer `y` to the re-run prompt. It exits 0 and the alias is still there.
+
+## Merged worktree and pre-sync backup pruning (`scripts/prune-merged-worktrees.sh`)
+
+1. Squash-merge a PR and delete its branch. Keep one clean worktree detached at the PR head and idle past `PRUNE_IDLE_HOURS`. `DRY_RUN=1` lists it as `would` with `merged PR head`; with an uncommitted file it is kept.
+2. With `backup/<n>-pre-sync` on origin and PR `<n>` merged, `DRY_RUN=1` lists `would   remote branch`. Change a file on the backup so that it differs from both the base and the PR head: it is kept as `unique work`, also when the same patch landed there. A rebased snapshot whose touched files are identical on the base is listed as `would`. A backup that committed a file and then deleted or reverted it is kept as `unique work`.
+3. Put the backup branch name in `PRUNE_HOLD_FILE`: it is kept as `held`.
+4. Add a worktree with a new branch (no commits of its own) on a commit that a merged PR reports as its head. `DRY_RUN=1` keeps it with `no commits of its own` until it is `PRUNE_IDLE_HOURS` old, also when `LOW_DISK_GB` is high enough to shorten the idle rules.
+5. Add an idle worktree on `production` (or the repo's default branch) at a commit a merged PR reports as its head: it is kept as `long-lived branch`. In an idle detached worktree at a merged head, commit, then check the merged head out again: it is kept because no ref contains that commit.

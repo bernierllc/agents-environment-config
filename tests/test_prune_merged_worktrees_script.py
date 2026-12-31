@@ -53,7 +53,7 @@ def env(tmp_path: Path, monkeypatch):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     (bindir / "gh").write_text(
-        '#!/bin/bash\ncase "$*" in *"--state merged"*) cat "$FAKE_GH_MERGED";; *"--state open"*) cat "$FAKE_GH_OPEN";; esac\n'
+        '#!/bin/bash\ncase "$*" in *"--state merged"*) cat "$FAKE_GH_MERGED";; *"--state open"*) cat "$FAKE_GH_OPEN";; *"repo view"*) echo main;; esac\n'
     )
     (bindir / "gh").chmod(0o755)
     merged, open_ = tmp_path / "merged.txt", tmp_path / "open.txt"
@@ -920,8 +920,6 @@ def test_hold_naming_a_branch_keeps_its_merged_worktree_and_its_branch(env, tmp_
 
 def test_hold_naming_a_branch_keeps_a_worktree_less_merged_branch(env, tmp_path):
     repo = env["repo"]
-    gh = tmp_path / "bin" / "gh"
-    gh.write_text(gh.read_text().replace("esac", '*"repo view"*) echo main;; esac'))
     sha = git(repo, "rev-parse", "HEAD")
     for name in ("kept-orphan", "gone-orphan"):
         git(repo, "branch", name, sha)
@@ -1255,8 +1253,6 @@ def add_submodule(env, tmp_path: Path, path: str) -> Path:
     sub = repo / path
     git(sub, "config", "user.email", "t@example.com")
     git(sub, "config", "user.name", "t")
-    gh = tmp_path / "bin" / "gh"
-    gh.write_text(gh.read_text().replace("esac", '*"repo view"*) echo main;; esac'))
     return sub
 
 

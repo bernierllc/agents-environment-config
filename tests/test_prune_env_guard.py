@@ -78,12 +78,14 @@ def fx(tmp_path: Path) -> Fixture:
     _git(repo, "commit", "-q", "-m", "init")
     wt = base / "wt"
     _git(repo, "worktree", "add", "-q", "-b", BRANCH, str(wt))
+    # a merged PR implies the branch had commits of its own
+    _git(wt, "commit", "-q", "--allow-empty", "-m", "work")
     sha = _git(wt, "rev-parse", "HEAD")
 
     bindir = base / "bin"
     bindir.mkdir()
     gh = bindir / "gh"
-    gh.write_text('#!/bin/bash\ncase "$*" in *"--state merged"*) echo "$GH_MERGED";; esac\nexit 0\n')
+    gh.write_text('#!/bin/bash\ncase "$*" in *"--state merged"*) echo "$GH_MERGED";; *"repo view"*) echo main;; esac\nexit 0\n')
     gh.chmod(0o755)
     return Fixture(root, repo, wt, sha, bindir)
 
@@ -199,6 +201,7 @@ def test_primary_copy_inside_a_plain_nested_checkout_is_not_an_independent_copy(
 def test_identical_primary_copy_still_counts_when_the_worktree_sits_inside_the_primary(fx: Fixture) -> None:
     inner = fx.repo / ".worktrees" / "inner"
     _git(fx.repo, "worktree", "add", "-q", "-b", "inner-branch", str(inner))
+    _git(inner, "commit", "-q", "--allow-empty", "-m", "work")
     (fx.repo / ".env").write_text("SAME=1\n")
     (inner / ".env").write_text("SAME=1\n")
     env = {"GH_MERGED": f"inner-branch {_git(inner, 'rev-parse', 'HEAD')}"}
