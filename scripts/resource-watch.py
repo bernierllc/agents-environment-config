@@ -121,18 +121,36 @@ def parse_ps(text: str) -> Tuple[Dict[int, int], Dict[int, str]]:
     return ppids, names
 
 
+def owner_of(pid: int, ppids: Dict[int, int], labels: Dict[int, str]) -> Optional[int]:
+    """The nearest ancestor of pid (pid itself included) that has a label, or None."""
+    cur, seen = pid, set()
+    while cur and cur not in labels and cur not in seen and cur != 1:
+        seen.add(cur)
+        cur = ppids.get(cur, 0)
+    return cur if cur in labels else None
+
+
 def label_footprints(top: Dict[int, Tuple[float, str]], ppids: Dict[int, int],
                      labels: Dict[int, str]) -> Dict[str, float]:
     """Sum each launchd job's footprint over its whole process tree (e.g. a job that runs npm -> node)."""
     out: Dict[str, float] = {}
     for pid, (mb, _cmd) in top.items():
-        cur, seen = pid, set()
-        while cur and cur not in labels and cur not in seen and cur != 1:
-            seen.add(cur)
-            cur = ppids.get(cur, 0)
-        if cur in labels:
-            out[labels[cur]] = out.get(labels[cur], 0.0) + mb
+        owner = owner_of(pid, ppids, labels)
+        if owner is not None:
+            out[labels[owner]] = out.get(labels[owner], 0.0) + mb
     return out
+
+
+def label_top(top: Dict[int, Tuple[float, str]], ppids: Dict[int, int], labels: Dict[int, str],
+              names: Dict[int, str], n: int = 3) -> Dict[str, str]:
+    """The n biggest processes counted toward each label, for the alert ('tsc 1.7G, node 0.5G')."""
+    rows: Dict[str, List[Tuple[float, str]]] = {}
+    for pid, (mb, cmd) in top.items():
+        owner = owner_of(pid, ppids, labels)
+        if owner is not None:
+            rows.setdefault(labels[owner], []).append((mb, names.get(pid, cmd)))
+    return {k: ", ".join(f"{name} {mb / 1024:.1f}G" for mb, name in sorted(v, reverse=True)[:n])
+            for k, v in rows.items()}
 
 
 def parse_session_threads(text: str) -> Dict[int, str]:
@@ -142,25 +160,11 @@ def parse_session_threads(text: str) -> Dict[int, str]:
     out: Dict[int, str] = {}
     for row in text.splitlines():
         parts = row.split(None, 1)
-        m = THREAD_ENV.search(parts[1]) if len(parts) == 2 and parts[0].isdigit() else None
-        if m:
-            out[int(parts[0])] = m.group(1)
+        # the environment follows argv, so the last match is the real variable, not prompt text
+        found = THREAD_ENV.findall(parts[1]) if len(parts) == 2 and parts[0].isdigit() else []
+        if found:
+            out[int(parts[0])] = found[-1]
     return out
-
-
-def tree_top(top: Dict[int, Tuple[float, str]], ppids: Dict[int, int], root: int,
-             names: Dict[int, str], n: int = 3) -> str:
-    """The n biggest processes under root, for the alert ('tsc 1.7G, node 0.5G')."""
-    def under(pid: int) -> bool:
-        seen = set()
-        while pid and pid not in seen and pid != 1:
-            if pid == root:
-                return True
-            seen.add(pid)
-            pid = ppids.get(pid, 0)
-        return False
-    rows = sorted(((mb, names.get(pid, cmd)) for pid, (mb, cmd) in top.items() if under(pid)), reverse=True)
-    return ", ".join(f"{name} {mb / 1024:.1f}G" for mb, name in rows[:n])
 
 
 def restart_eligible(label: str, prefixes: Tuple[str, ...]) -> bool:
@@ -515,17 +519,18 @@ def run_once() -> int:
         try:
             threads = parse_session_threads(run(["ps", "-Eww", "-o", "pid=,command=", "-p",
                                                  ",".join(map(str, sessions))]))
-        except (subprocess.SubprocessError, OSError) as e:
+        except (subprocess.SubprocessError, OSError, ValueError) as e:  # ValueError: undecodable bytes
             print(f"resource-watch: cannot read agent session threads: {why(e)}", file=sys.stderr)
             threads, ok = {}, False
-        root_of = {tid: pid for pid, tid in threads.items()}
         alerted = {e["key"] for e in history if e["key"].startswith("thread:") and now - e["ts"] < THREAD_REALERT_S}
-        by_thread = label_footprints(top, ppids, {pid: f"thread:{tid}" for pid, tid in threads.items()})
+        thread_labels = {pid: f"thread:{tid}" for pid, tid in threads.items()}
+        by_thread = label_footprints(top, ppids, thread_labels)
+        biggest = label_top(top, ppids, thread_labels, names)
         for key, mb in sorted(by_thread.items()):
             if mb < THREAD_CEILING_MB or key in alerted:
                 continue
             tid = key.split(":", 1)[1]
-            if thread_alert(tid, mb, tree_top(top, ppids, root_of[tid], names)):
+            if thread_alert(tid, mb, biggest[key]):
                 event(key, f"{mb:.0f} MB")
             else:
                 ok = False

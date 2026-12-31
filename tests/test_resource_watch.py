@@ -728,3 +728,35 @@ def test_invalid_thread_ceiling_exits_1(monkeypatch, capsys):
     monkeypatch.setattr(rw, "THREAD_CEILING_MB", None)
     assert rw.main() == 1
     assert "RESOURCE_WATCH_THREAD_CEILING_MB" in capsys.readouterr().err
+
+
+def test_parse_session_threads_takes_the_environment_not_prompt_text():
+    text = "2037 claude -p fix T3CODE_THREAD_ID=abc; please HOME=/h T3CODE_THREAD_ID=thread:real\n"
+    assert rw.parse_session_threads(text) == {2037: "thread:real"}
+
+
+def test_label_top_counts_every_session_of_a_thread():
+    # a nested claude (same thread) under the session: the parent's tsc must still be listed
+    top = {200: (200.0, "claude"), 300: (4500.0, "tsc"), 400: (200.0, "claude"), 500: (900.0, "node")}
+    ppids = {300: 200, 400: 200, 500: 400}
+    labels = {200: "thread:x", 400: "thread:x"}
+    names = {200: "claude", 300: "tsc", 400: "claude", 500: "node"}
+    assert rw.label_top(top, ppids, labels, names, n=2) == {"thread:x": "tsc 4.4G, node 0.9G"}
+    assert rw.label_footprints(top, ppids, labels) == {"thread:x": 5800.0}
+
+
+def test_thread_alerts_never_escalate():
+    now = 1_000_000.0
+    events = [{"ts": now - i * 7200, "key": "thread:thread:heavy", "detail": "5000 MB"} for i in range(5)]
+    assert rw.due_escalations(events, now) == []
+
+
+def test_heavy_thread_is_reported_again_after_an_hour(agent_machine, capsys):
+    _, logs = agent_machine
+    assert rw.main() == 0
+    path = logs / "events.jsonl"
+    rows = rw.read_jsonl(path, rw.EVENT_SHAPE)
+    rw.write_jsonl(path, [dict(r, ts=r["ts"] - rw.THREAD_REALERT_S - 60) for r in rows])
+    assert rw.main() == 0
+    keys = [e["key"] for e in rw.read_jsonl(path, rw.EVENT_SHAPE)]
+    assert keys.count("thread:thread:heavy") == 2
