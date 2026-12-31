@@ -47,7 +47,7 @@ def test_parse_top_rejects_missing_header():
 def test_label_footprint_sums_the_process_tree():
     # launchd -> npm exec (1158, the job pid) -> node (1611): the leak lives in the child.
     labels = rw.parse_launchctl("PID\tStatus\tLabel\n1158\t0\tcom.example.my-mcp\n-\t0\tcom.idle\n")
-    ppids = rw.parse_ppids("1611 1158\n1158 1\n33173 1\n68413 1\n900 1\n")
+    ppids, _ = rw.parse_ps("1611 1158\n1158 1\n33173 1\n68413 1\n900 1\n")
     fp = rw.label_footprints(rw.parse_top(TOP), ppids, labels)
     assert fp == {"com.example.my-mcp": 3440}
 
@@ -81,7 +81,10 @@ def machine(tmp_path, monkeypatch):
     outputs = {
         "top": TOP,
         "launchctl": "PID\tStatus\tLabel\n1158\t0\tcom.example.my-mcp\n",
-        "ps": "1611 1158\n1158 1\n33173 1\n68413 1\n900 1\n",
+        "ps": ("1611 1158 /usr/local/bin/node\n1158 1 /usr/local/bin/npm\n"
+               "33173 1 /System/Library/Frameworks/Virtualization.framework/XPCServices/"
+               "com.apple.Virtualization.VirtualMachine.xpc/Contents/MacOS/com.apple.Virtualization.VirtualMachine\n"
+               "68413 1 /Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)\n900 1 tiny\n"),
         "sysctl": "vm.swapusage: total = 5120.00M  used = 4900.00M  free = 220.00M",
         "memory_pressure": "System-wide memory free percentage: 9%\n",
         "df": "Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 100 50 50 50% /\n",
@@ -149,3 +152,30 @@ def test_real_run_escalates_once(machine):
     assert rw.main() == 0
     keys = [json_line["key"] for json_line in rw.read_jsonl(logs / "events.jsonl")]
     assert keys.count("escalated:pressure") == 1
+
+
+def test_sample_uses_full_process_names(machine):
+    _, logs = machine
+    assert rw.main() == 0
+    top = rw.read_jsonl(logs / "samples.jsonl")[-1]["top"]
+    assert top[0] == ["com.apple.Virtualization.VirtualMachine", 8213]
+    assert ["T3 Code (Beta)", 1536] in top
+
+
+def test_failed_action_logs_stderr(monkeypatch, capsys):
+    def failing(cmd, *a, **k):
+        raise rw.subprocess.CalledProcessError(113, cmd, stderr="Could not find service in domain\n")
+
+    monkeypatch.setattr(rw, "run", failing)
+    monkeypatch.setattr(rw, "DRY_RUN", False)
+    assert rw.act("restart x", ["launchctl", "kickstart", "-k", "gui/1/x"]) is False
+    assert "Could not find service in domain" in capsys.readouterr().err
+
+
+def test_malformed_rows_are_skipped_not_fatal(machine, capsys):
+    _, logs = machine
+    logs.mkdir()
+    (logs / "events.jsonl").write_text('[]\n"x"\n{"key": "no-ts"}\n{"ts": 1, "key": "old"}\nnot json\n')
+    assert rw.main() == 0
+    assert "skipping malformed row" in capsys.readouterr().err
+    assert all(isinstance(r, dict) for r in rw.read_jsonl(logs / "events.jsonl"))

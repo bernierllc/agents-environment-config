@@ -83,14 +83,19 @@ def parse_launchctl(text: str) -> Dict[int, str]:
     return out
 
 
-def parse_ppids(text: str) -> Dict[int, int]:
-    """`ps -axo pid=,ppid=` -> {pid: ppid}."""
-    out = {}
+def parse_ps(text: str) -> Tuple[Dict[int, int], Dict[int, str]]:
+    """`ps -axo pid=,ppid=,comm=` -> ({pid: ppid}, {pid: executable name}).
+
+    top truncates COMMAND to 16 chars ('Google Chrome He'); comm is the full executable path."""
+    ppids: Dict[int, int] = {}
+    names: Dict[int, str] = {}
     for row in text.splitlines():
-        parts = row.split()
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            out[int(parts[0])] = int(parts[1])
-    return out
+        parts = row.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            ppids[int(parts[0])] = int(parts[1])
+            if len(parts) == 3:
+                names[int(parts[0])] = parts[2].strip().rsplit("/", 1)[-1]
+    return ppids, names
 
 
 def label_footprints(top: Dict[int, Tuple[float, str]], ppids: Dict[int, int],
@@ -147,15 +152,26 @@ def run(cmd: List[str], timeout: int = 60, stdin: Optional[str] = None, env: Opt
                           input=stdin, env=env).stdout
 
 
+def why(e: Exception) -> str:
+    """The error plus the failed command's trimmed stderr, so a log line says why it failed."""
+    err = (getattr(e, "stderr", None) or "").strip()
+    return f"{e}: {err[-300:]}" if err else str(e)
+
+
 def read_jsonl(path: Path) -> List[dict]:
     if not path.exists():
         return []
     out = []
     for line in path.read_text().splitlines():
         try:
-            out.append(json.loads(line))
+            row = json.loads(line)
         except json.JSONDecodeError:
             print(f"skipping corrupt line in {path}: {line[:80]!r}", file=sys.stderr)
+            continue
+        if isinstance(row, dict) and isinstance(row.get("ts"), (int, float)):
+            out.append(row)
+        else:
+            print(f"skipping malformed row in {path}: {line[:80]!r}", file=sys.stderr)
     return out
 
 
@@ -170,7 +186,7 @@ def notify(title: str, msg: str) -> None:
     try:
         run(["osascript", "-e", f"display notification {json.dumps(msg)} with title {json.dumps(title)}"], 15)
     except (subprocess.SubprocessError, OSError) as e:
-        print(f"notification failed: {e}", file=sys.stderr)
+        print(f"notification failed: {why(e)}", file=sys.stderr)
 
 
 def act(desc: str, cmd: List[str]) -> bool:
@@ -181,7 +197,7 @@ def act(desc: str, cmd: List[str]) -> bool:
         run(cmd, 120)
         return True
     except (subprocess.SubprocessError, OSError) as e:
-        print(f"ACTION FAILED: {desc}: {e}", file=sys.stderr)
+        print(f"ACTION FAILED: {desc}: {why(e)}", file=sys.stderr)
         return False
 
 
@@ -225,7 +241,7 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> b
         run(["/bin/bash", "-c", ESCALATE_CMD], 120, stdin=body, env={**os.environ, "RESOURCE_WATCH_KEY": key})
         return True
     except (subprocess.SubprocessError, OSError) as e:
-        print(f"escalation command failed for {key}: {e}", file=sys.stderr)
+        print(f"escalation command failed for {key}: {why(e)}", file=sys.stderr)
         notify("resource-watch", f"'{key}' recurred {count}x in 7d; escalation failed, see {LOG_DIR}")
         return False
 
@@ -237,7 +253,7 @@ def main() -> int:
 
     top = parse_top(run(["top", "-l", "1", "-o", "mem", "-stats", "pid,mem,command"]))
     labels = parse_launchctl(run(["launchctl", "list"]))
-    ppids = parse_ppids(run(["ps", "-axo", "pid=,ppid="]))
+    ppids, names = parse_ps(run(["ps", "-axo", "pid=,ppid=,comm="]))
     swap_used, swap_total = parse_swap(run(["sysctl", "vm.swapusage"]))
     free_pct = parse_free_pct(run(["memory_pressure"]))
     df = run(["df", "-Pk", str(Path.home())]).splitlines()[1].split()
@@ -246,7 +262,8 @@ def main() -> int:
 
     sample = {"ts": now, "swap_used_mb": swap_used, "swap_total_mb": swap_total, "mem_free_pct": free_pct,
               "disk_free_pct": disk_free_pct, "labels": {k: round(v) for k, v in by_label.items()},
-              "top": [[cmd, round(mb)] for _pid, (mb, cmd) in sorted(top.items(), key=lambda x: -x[1][0])[:10]]}
+              "top": [[names.get(pid, cmd), round(mb)]
+                      for pid, (mb, cmd) in sorted(top.items(), key=lambda x: -x[1][0])[:10]]}
     print(f"swap {swap_used:.0f}/{swap_total:.0f} MB · mem free {free_pct}% · disk free {disk_free_pct}%")
     print("top: " + ", ".join(f"{c} {m}MB" for c, m in sample["top"][:6]))
 
