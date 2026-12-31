@@ -269,3 +269,63 @@ def test_docker_not_answering_exits_1(docker, monkeypatch, capsys, err):
     assert sic.main() == 1
     assert stops(docker["calls"]) == []
     assert "stopping nothing" in capsys.readouterr().err
+
+
+def test_a_group_in_use_by_stop_time_is_kept(docker, monkeypatch):
+    monkeypatch.setattr(sic, "ENABLED", True)
+    inner, seen = sic.run, []
+
+    def lsof_late_client(cmd, env=None, timeout=120):
+        if cmd[0] == "lsof":
+            seen.append(1)
+            if len(seen) > 1:  # a client of loose-db (port 5544) connected after the first sample
+                return LSOF + "node 9 u 3u IPv4 0t0 TCP 127.0.0.1:62000->127.0.0.1:5544 (ESTABLISHED)\n"
+        return inner(cmd, env, timeout)
+
+    monkeypatch.setattr(sic, "run", lsof_late_client)
+    assert sic.main() == 0
+    assert stops(docker["calls"]) == [["docker", "compose", "-p", "app", "stop"]]
+    key = sic.group_containers(INSPECT)["container:loose-db"]["state_key"]
+    assert json.loads(docker["state"].read_text())[key] > sic.time.time() - 60
+
+
+def test_a_failed_recheck_keeps_the_group_and_fails_the_run(docker, monkeypatch):
+    monkeypatch.setattr(sic, "ENABLED", True)
+    inner, seen = sic.run, []
+
+    def lsof_dies(cmd, env=None, timeout=120):
+        if cmd[0] == "lsof":
+            seen.append(1)
+            if len(seen) > 1:
+                raise subprocess.TimeoutExpired(cmd, 60)
+        return inner(cmd, env, timeout)
+
+    monkeypatch.setattr(sic, "run", lsof_dies)
+    assert sic.main() == 1
+    assert stops(docker["calls"]) == []
+
+
+def test_an_overlapping_run_exits_1_and_does_nothing(docker, monkeypatch, capsys):
+    monkeypatch.setattr(sic, "ENABLED", True)
+    before = docker["state"].read_text()
+    with docker["state"].with_name("state.json.lock").open("w") as held:
+        sic.fcntl.flock(held, sic.fcntl.LOCK_EX | sic.fcntl.LOCK_NB)
+        assert sic.main() == 1
+    assert docker["calls"] == [] and docker["state"].read_text() == before
+    assert "another run holds the lock" in capsys.readouterr().err
+
+
+def test_unreadable_state_file_exits_1(docker, monkeypatch, capsys):
+    monkeypatch.setattr(sic, "ENABLED", True)
+    docker["state"].unlink()
+    docker["state"].mkdir()
+    assert sic.main() == 1
+    assert stops(docker["calls"]) == []
+    assert "cannot read state file" in capsys.readouterr().err
+
+
+def test_a_restarted_container_starts_a_fresh_clock():
+    restarted = [dict(c, State={"StartedAt": "2026-12-31T12:00:00Z"}) if c["Name"] == "/loose-db" else c
+                 for c in INSPECT]
+    assert (sic.group_containers(restarted)["container:loose-db"]["state_key"]
+            != sic.group_containers(INSPECT)["container:loose-db"]["state_key"])

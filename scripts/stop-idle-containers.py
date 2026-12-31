@@ -18,8 +18,10 @@ Containers are judged and stopped as groups:
 - any other container -> `docker stop <name>`.
 
 A group is stopped once no sample has seen a connection for STOP_IDLE_HOURS (default 2, at least 1),
-measured across runs in a small state file keyed by the group and its container ids, so a
-project recreated under the same name starts a fresh clock. Never touched: groups with no published TCP ports (no
+measured across runs in a small state file keyed by the group, its container ids and their start
+times, so a project recreated or restarted under the same name starts a fresh clock. connections are
+sampled again right before each stop, and a group in use by then is kept. A run holds a lock beside
+the state file; a run that finds it held exits 1. Never touched: groups with no published TCP ports (no
 signal), with a published UDP port (lsof cannot show UDP use), with an --rm container (stopping
 deletes it), Compose or plain containers that mount an anonymous volume (a docker prune of stopped
 containers would take the volume's data with it), and anything when the Docker CLI points at a
@@ -33,6 +35,7 @@ could not be read (then nothing is stopped).
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
@@ -96,7 +99,7 @@ def group_containers(inspect: list) -> Dict[str, dict]:
                                                    "ports": set(), "udp": False, "auto_remove": False,
                                                    "anon": False})
         g["names"].append(name)
-        g["ids"].append(c["Id"])
+        g["ids"].append(c["Id"] + "@" + str((c.get("State") or {}).get("StartedAt", "")))
         g["auto_remove"] |= bool((c.get("HostConfig") or {}).get("AutoRemove"))
         g["anon"] |= any(m.get("Type") == "volume" and bool(ANON_VOLUME.fullmatch(str(m.get("Name", ""))))
                          for m in c.get("Mounts") or [])
@@ -209,6 +212,17 @@ def read_lsof() -> str:
 
 
 def main() -> int:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    with STATE.with_name(STATE.name + ".lock").open("w") as lock:  # released on close, even on a crash
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("stop-idle-containers: another run holds the lock, so this one did nothing", file=sys.stderr)
+            return 1
+        return run_once()
+
+
+def run_once() -> int:
     now = time.time()
     try:
         idle_s = parse_hours(os.environ.get("STOP_IDLE_HOURS", "2")) * 3600
@@ -250,7 +264,11 @@ def main() -> int:
         print(f"stop-idle-containers: cannot read containers or connections, stopping nothing: {why(e)}",
               file=sys.stderr)
         return 1
-    state, notes = load_state(STATE.read_text(errors="replace")) if STATE.exists() else ({}, [])
+    try:
+        state, notes = load_state(STATE.read_text(errors="replace")) if STATE.exists() else ({}, [])
+    except OSError as e:
+        print(f"stop-idle-containers: cannot read state file {STATE}, stopping nothing: {e}", file=sys.stderr)
+        return 1
     stop, new_state, skips = decide(groups, active_ports(active), state, now, idle_s)
     for n in notes + skips:
         print(n)
@@ -266,6 +284,16 @@ def main() -> int:
         if not ENABLED:
             print(f"would stop {key} (idle {idle_h:.1f}h): {' '.join(cmd)}  [set STOP_IDLE_CONTAINERS=1]")
             continue
+        try:  # a client may have connected since the first sample, or during an earlier stop
+            in_use = g["ports"] & active_ports(read_lsof())
+        except RuntimeError as e:
+            print(f"FAILED to re-check {key} before stopping, kept it: {e}", file=sys.stderr)
+            ok = False
+            continue
+        if in_use:
+            print(f"skip {key}: in use again (ports {sorted(in_use)}), clock reset")
+            new_state[g["state_key"]] = time.time()
+            continue
         try:
             run(cmd, env, 300)
             print(f"stopped {key} (idle {idle_h:.1f}h; {len(g['names'])} containers)")
@@ -274,7 +302,6 @@ def main() -> int:
             print(f"FAILED to stop {key}: {why(e)}", file=sys.stderr)
             ok = False
 
-    STATE.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATE.with_name(STATE.name + ".tmp")
     tmp.write_text(json.dumps(new_state, indent=1, sort_keys=True))
     os.replace(tmp, STATE)
