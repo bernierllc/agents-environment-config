@@ -954,10 +954,14 @@ def _inject_port_registry(
     or the exact unmarked text older versions appended. A section the user
     wrote themselves is left alone.
 
+    A repo with ``"port_registry": false`` in its .aec.json never gets the
+    block added.
+
     Args:
         project_dir: Path to the project root.
         dry_run: If True, report what would happen without making changes.
     """
+    from ..lib.aec_json import load_aec_json
     from ..lib.preferences import get_preference
 
     port_enabled = get_preference("port_registry_enabled")
@@ -987,6 +991,9 @@ def _inject_port_registry(
     # The rule gates on the marker, so a user-written section without it
     # still gets AEC's block, and an unmarked legacy block is migrated.
     if _PORT_START in content:
+        return
+    # A missing marker cannot tell "never added" from "declined"; the repo says which.
+    if (load_aec_json(project_dir) or {}).get("port_registry") is False:
         return
     block = f"{_PORT_START}\n{_PORT_SECTION_BODY}{_PORT_END}\n"
     legacy = "\n" + _PORT_SECTION_BODY
