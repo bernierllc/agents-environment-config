@@ -24,12 +24,14 @@
 # promotion PR), once idle for PRUNE_IDLE_HOURS. A branch name the 1000-row merged list misses is asked for by name.
 # A worktree on a branch whose reflog shows no commit of its own (just cut from a merged or pushed tip) is removed for
 # any reason only once it is also PRUNE_IDLE_HOURS old; low disk does not shorten that.
-# Remote pass: origin's backup/<n>-pre-sync* is deleted when PR #<n> is MERGED and every commit on it is reachable from
-# the PR's base or merged head, or has the same verbatim patch there; otherwise it is kept and reported.
+# Remote pass: origin's backup/<n>-pre-sync* is deleted when PR #<n> is MERGED and its content is proven to be in the
+# PR's base or merged head: its commits are reachable there, its tip tree is a tree of that history, or every path its
+# own commits touched is identical there. A matching patch-id is not proof. Otherwise it is kept and reported.
 # Submodules of a scanned checkout are scanned like any repo (their worktrees live under the submodule, e.g.
 # .claude/skills/.worktrees); an uninitialised or unlistable submodule is reported, not skipped silently.
 # PRUNE_HOLD_FILE=<file>: one entry per line, either the exact real path of a worktree root (absolute) or the name of a
-# local branch; a blank line or a line starting with `#` is skipped, and there is no inline reason. A held worktree or
+# local branch or of an origin
+# backup/<n>-pre-sync* branch; a blank line or a line starting with `#` is skipped, and there is no inline reason. A held worktree or
 # branch is kept and reported `(held: listed in the hold file)`: a hold bypasses worktree removal, branch deletion AND
 # node_modules stripping, also under low-disk pressure. The caller builds the file from whatever knows about live
 # dependents (scheduled tasks, watches); this script does not guess.
@@ -37,7 +39,7 @@
 # So does a file with a NUL byte or a line that is not exactly a supported entry (a relative path, `$VAR`, `~`, a symlink
 # or any other spelling than the real path, a trailing blank or CR, an inline reason, an unknown branch): the message
 # names the line. A worktree whose path contains a newline cannot be written as an entry; hold it by branch name.
-# DRY_RUN=1 only prints. Idempotent; schedule it hourly with launchd or cron.
+# DRY_RUN=1 removes nothing (it may still fetch objects the backup check needs). Idempotent; schedule it hourly with launchd or cron.
 set -uo pipefail
 # No positional arguments: configuration is by environment variable. Anything else must stop before any cleanup runs
 # (a `--help` that fell through used to run a real cleanup).
@@ -135,32 +137,36 @@ submodule_entries() { # <repo>
          if (rest != "") print flag "\t" rest }' <<<"$status"
 }
 
-# Branches of the submodules the scan visits below <repo>: the same walk as scan_submodules (initialised, has a
+# <fn> on every submodule the scan visits below <repo>: the same walk as scan_submodules (initialised, has a
 # checkout, passes is_repo_root, main checkout only), so a hold cannot validate against one the scan rejects.
-known_submodule_branches() { # <repo>
+each_submodule() { # <repo> <fn>
   local repo="$1" flag sm entries
   entries="$(submodule_entries "$repo")" || return 0
   while IFS=$'\t' read -r flag sm; do
     [ -n "$sm" ] && [ "$flag" != "-" ] && [ -e "$repo/$sm/.git" ] || continue
     is_repo_root "$repo/$sm" || continue
     [ "$(git -C "$repo/$sm" rev-parse --git-dir 2>/dev/null)" = "$(git -C "$repo/$sm" rev-parse --git-common-dir 2>/dev/null)" ] || continue
-    git -C "$repo/$sm" for-each-ref --format='%(refname)' refs/heads 2>/dev/null
-    known_submodule_branches "$repo/$sm"
+    "$2" "$repo/$sm"
+    each_submodule "$repo/$sm" "$2"
   done <<<"$entries"
 }
 
-# Local branch names of every repo the scan below will visit (checkouts under ROOT and their submodules). A failing
-# git here lists nothing, so a branch entry then fails validation: the hold is rejected, never ignored.
-known_branches() {
+# <fn> on every repo the scan below will visit (checkouts under ROOT and their submodules).
+each_repo() { # <fn>
   local gitdir repo
   for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
     [ -e "$gitdir" ] || continue
     valid_candidate "$gitdir" || continue
     repo="${gitdir%/.git}"
-    git -C "$repo" for-each-ref --format='%(refname)' refs/heads 2>/dev/null
-    known_submodule_branches "$repo"
-  done | sed 's|^refs/heads/||'
+    "$1" "$repo"
+    each_submodule "$repo" "$1"
+  done
 }
+
+# Local branch names of those repos. A failing git here lists nothing, so a branch entry then fails validation: the
+# hold is rejected, never ignored.
+local_heads() { git -C "$1" for-each-ref --format='%(refname)' refs/heads 2>/dev/null; }
+known_branches() { each_repo local_heads | sed 's|^refs/heads/||'; }
 
 # run_bounded SECONDS cmd...: runs cmd in its own process group and kills the group after SECONDS (exit 124);
 # a remote that accepts a connection and never answers would otherwise block every later repo.
@@ -183,13 +189,7 @@ presync_heads() { # <repo>
   git -C "$1" config --get remote.origin.url >/dev/null 2>&1 || return 0
   remote_git "$1" ls-remote --heads origin 'refs/heads/backup/*-pre-sync*' 2>/dev/null
 }
-known_backups() {
-  local gitdir
-  for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
-    [ -e "$gitdir" ] && valid_candidate "$gitdir" || continue
-    presync_heads "${gitdir%/.git}" | sed 's|^.*refs/heads/||'
-  done
-}
+known_backups() { each_repo presync_heads | sed 's|^.*refs/heads/||'; }
 
 # Holds: one entry per line, validated byte for byte on the raw line. A hold that cannot be matched must not read as
 # "not held": the caller meant something to survive, so a hold file that cannot be read, holds a NUL byte (a shell would
@@ -273,27 +273,42 @@ merged_head() {
     | grep -qxF -- "$3"
 }
 long_lived() { case "$1" in main|master|staging|develop) return 0 ;; esac; return 1; }
-# the head of some merged PR under any branch name, promotion PRs excluded (their head is where new work starts from)
-merged_under_any_name() { # <sha>
-  awk -v s="$1" '$2==s && $1!="main" && $1!="master" && $1!="staging" && $1!="develop" {f=1} END{exit !f}' <<<"$merged"
+# the head of some merged PR under any branch name, promotion PRs excluded (their head is where new work starts from).
+# A list cut off at the 1000-row limit is completed by searching GitHub for the commit.
+merged_under_any_name() { # <repo> <sha>
+  local rows="$merged"
+  if [ "$(wc -l <<<"$merged")" -ge 1000 ] && ! grep -q " $2\$" <<<"$merged"; then
+    rows="$(cd "$1" && gh pr list --state merged --search "$2" --limit 100 --json headRefName,headRefOid \
+          -q '.[] | "\(.headRefName) \(.headRefOid)"' 2>/dev/null)" || return 1
+  fi
+  awk -v s="$2" '$2==s && $1!="main" && $1!="master" && $1!="staging" && $1!="develop" {f=1} END{exit !f}' <<<"$rows"
 }
 
-# Every commit on <tip> is in <base> or <head> (either may be empty) by ancestry, else by an identical patch there.
-# Anything that cannot be compared (merge, empty or binary commit, any git failure) counts as unique work.
+# The content of <tip> is in <base> or <head> (either may be empty): every commit is reachable from them, or the tip
+# tree is a tree of their history, or every path the remaining commits touched is identical in one of them. Patch-id
+# equality is deliberately not used: the same patch can sit in a different file state. Any git failure counts as unique.
 backup_contained() { # <repo> <tip> <base> <head>
-  local repo="$1" tip="$2" refs=() r mine ids theirs
+  local repo="$1" tip="$2" refs=() r mine tree trees list p paths=()
   for r in "$3" "$4"; do
     [ -n "$r" ] && git -C "$repo" cat-file -e "$r^{commit}" 2>/dev/null && refs+=("$r")
   done
   [ "${#refs[@]}" -gt 0 ] || return 1
   mine="$(git -C "$repo" rev-list "$tip" --not "${refs[@]}" 2>/dev/null)" || return 1
   [ -n "$mine" ] || return 0
-  r="$(git -C "$repo" rev-list --min-parents=2 "$tip" --not "${refs[@]}" 2>/dev/null)" && [ -z "$r" ] || return 1
-  r="$(git -C "$repo" log --format= --numstat "$tip" --not "${refs[@]}" 2>/dev/null)" && ! grep -q '^-' <<<"$r" || return 1
-  ids="$(git -C "$repo" log -p --no-ext-diff --no-textconv "$tip" --not "${refs[@]}" 2>/dev/null | git patch-id --verbatim)" || return 1
-  [ "$(grep -c . <<<"$ids")" = "$(grep -c . <<<"$mine")" ] || return 1
-  theirs="$(git -C "$repo" log -p --no-merges --no-ext-diff --no-textconv "${refs[@]}" "^$tip" 2>/dev/null | git patch-id --verbatim)" || return 1
-  awk 'NR==FNR {seen[$1]=1; next} !($1 in seen) {bad=1} END{exit bad}' <(printf '%s\n' "$theirs") <(printf '%s\n' "$ids")
+  tree="$(git -C "$repo" rev-parse "$tip^{tree}" 2>/dev/null)" || return 1
+  trees="$(git -C "$repo" log --format=%T "${refs[@]}" -- 2>/dev/null)" || return 1
+  grep -qxF -- "$tree" <<<"$trees" && return 0
+  list="$(mktemp)" || return 1
+  git -C "$repo" diff-tree --stdin -r -m --root -z --no-renames --no-commit-id --name-only <<<"$mine" >"$list" 2>/dev/null \
+    || { rm -f "$list"; return 1; }
+  while IFS= read -r -d '' p; do paths+=("$p"); done <"$list"
+  rm -f "$list"
+  [ "${#paths[@]}" -gt 0 ] || return 1
+  for r in "${refs[@]}"; do
+    git -C "$repo" --literal-pathspecs diff-tree -r --quiet --ignore-submodules=none "$tip" "$r" -- "${paths[@]}" >/dev/null 2>&1 \
+      && return 0
+  done
+  return 1
 }
 
 prune_presync() { # <repo>
@@ -734,7 +749,7 @@ scan_repo() { # main checkout of a repo or submodule
             keepwhy="an open PR uses the branch name"
           elif [ -n "$branch" ] && merged_head "$repo" "$branch" "$head"; then
             reason="merged"
-          elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && ! long_lived "$branch" && merged_under_any_name "$head" \
+          elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && ! long_lived "$branch" && merged_under_any_name "$repo" "$head" \
               && ! awk -v s="$head" '$2==s{f=1} END{exit !f}' <<<"$open"; then
             reason="merged PR head, idle ${idle}h"
           elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && grep -qxF -- "$head" <<<"$live_heads"; then

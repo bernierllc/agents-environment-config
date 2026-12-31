@@ -14,13 +14,15 @@ from tests.test_prune_branch_pass import GIT_ENV, SCRIPT, git, make_branch, setu
 FAKE_GH = """#!/bin/bash
 [ "$1" = repo ] && { printf main; exit 0; }
 [ "$2" = view ] && { cat "$FAKE_GH_DIR/pr$3"; exit; }
-state=""; head=""
+state=""; head=""; search=""
 while [ $# -gt 0 ]; do
   [ "$1" = "--state" ] && state="$2"
   [ "$1" = "--head" ] && head="$2"
+  [ "$1" = "--search" ] && search="$2"
   shift
 done
-if [ -n "$head" ]; then awk -v b="$head" '$1==b{print $2}' "$FAKE_GH_DIR/by_head" 2>/dev/null
+if [ -n "$search" ]; then grep -- " $search$" "$FAKE_GH_DIR/by_search" 2>/dev/null
+elif [ -n "$head" ]; then awk -v b="$head" '$1==b{print $2}' "$FAKE_GH_DIR/by_head" 2>/dev/null
 else cat "$FAKE_GH_DIR/$state" 2>/dev/null; fi
 true
 """
@@ -148,7 +150,7 @@ def remote_branches(origin):
 def test_presync_backups_are_deleted_only_when_contained(tmp_path):
     root, repo, origin, head = presync_setup(tmp_path)
     init = git(repo, "rev-list", "--max-parents=0", "main")
-    # same patch as the PR's first commit under another sha: contained by patch-id
+    # the PR's first commit redone under another sha: its file is identical on main
     push_backup(repo, "backup/7-pre-sync2", init, "a.py", "if x:\n    y()\n")
     # differs only in indentation: not the same work
     push_backup(repo, "backup/7-pre-sync-3", init, "a.py", "if x:\n  y()\n")
@@ -170,3 +172,76 @@ def test_held_presync_backup_is_kept(tmp_path):
     out = run(root, tmp_path, hold="backup/7-pre-sync\n", pr7=f"MERGED {head} main")
     assert "backup/7-pre-sync" in remote_branches(origin)
     assert "held" in out
+
+
+@pytest.mark.parametrize("view", [
+    "CLOSED {head} main",   # closed without merging
+    None,                   # gh pr view fails
+    "",                     # gh answers nothing
+    "something unexpected",
+])
+def test_presync_backup_is_kept_without_a_merged_answer(tmp_path, view):
+    root, repo, origin, head = presync_setup(tmp_path)
+    files = {} if view is None else {"pr7": view.format(head=head)}
+    out = run(root, tmp_path, **files)
+    assert "backup/7-pre-sync" in remote_branches(origin), out
+    assert "keep    remote branch backup/7-pre-sync " in out, out
+
+
+def test_presync_pr_number_is_not_matched_by_prefix(tmp_path):
+    root, repo, origin, head = presync_setup(tmp_path)
+    push_backup(repo, "backup/70-pre-sync", head, "seventy.txt", "x\n")
+    out = run(root, tmp_path, pr7=f"MERGED {head} main", pr70=f"OPEN {head} main")
+    assert remote_branches(origin) == {"main", "backup/70-pre-sync"}, out
+
+
+@pytest.mark.parametrize("main_edit, kept", [(None, False), ("top\nmiddle\nfeature\nlater\n", True)])
+def test_rebased_snapshot_needs_identical_content_not_a_matching_patch(tmp_path, main_edit, kept):
+    root, repo, origin, head = presync_setup(tmp_path)
+    old = commit(repo, "same.txt", "top\nmiddle\n")
+    git(repo, "push", "-q", "origin", "main")
+    push_backup(repo, "backup/7-pre-sync-rebase", old, "same.txt", "top\nmiddle\nfeature\n")
+    commit(repo, "other.txt", "main moved\n")
+    commit(repo, "same.txt", "top\nmiddle\nfeature\n")  # the same patch lands on main
+    if main_edit:
+        commit(repo, "same.txt", main_edit)
+    git(repo, "push", "-q", "origin", "main")
+    out = run(root, tmp_path, pr7=f"MERGED {head} main")
+    assert ("backup/7-pre-sync-rebase" in remote_branches(origin)) is kept, out
+
+
+def test_same_patch_in_a_different_file_state_is_unique_work(tmp_path):
+    root, repo, origin, head = presync_setup(tmp_path)
+    lines = "".join(f"l{i}\n" for i in range(20))
+    old = commit(repo, "same.txt", lines)
+    git(repo, "push", "-q", "origin", "main")
+    push_backup(repo, "backup/7-pre-sync-sameline", old, "same.txt", lines + "added\n")
+    commit(repo, "same.txt", "new first line\n" + lines)
+    commit(repo, "same.txt", "new first line\n" + lines + "added\n")  # same patch, other file state
+    git(repo, "push", "-q", "origin", "main")
+    out = run(root, tmp_path, pr7=f"MERGED {head} main")
+    assert "backup/7-pre-sync-sameline" in remote_branches(origin), out
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_detached_worktree_beyond_the_truncated_merged_list(tmp_path, found):
+    root, repo = setup_repo(tmp_path)
+    tip = make_branch(repo, "feat/far")
+    wt = add_worktree(repo, tmp_path, "far", "--detach", tip)
+    filler = "".join(f"feat/f{i} {'0' * 40}\n" for i in range(1000))
+    out = run(root, tmp_path, merged=filler, by_search=f"feat/far {tip}\n" if found else "")
+    assert wt.exists() is not found, out
+    assert found or f"keep    {wt}" in out, out
+
+
+def test_hold_can_name_a_backup_that_only_a_submodule_origin_has(tmp_path):
+    root, repo = setup_repo(tmp_path)
+    lib, origin = tmp_path / "lib", tmp_path / "lib.git"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(lib)], check=True)
+    commit(lib, "l.txt", "l\n")
+    subprocess.run(["git", "clone", "-q", "--bare", str(lib), str(origin)], check=True)
+    git(origin, "branch", "backup/9-pre-sync", "main")
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(origin), "vendor/lib")
+    git(repo, "commit", "-q", "-m", "submodule")
+    out = run(root, tmp_path, hold="backup/9-pre-sync\n")
+    assert "keep    remote branch backup/9-pre-sync  (held" in out, out
