@@ -30,8 +30,8 @@ non-local endpoint (unix socket only, pinned for every call).
 
 It only reports what it would stop unless STOP_IDLE_CONTAINERS=1. Env: STOP_IDLE_HOURS,
 STOP_IDLE_STATE (state file, default ~/.local/state/aec/stop-idle-containers.json).
-Exit 0 ok (including Docker not running and lock contention); 1 a stop or a pre-stop re-check
-failed (other groups may already have been stopped in that run), or Docker's endpoint, container
+Exit 0 ok (including Docker not running and lock contention); 1 STOP_IDLE_HOURS is invalid, a stop or a
+pre-stop re-check failed (other groups may already have been stopped in that run), or Docker's endpoint, container
 list, connections or state file could not be read (then nothing is stopped); 130 interrupted, with
 the clocks updated so far saved.
 """
