@@ -40,7 +40,10 @@ RESTART_CEILING_MB = int(os.environ.get("RESOURCE_WATCH_RESTART_CEILING_MB", "20
 SWAP_PRESSURE_PCT = 80
 FREE_PRESSURE_PCT = 20
 DISK_LOW_PCT = int(os.environ.get("CLEANUP_MIN_FREE_PERCENT", "15"))
-TEST_CONTAINER = re.compile(r"test|vitest", re.I)
+# "test"/"vitest" as a whole name segment (my-api-test-db, setup-postgres-test-1), never a substring:
+# payments-latest and contest-api are not test containers. Override with RESOURCE_WATCH_TEST_CONTAINER_RE.
+TEST_CONTAINER = re.compile(
+    os.environ.get("RESOURCE_WATCH_TEST_CONTAINER_RE", r"(^|[-_.])(test|vitest)([-_.0-9]|$)"), re.I)
 ESCALATE_AFTER = 3
 WINDOW_S = 7 * 86400
 ESCALATE_CMD = os.environ.get("RESOURCE_WATCH_ESCALATE_CMD", "")

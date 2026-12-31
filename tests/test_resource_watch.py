@@ -62,7 +62,10 @@ def test_only_long_running_test_containers_are_stale():
           "my-app-vitest-boot-2472\tUp 30 hours\n"
           "setup-postgres-test-1\tUp 7 hours (healthy)\n"
           "supabase_db_my-project\tUp 8 days (healthy)\n"
-          "inspiring_elgamal\tUp 44 hours\n")
+          "inspiring_elgamal\tUp 44 hours\n"
+          "payments-latest\tUp 3 days\n"
+          "contest-api\tUp 3 days\n"
+          "testing-dashboard\tUp 3 days\n")
     assert rw.stale_test_containers(ps) == ["my-api-test-db", "my-app-vitest-boot-2472"]
     assert rw.parse_up_hours("Up About an hour") == 1
 
