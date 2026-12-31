@@ -46,9 +46,9 @@ Anonymous volumes are pruned, including those of containers the cleanup just rem
 
 ### Temp directory cleanup (macOS)
 
-Each Chrome launch copies the whole app (about 1.5 GB) into `$TMPDIR/../X/com.google.Chrome.code_sign_clone/` for code-signature checks. Chrome removes the copy on a clean quit, but a crash, force quit or reboot leaves it behind, and dozens of them can fill a disk. The script removes a copy only when it is older than 10 minutes and no running Chrome started within 5 minutes before it was made (Chrome does not keep the copy open, so an open-file check cannot tell a live copy from a leftover; start time can). If the running Chrome processes cannot be listed, nothing is removed. `CLEANUP_CHROME_CLONE_DIR` overrides the directory.
+Each Chrome launch copies the whole app (about 1.5 GB) into `$TMPDIR/../X/com.google.Chrome.code_sign_clone/` for code-signature checks. Chrome removes the copy on a clean quit, but a crash, force quit or reboot leaves it behind, and dozens of them can fill a disk. The script removes a copy only when it is older than 10 minutes and no running Chrome started within 5 minutes before it was made (the copy's executable is a hard link to the installed app, so an open-file check cannot tell a live copy from a leftover; start time can). If the running Chrome processes cannot be listed, nothing is removed. `CLEANUP_CHROME_CLONE_DIR` overrides the directory.
 
-It also reports top-level directories in `$TMPDIR` with nothing modified for `CLEANUP_TMP_DAYS` (default 7, raised to one day longer than the oldest running `claude` session). Set `CLEANUP_PRUNE_TMP=1` to remove them; a directory that is, or contains, a process's working directory, or holds an open file, is always kept.
+It also reports top-level directories in `$TMPDIR` with nothing modified for `CLEANUP_TMP_DAYS` (default 7, raised to one day longer than the oldest running `claude` session). Set `CLEANUP_PRUNE_TMP=1` to remove them; a directory that is, or contains, a process's working directory, holds an open file or a socket, or has anything whose contents or metadata changed within the window, is always kept.
 
 From the terminal, the `cleanup` shell function runs the script as a subprocess, so the shell stays open when it finishes.
 

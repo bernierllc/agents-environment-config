@@ -274,22 +274,30 @@ prune_updater_staging() {
 }
 
 # Start times (epoch seconds) of running Google Chrome browser processes, one per
-# line. Helpers have other names, so this matches only the browser. Fails when ps
-# fails, so a broken read never looks like "no Chrome running".
+# line. Helpers have other names, so this matches only the browser. Computed as now
+# minus elapsed time, so time zones, DST and locale can't shift it. Fails when ps
+# fails or an elapsed time can't be read, so a broken read never looks like "no
+# Chrome running".
 chrome_start_epochs() {
-    local out pid
-    out=$(ps -axo pid=,comm=) || return 1
-    while read -r pid; do
-        LC_ALL=C date -j -f "%a %b %d %T %Y" "$(ps -o lstart= -p "$pid" 2>/dev/null)" +%s 2>/dev/null
-    done < <(awk '{p=$1; $1=""; sub(/^ /, "")} $0 ~ /\/Google Chrome$/ {print p}' <<<"$out")
+    local out now
+    now=$(date +%s)
+    out=$(LC_ALL=C ps -axo etime=,comm=) || return 1
+    awk -v now="$now" '{e=$1; $1=""; sub(/^ /, "")} $0 ~ /\/Google Chrome$/ {
+        d=0; if (e ~ /-/) {split(e, a, "-"); d=a[1]; e=a[2]}
+        n=split(e, f, ":"); if (n < 2 || n > 3 || e !~ /^[0-9:]+$/) {bad=1; next}
+        s=f[n] + 60*f[n-1] + (n == 3 ? 3600*f[1] : 0) + 86400*d
+        print now - s
+    } END {exit bad}' <<<"$out"
 }
 
 # Chrome copies itself into code_sign_clone.XXXXXX (~1.5GB, an APFS clone that
-# stops sharing blocks once Chrome updates) at every launch, and a Chrome that is
-# killed instead of quit leaves its copy behind: 129GB of them once. Chrome does
-# not hold the copy open (lsof shows nothing under it), so a copy is live when a
-# running Chrome started up to 5 minutes before the copy was made. Copies younger
-# than 10 minutes are left for a Chrome that is still starting.
+# stops sharing blocks once Chrome updates) at every launch, including a launch
+# that only hands off to a running Chrome, and a Chrome that is killed instead of
+# quit leaves its copy behind: 129GB of them once. Each browser process makes its
+# copy once, as it starts (Chromium code_sign_clone_manager.mm). The copy's main
+# executable is a hard link to the installed app, so lsof can't tell copies apart;
+# a copy is live when a running Chrome started up to 5 minutes before it was made.
+# Copies younger than 10 minutes are left for a Chrome that is still starting.
 # Usage: prune_chrome_code_sign_clones DIR
 prune_chrome_code_sign_clones() {
     local root="$1" starts clone birth s live now
@@ -319,13 +327,23 @@ stale_tmp_days() {
     local days="${CLEANUP_TMP_DAYS:-7}" pid etime d
     case "$days" in ''|*[!0-9]*) echo "CLEANUP_TMP_DAYS must be a whole number (got '$days')" >&2; return 1 ;; esac
     days=$((10#$days))
+    [ "$days" -ge 1 ] || { echo "CLEANUP_TMP_DAYS must be at least 1 (got '$days')" >&2; return 1; }
     while read -r pid; do
         etime=$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ')
         [[ "$etime" =~ ^([0-9]+)- ]] || continue
         d=$((10#${BASH_REMATCH[1]} + 1))
         [ "$d" -gt "$days" ] && days=$d
-    done < <(pgrep -x claude 2>/dev/null || true)
+    done < <(pgrep -a -x claude 2>/dev/null || true)  # -a: include the session running this script
     echo "$days"
+}
+
+# True when DIR may still be in use by recency: anything under it (the dir itself
+# included) was modified or had its inode changed within DAYS days, or find could
+# not read all of it. ctime catches copies that keep old mtimes (cp -p, tar, rsync -a).
+tmp_dir_recent() {
+    local out
+    out=$(find "$1" \( -mtime "-$2" -o -ctime "-$2" \) -print -quit 2>/dev/null) || return 0
+    [ -n "$out" ]
 }
 
 # Top-level dirs in the user temp dir with nothing modified in stale_tmp_days days,
@@ -344,8 +362,11 @@ prune_stale_tmp() {
     for dir in "$root"/*/; do
         dir="${dir%/}"
         [ -d "$dir" ] && [ ! -L "$dir" ] || continue
-        # anything (the dir itself included) modified within the window keeps it
-        find "$dir" -mtime "-$days" -print -quit 2>/dev/null | grep -q . && continue
+        tmp_dir_recent "$dir" "$days" && continue
+        # a listening unix socket shows up in neither lsof +D nor a cwd
+        if find "$dir" -type s -print -quit 2>/dev/null | grep -q .; then
+            echo "  Keeping temp dir $dir (holds a socket)"; continue
+        fi
         # cwds come from lsof as /private/var/...; compare with and without the prefix
         if awk -v d="${dir#/private}" '{p=$0; sub(/^\/private/, "", p)} p == d || index(p, d "/") == 1 {f=1} END {exit !f}' <<<"$cwds"; then
             echo "  Keeping temp dir $dir (a process is working in it)"; continue

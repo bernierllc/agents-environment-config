@@ -49,6 +49,16 @@ def test_removes_a_copy_with_no_running_chrome_and_keeps_its_chromes_copy(tmp_pa
     assert "Removing leftover Chrome copy" in r.stdout
 
 
+@pytest.mark.parametrize("offset,kept", [(300, True), (301, False), (-1, False)])
+def test_the_five_minute_window_edges(tmp_path, offset, kept):
+    # offset = seconds the copy was made after its Chrome started; negative = Chrome started later
+    c = _clone(tmp_path, "EDGE")
+    born = _birth(c)
+    _call(f'date() {{ if [ "$1" = +%s ]; then echo {born + 1200}; else command date "$@"; fi; }}\n'
+          f'chrome_start_epochs() {{ echo {born - offset}; }}\nprune_chrome_code_sign_clones "{tmp_path}"')
+    assert c.exists() == kept
+
+
 def test_keeps_a_copy_younger_than_ten_minutes(tmp_path):
     c = _clone(tmp_path, "NEW")
     _call(f'chrome_start_epochs() {{ :; }}\nprune_chrome_code_sign_clones "{tmp_path}"')
@@ -63,15 +73,23 @@ def test_a_failed_chrome_listing_removes_nothing(tmp_path):
     assert c.exists() and "could not list running Chrome" in r.stdout
 
 
-def test_chrome_start_epochs_reads_only_the_browser():
-    fake = ('ps() { if [ "$1" = -axo ]; then printf "%s\\n" '
-            '"  956 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome" '
-            '" 1051 /Applications/Google Chrome.app/Contents/Frameworks/X/Google Chrome Helper (GPU)"; '
-            'else echo "Thu Dec 31 15:10:58 2026"; fi; }\nchrome_start_epochs')
-    out = _call(fake).stdout.split()
-    expect = subprocess.run(["date", "-j", "-f", "%a %b %d %T %Y", "Thu Dec 31 15:10:58 2026", "+%s"],
-                            capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"}).stdout.strip()
-    assert out == [expect]
+_NOW = 'date() { if [ "$1" = +%s ]; then echo 1000000; else command date "$@"; fi; }\n'
+
+
+def test_chrome_start_epochs_reads_only_the_browser_from_elapsed_time():
+    fake = (_NOW + 'ps() { printf "%s\\n" '
+            '"1-02:03:04 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome" '
+            '"     05:06 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome" '
+            '"  01:00:00 /Applications/Google Chrome.app/Contents/Frameworks/X/Google Chrome Helper (GPU)"; }\n'
+            'chrome_start_epochs')
+    assert _call(fake).stdout.split() == [str(1000000 - 93784), str(1000000 - 306)]
+
+
+def test_an_unreadable_elapsed_time_fails_the_listing():
+    r = subprocess.run(["bash", "-c", _helper_prelude() + "\n" + _NOW +
+                        'ps() { echo "garbage /Applications/Google Chrome.app/Contents/MacOS/Google Chrome"; }\n'
+                        'chrome_start_epochs'], capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0
 
 
 def _old_dir(p: Path) -> Path:
@@ -89,29 +107,72 @@ needs_lsof = pytest.mark.skipif(shutil.which("lsof") is None, reason="temp-dir p
 @needs_lsof
 def test_stale_temp_dirs_are_reported_not_removed_by_default(tmp_path):
     old = _old_dir(tmp_path / "stale")
-    r = _call(f'stale_tmp_days() {{ echo 7; }}\nprune_stale_tmp "{tmp_path}"')
+    r = _call(f'stale_tmp_days() {{ echo 7; }}\ntmp_dir_recent() {{ return 1; }}\nprune_stale_tmp "{tmp_path}"')
     assert old.exists() and "[REPORT] stale temp dir" in r.stdout
 
 
 @needs_lsof
-def test_opt_in_removes_stale_dirs_but_keeps_recent_open_and_cwd_ones(tmp_path):
+def test_opt_in_removes_stale_dirs_but_keeps_recent_open_cwd_and_socket_ones(tmp_path):
+    import socket
     old = _old_dir(tmp_path / "stale")
     recent = _old_dir(tmp_path / "recent")
-    (recent / "new").write_text("y")  # one recent file inside keeps the whole dir
+    sock_dir = _old_dir(tmp_path / "sock")
+    srv = socket.socket(socket.AF_UNIX)
+    here = os.getcwd()
+    os.chdir(sock_dir)  # a relative bind dodges the 104-byte AF_UNIX path limit
+    try:
+        srv.bind("s")
+    finally:
+        os.chdir(here)
+    srv.listen(1)
     held = _old_dir(tmp_path / "held")
     cwd = _old_dir(tmp_path / "cwd")
     procs = [subprocess.Popen(["tail", "-f", str(held / "f")]), subprocess.Popen(["sleep", "60"], cwd=cwd)]
     try:
         time.sleep(0.5)
-        r = _call(f'export CLEANUP_PRUNE_TMP=1\nstale_tmp_days() {{ echo 7; }}\nprune_stale_tmp "{tmp_path}"')
+        r = _call(f'export CLEANUP_PRUNE_TMP=1\nstale_tmp_days() {{ echo 7; }}\n'
+                  f'tmp_dir_recent() {{ [ "$1" = "{recent}" ]; }}\nprune_stale_tmp "{tmp_path}"')
     finally:
+        srv.close()
         for p in procs:
             p.kill()
     assert not old.exists()
-    assert recent.exists() and held.exists() and cwd.exists(), r.stdout
+    assert recent.exists() and held.exists() and cwd.exists() and sock_dir.exists(), r.stdout
+    assert "holds a socket" in r.stdout
+
+
+def test_recency_counts_new_files_copied_dirs_and_unreadable_parts(tmp_path):
+    def recent(d: Path) -> bool:
+        return subprocess.run(["bash", "-c", _helper_prelude() + f'\ntmp_dir_recent "{d}" 7'],
+                              timeout=60).returncode == 0
+    fresh = _old_dir(tmp_path / "fresh")
+    (fresh / "new").write_text("y")
+    assert recent(fresh)
+    copied = tmp_path / "copied"
+    subprocess.run(["cp", "-Rp", str(_old_dir(tmp_path / "src")), str(copied)], check=True)
+    assert recent(copied)  # old mtimes, new ctime
+    locked = _old_dir(tmp_path / "locked")
+    (locked / "sub").mkdir()
+    os.chmod(locked / "sub", 0)
+    try:
+        if os.geteuid() != 0:
+            assert recent(locked)  # find error counts as in use
+    finally:
+        os.chmod(locked / "sub", 0o700)
 
 
 def test_stale_days_exceed_the_longest_live_session():
     fake = 'pgrep() { echo 4242; }\nps() { echo " 12-03:00:00"; }\nstale_tmp_days'
     assert _call(fake).stdout.strip() == "13"
     assert _call('pgrep() { :; }\nCLEANUP_TMP_DAYS=9 stale_tmp_days').stdout.strip() == "9"
+
+
+def test_stale_days_count_the_calling_session_and_reject_zero():
+    # macOS pgrep hides its own ancestors unless given -a
+    fake = 'pgrep() { [ "$1" = -a ] && echo 4242; }\nps() { echo " 3-00:00:00"; }\nstale_tmp_days'
+    assert _call(fake).stdout.strip() == "7"
+    fake = 'pgrep() { [ "$1" = -a ] && echo 4242; }\nps() { echo " 9-00:00:00"; }\nstale_tmp_days'
+    assert _call(fake).stdout.strip() == "10"
+    r = subprocess.run(["bash", "-c", _helper_prelude() + "\nCLEANUP_TMP_DAYS=0 stale_tmp_days"],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode != 0 and "at least 1" in r.stderr
