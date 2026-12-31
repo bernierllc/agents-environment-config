@@ -151,7 +151,7 @@ aec org apply --enroll https://acme.example/aec.yaml   # enroll then apply in on
 
 ## Knowing when a repo is behind
 
-`aec org apply`, run inside a git repo (or with `--repo <path>`), records the org revision that repo applied in `.aec/org-applied.json`, which stays out of git. A repo is **behind** when that revision differs from the one you have approved, or when a change is staged for review. A failed fetch or apply is reported as an error, not as behind.
+`aec org apply`, run inside a git repo (or with `--repo <path>`), records the org revision that repo applied in `.aec/org-applied.json`, which stays out of git (commit the `.aec/.gitignore` that lists it). A repo is **behind** when that revision differs from the one you have approved, or when a change is staged for review. A failed fetch or apply is reported as an error, not as behind.
 
 - `aec org status` lists the repos that are behind, and `aec org check --stale` adds a `STALE` line for each and exits 14.
 - Apply also installs a SessionStart hook for Claude Code and Gemini CLI that prints one line in a repo that is behind. It reads local files only; `aec update` does the fetching.

@@ -127,3 +127,9 @@ Plan file: 2026-12-28 12:00Z (this file). Build:
 ## Owner
 
 agents-environment-config maintainers. Roadmap entry in `plans/ROADMAP.md`.
+
+## Known limit
+
+Switching to managed delivery, or removing an org, finds markers through the list of applied repos, tracked repos
+and the current repo. If the list is lost, any other applied repo keeps a stale marker, which is read again if the
+org returns to self delivery.

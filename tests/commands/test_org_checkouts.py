@@ -80,11 +80,11 @@ def test_apply_records_the_marker_and_keeps_it_out_of_git(two):
     repo = two[0]
     marker = json.loads((repo / checkouts.MARKER).read_text())
     assert marker["my-org"]["applied_revision"].startswith("sha256:")
-    status = subprocess.run(
-        ["git", "-C", str(repo), "status", "--porcelain", "-uall"],
-        capture_output=True, text=True, check=True,
-    )
-    assert ".aec" not in status.stdout
+    ignored = [
+        subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", path]).returncode == 0
+        for path in (".aec/org-applied.json", ".aec/.gitignore")
+    ]
+    assert ignored == [True, False]  # the ignore rule itself can be committed
 
 
 def test_staged_change_makes_every_applied_checkout_stale(remote, paths, two):
@@ -428,6 +428,15 @@ def test_managed_switch_removes_the_marker_when_the_list_is_lost(remote, paths, 
 
     assert result.exit_code == 0, result.output
     assert not (two[0] / checkouts.MARKER).exists()
+    assert (two[1] / checkouts.MARKER).exists()  # known limit: unlisted, untracked, not current
+
+
+def test_remove_clears_the_markers_and_the_list(paths, two):
+    result = runner.invoke(app, ["org", "remove", "my-org", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert [(repo / checkouts.MARKER).exists() for repo in two] == [False, False]
+    assert "my-org" not in json.loads((paths.orgs_dir / "org-checkouts.json").read_text())
 
 
 def test_install_with_org_config_records_the_repo(remote, paths, tmp_path, monkeypatch):

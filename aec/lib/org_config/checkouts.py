@@ -85,6 +85,8 @@ def forget(paths: OrgPaths, org_id: str, others: Iterable[Path] = ()) -> list[Pa
     index = _read_json_object(_index_path(paths))
     if org_id in index:
         index[org_id] = [str(root) for root in failed]
+        if not failed:
+            del index[org_id]
         atomic_write_json(_index_path(paths), index)
     return failed
 
@@ -96,7 +98,7 @@ def record(paths: OrgPaths, root: Path, st: OrgState, now: str) -> None:
     (root / MARKER).parent.mkdir(exist_ok=True)
     ignore = root / MARKER.parent / ".gitignore"
     # The marker is about this machine: a committed one would mark every clone.
-    lines = ignore.read_text(encoding="utf-8").splitlines() if ignore.exists() else [".gitignore"]
+    lines = ignore.read_text(encoding="utf-8").splitlines() if ignore.exists() else []
     if MARKER.name not in lines:
         ignore.write_text("\n".join([*lines, MARKER.name]) + "\n", encoding="utf-8")
     atomic_write_json(root / MARKER, marker)

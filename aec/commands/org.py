@@ -213,10 +213,10 @@ def enroll_cmd(
         "--replace", metavar="ORG_ID",
         help="Swap an enrolled org's source, keeping its conflict resolutions",
     )] = None,
-    delivery: str = typer.Option(
-        "self", "--delivery",
+    delivery: Annotated[str, typer.Option(
+        "--delivery",
         help="Who delivers this enrollment: self, or managed (IT/MDM; never flagged as behind)",
-    ),
+    )] = "self",
 ):
     """Enroll an org configuration from a local file, an https URL, or a git repo."""
     if delivery not in ("self", "managed"):
@@ -435,17 +435,22 @@ def _enroll_from(
 
     if delivery == "managed":
         # A managed org is never flagged, so markers from an earlier self delivery are removed.
-        try:
-            with org_operation(paths):
-                # The list of applied repos can be lost, so tracked repos and this one are searched too.
-                current = checkouts.repo_root(Path.cwd())
-                others = [*get_all_tracked_repos(), *([current] if current else [])]
-                for root in checkouts.forget(paths, config.org_id, others):
-                    typer.echo(f"warning: could not remove the org marker in {root}", err=True)
-        except (OrgBusyError, OrgConfigError, OSError) as exc:  # the enrollment stands
-            typer.echo(f"warning: could not remove this org's repo markers: {exc}", err=True)
+        _forget_markers(paths, config.org_id)
     typer.echo(f"enrolled org '{config.org_id}'")
     return config.org_id
+
+
+def _forget_markers(paths: OrgPaths, org_id: str) -> None:
+    """Remove the org's repo markers. A failure is reported; the caller's change stands."""
+    try:
+        with org_operation(paths):
+            # shortcut: if the list of applied repos is lost, only tracked repos and this one are found.
+            current = checkouts.repo_root(Path.cwd())
+            others = [*get_all_tracked_repos(), *([current] if current else [])]
+            for root in checkouts.forget(paths, org_id, others):
+                typer.echo(f"warning: could not remove the org marker in {root}", err=True)
+    except (OrgBusyError, OrgConfigError, OSError) as exc:
+        typer.echo(f"warning: could not remove this org's repo markers: {exc}", err=True)
 
 
 def _require_enrolled(paths: OrgPaths, names) -> None:
@@ -711,6 +716,10 @@ def _refresh_remote_orgs_locked(paths: OrgPaths, enrolled_ids: list[str]) -> lis
                 st = read_state(paths, org_id)
                 if st is not None and (st.pending or {}).get("kind") == "apply_failed":
                     results[i] = (org_id, f"apply_failed: {st.pending.get('reason')}")
+        applied = {org_id for org_id, status in results if status == "updated"}
+        if applied and outcome.skipped_reason is None:
+            # The policy is machine-wide, so every listed checkout now has it.
+            record_checkouts(paths, applied, None, "all")
     return results
 
 
@@ -1102,6 +1111,7 @@ def remove_cmd(
         with org_operation(paths):
             # Revoke first: if it fails the org stays enrolled, so `aec org remove` can be retried.
             revoke_approved_prompts(paths, org_id)
+            _forget_markers(paths, org_id)
             for p in (cfg_path, state_path):
                 try:
                     if p.exists():
@@ -1445,8 +1455,10 @@ def record_checkouts(paths: OrgPaths, only: set, current: Optional[Path], scope:
     ok, wrote = True, False
     for enrolled in discover_enrolled_orgs(paths):
         org_id = enrolled.config.org_id
+        if only and org_id not in only:
+            continue
         st = read_state(paths, org_id)
-        if st is None or st.delivery == "managed" or (only and org_id not in only):
+        if st is None or st.delivery == "managed":
             continue
         if st.pending or st.last_applied_config_hash != st.config_hash:
             typer.echo(f"org '{org_id}' not recorded for any repo: it is not fully applied")
@@ -1465,7 +1477,7 @@ def record_checkouts(paths: OrgPaths, only: set, current: Optional[Path], scope:
             targets = [current] if current is not None else []
             if chosen == "all":
                 targets += behind
-                if not checkouts.recorded(paths, org_id):
+                if current is not None and not checkouts.recorded(paths, org_id):
                     typer.echo(f"org '{org_id}': no list of other repos on this machine; current repo only")
             elif behind:
                 typer.echo(

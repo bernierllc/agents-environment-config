@@ -128,10 +128,10 @@ Use a second scratch repo holding `.agent-rules/team/example-rule.md` (`name: ex
 3. Pin the source with `commit:` set to a SHA that does not exist. Run `aec update` (exit 14). Without a terminal, plain `aec org apply --yes` exits 14 and leaves the review staged. `aec org apply --yes --org my-org` names the source, says "Nothing was applied", and exits 13.
 
 ### Repos behind their org
-1. Run `aec org apply --yes` inside two scratch repos. Each gets `.aec/org-applied.json`, and `git status` does not show it.
+1. Run `aec org apply --yes` inside two scratch repos. Each gets `.aec/org-applied.json`, and `git check-ignore .aec/org-applied.json` matches. A new `.aec/.gitignore` shows as untracked: commit it so clones ignore the marker too.
 2. Push a new `config_version` and run `aec update`. `aec org status` lists both repos, and `aec org check --session-start` inside one says it is behind.
 3. `aec org apply --yes --org my-org --repo-only` in the first repo: only the second is still behind. `aec org apply --yes --all-repos` clears both.
-4. Enroll with `--delivery managed`: no marker is written and no repo is flagged. Re-enrolling an already applied org this way also removes its markers from the repos on this machine's list, tracked repos and the current repo. `aec install --org-config <source> --allow-unsigned --yes` inside a repo writes the marker too.
+4. Enroll with `--delivery managed`: no marker is written and no repo is flagged. Re-enrolling an already applied org this way also removes its markers from the repos on this machine's list, tracked repos and the current repo. `aec org remove` does the same. Known limit: if `~/.aec/orgs/org-checkouts.json` is lost, an applied repo that is neither tracked nor current keeps its marker, which is read again if the org returns to self delivery. `aec install --org-config <source> --allow-unsigned --yes` inside a repo writes the marker too.
 
 ## Hook resource setup
 

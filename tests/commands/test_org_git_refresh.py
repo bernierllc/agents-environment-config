@@ -6,6 +6,7 @@ for how the https URL is rewritten to it in a test-only git config) and a real
 """
 import base64
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ import typer
 from typer.testing import CliRunner
 
 import aec.commands.org as org_cmd
+from aec.lib.tracked_repos import add_tracked_repo
 from aec.cli import app
 from aec.lib.org_config.paths import OrgPaths
 from aec.lib.org_config.state import read_state, write_state
@@ -440,6 +442,25 @@ def test_signed_managed_change_is_applied(remote, paths):
     st = read_state(paths, "my-org")
     assert (st.config_version, st.resolved_commit, st.pending) == ("2.0.0", commit, None)
     assert st.last_applied_at is not None
+
+
+@needs_nacl
+def test_signed_managed_auto_apply_records_the_checkouts(remote, paths, tmp_path):
+    key = nacl_signing.SigningKey.generate()
+    _enroll_signed(remote, key, MANAGED)
+    repo = tmp_path / "my-project"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    apply = runner.invoke(app, ["org", "apply", "--yes", "--org", "my-org", "--repo", str(repo)])
+    assert apply.exit_code == 0, apply.output
+    (repo / ".aec.json").write_text("{}", encoding="utf-8")  # check also wants a tracked repo
+    add_tracked_repo(repo.resolve(), "0")
+    _push_signed(remote, key, "2.0.0", MANAGED)
+
+    assert org_cmd.refresh_remote_orgs(paths) == [("my-org", "updated")]
+
+    check = runner.invoke(app, ["org", "check", "--stale", "--repo", str(repo)])
+    assert check.exit_code == 0, check.output
+    assert "STALE" not in check.output
 
 
 @needs_nacl
