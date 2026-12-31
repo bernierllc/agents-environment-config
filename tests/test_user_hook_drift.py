@@ -1,0 +1,166 @@
+"""`aec hooks verify --user`: user-global hooks against shipped guards, in a temp HOME."""
+
+import json
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from aec.cli import app
+from aec.lib.hooks.drift import Drift
+from aec.lib.hooks.user_drift import shipped_guards, verify_user_hooks
+from aec.lib.sources import get_source_dirs
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _wire(home: Path, *commands: str, settings: str = ".claude/settings.json") -> None:
+    hooks = [{"matcher": "Bash", "hooks": [{"type": "command", "command": c}]} for c in commands]
+    _write(home / settings, json.dumps({"hooks": {"PreToolUse": hooks}}))
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch) -> Path:
+    path = tmp_path / "home"
+    path.mkdir()
+    monkeypatch.setenv("HOME", str(path))
+    monkeypatch.setenv("USERPROFILE", str(path))
+    return path
+
+
+@pytest.fixture
+def skills(tmp_path) -> Path:
+    root = tmp_path / "skills"
+    _write(root / "alpha" / "SKILL.md", "---\nversion: 2.0.0\n---\n")
+    _write(root / "alpha" / "scripts" / "alpha-guard.py", "HOOK_VERSION = '2.0.0'\n")
+    _write(root / "pair" / "scripts" / "pair-guard.py", "a\n")
+    _write(root / "pair" / "scripts" / "pair_helper_guard.py", "b\n")
+    return root
+
+
+def _statuses(home, skills):
+    return {h.path.name if h.path else "inline": h.status for h in verify_user_hooks(home, skills)}
+
+
+@pytest.mark.parametrize("installed,expected", [
+    ("HOOK_VERSION = '2.0.0'\n", Drift.OK),
+    ("HOOK_VERSION = '2.0.0'\r\n", Drift.OK),
+    ("HOOK_VERSION = '1.9.0'\n", Drift.OUTDATED),
+    ("HOOK_VERSION = '2.0.0'\nimport sys\n", Drift.MODIFIED),
+    ("HOOK_VERSION = '3.0.0'\n", Drift.MODIFIED),
+    ("print()\n", Drift.MODIFIED),
+    (None, Drift.MISSING),
+])
+def test_referenced_guard_is_classified(home, skills, installed, expected):
+    if installed is not None:
+        path = home / ".claude" / "hooks" / "alpha-guard.py"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(installed.encode())
+    _wire(home, "python3 ~/.claude/hooks/alpha-guard.py")
+
+    assert _statuses(home, skills) == {"alpha-guard.py": expected}
+
+
+@pytest.mark.parametrize("command", [
+    "python3 $HOME/.claude/hooks/alpha-guard.py",
+    'python3 "${HOME}/.claude/hooks/alpha-guard.py"',
+    "test -d /tmp && python3 ~/.claude/hooks/alpha-guard.py; exit $?",
+])
+def test_command_spellings_resolve(home, skills, command):
+    _wire(home, command)
+    assert _statuses(home, skills) == {"alpha-guard.py": Drift.MISSING}
+
+
+def test_run_script_reference_checks_the_installed_skill_copy(home, skills):
+    _write(home / ".claude/skills/alpha/SKILL.md", "---\nversion: 1.0.0\n---\n")
+    _write(home / ".claude/skills/alpha/scripts/alpha-guard.py", "HOOK_VERSION = '1.0.0'\n")
+    _wire(home, "aec run-script skill:alpha alpha-guard.py")
+
+    [hook] = verify_user_hooks(home, skills)
+
+    assert (hook.status, hook.version, hook.source_version) == (Drift.OUTDATED, "1.0.0", "2.0.0")
+    assert len(hook.sha256) == 64
+
+
+def test_extra_unmanaged_project_and_inline_hooks(home, skills):
+    _write(home / ".claude/hooks/alpha-guard.py", "HOOK_VERSION = '2.0.0'\n")
+    _write(home / ".claude/hooks/mine.sh", "echo\n")
+    _wire(home, "~/.claude/hooks/mine.sh", "echo hello",
+          "python3 $CLAUDE_PROJECT_DIR/.claude/hooks/repo.py")
+
+    hooks = verify_user_hooks(home, skills)
+
+    assert [(h.path.name if h.path else None, h.status) for h in hooks] == [
+        ("mine.sh", Drift.UNMANAGED),
+        (None, Drift.UNMANAGED),
+        (None, Drift.UNMANAGED),
+        ("alpha-guard.py", Drift.EXTRA),
+    ]
+
+
+def test_missing_sibling_guard_is_reported(home, skills):
+    _write(home / ".claude/hooks/pair-guard.py", "a\n")
+    _wire(home, "python3 ~/.claude/hooks/pair-guard.py")
+
+    assert _statuses(home, skills) == {
+        "pair-guard.py": Drift.OK, "pair_helper_guard.py": Drift.MISSING,
+    }
+
+
+@pytest.mark.parametrize("settings", [".gemini/settings.json", ".cursor/hooks.json"])
+def test_other_agents_settings_are_read(home, skills, settings):
+    _wire(home, "python3 ~/x/alpha-guard.py", settings=settings)
+    assert _statuses(home, skills) == {"alpha-guard.py": Drift.MISSING}
+
+
+def test_unreadable_inputs_are_errors_not_passes(home, skills, tmp_path):
+    _write(home / ".claude/settings.json", "{not json")
+    _wire(home, "python3 'unclosed", settings=".gemini/settings.json")
+
+    hooks = verify_user_hooks(home, skills)
+
+    assert [h.status for h in hooks] == [Drift.ERROR, Drift.ERROR]
+    assert verify_user_hooks(home, tmp_path / "nothing")[-1].status is Drift.ERROR
+
+
+def test_shipped_guard_names_are_unique():
+    skills_dir = get_source_dirs()["skills"]
+    scripts = list(skills_dir.glob("*/scripts/*guard*.py"))
+    assert scripts and len(shipped_guards(skills_dir)) == len(scripts)
+
+
+def test_cli_reports_drift_without_writing_or_printing_commands(home):
+    guard = _write(home / ".claude/hooks/gh-api-write-guard.py", "edited\n")
+    _wire(home, "TOKEN=s3cret python3 ~/.claude/hooks/gh-api-write-guard.py")
+    before = {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
+
+    result = CliRunner().invoke(app, ["hooks", "verify", "--user"])
+
+    assert result.exit_code == 1, result.output
+    assert "MODIFIED" in result.output and str(guard) in result.output
+    assert "s3cret" not in result.output
+    assert before == {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
+
+
+def test_cli_clean_home_exits_zero(home):
+    result = CliRunner().invoke(app, ["hooks", "verify", "--user"])
+    assert result.exit_code == 0, result.output
+
+
+def test_cli_refuses_repair(home):
+    assert CliRunner().invoke(app, ["hooks", "verify", "--user", "--repair"]).exit_code == 2
+
+
+def test_doctor_reports_user_hook_drift(home, capsys):
+    from aec.commands.doctor import run_doctor
+
+    _wire(home, "python3 ~/.claude/hooks/gh-api-write-guard.py")
+
+    passed, issues = run_doctor()
+
+    assert not passed
+    assert any("user-global hook" in issue for issue in issues), issues

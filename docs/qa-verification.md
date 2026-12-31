@@ -52,6 +52,15 @@ relevant subsystems before merging.
 1. Repeat the clobber from the section above in a tracked repo.
 2. Run `aec doctor`; verify it counts the drifted hook and points at `aec hooks verify --repair`.
 
+### User-global hook drift
+Use a throwaway `HOME` for every step.
+1. With no agent settings, run `aec hooks verify --user`; exit 0.
+2. Copy a shipped guard into `$HOME/.claude/hooks/` and wire it in `$HOME/.claude/settings.json`; the command reports it `OK`, exit 0.
+3. Append a line to the copy; it reports `MODIFIED`, exit 1, and the file is unchanged. `aec doctor` reports the same.
+4. Delete the copy; it reports `MISSING`.
+5. Restore the copy and remove the settings entry; it reports `EXTRA`.
+6. Add `--repair`; exit 2, nothing changes.
+
 ### Required MCP servers
 1. In `~/.agents-environment-config/preferences.json` set `"settings": {"required_mcp_servers": ["my-server"]}`.
 2. With `my-server` registered in none of Claude Code (`~/.claude.json`), Cursor (`~/.cursor/mcp.json`) or Codex (`~/.codex/config.toml`) that is installed, run `aec doctor`; it prints one error per client and exits 1.

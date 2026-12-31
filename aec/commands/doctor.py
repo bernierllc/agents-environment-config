@@ -813,6 +813,25 @@ def run_doctor() -> Tuple[bool, List[str]]:
     else:
         Console.info("No tracked repos to check")
 
+    # User-global hooks against the shipped guards (read-only)
+    Console.subheader("User-Global Hooks")
+    from pathlib import Path
+    from ..lib.hooks.user_drift import verify_user_hooks
+    from ..lib.sources import get_source_dirs
+
+    checks_total += 1
+    user_drift = [
+        h for h in verify_user_hooks(Path.home(), get_source_dirs()["skills"]) if h.drifted
+    ]
+    if user_drift:
+        for h in user_drift:
+            Console.error(f"{h.status.value}: {h.path} {h.detail}".rstrip())
+        Console.info(f"  Details: {Console.cmd('aec hooks verify --user')}")
+        issues.append(f"{len(user_drift)} user-global hook(s) drifted (see: aec hooks verify --user)")
+    else:
+        Console.success("No user-global hook drift")
+        checks_passed += 1
+
     # Check 6: .agent-rules/ directory (if in repo)
     if repo_root:
         Console.subheader("Rule Files")

@@ -23,6 +23,10 @@ def verify(
         False, "--repair",
         help="Re-wire drifted hooks from each item's repo-local source",
     ),
+    user: bool = typer.Option(
+        False, "--user",
+        help="Check user-global hooks against the shipped guards (read-only)",
+    ),
 ) -> None:
     """Report hooks that drifted out of agent settings files.
 
@@ -31,7 +35,19 @@ def verify(
     settings file by content fingerprint and reports MISSING/STALE drift. Exits 1 if
     drift remains, 0 if all recorded hooks are present. With --repair, re-wires
     drifted hooks (merge, never clobber) and then exits 0 if everything is OK.
+
+    With --user, lists the hooks your user-level agent settings run and compares
+    installed guards to the ones AEC ships. It changes nothing.
     """
+    if user:
+        if repair or repos:
+            _console.print(
+                "[red]error:[/red] --user is read-only and takes no repos or --repair"
+            )
+            raise typer.Exit(2)
+        _verify_user()
+        return
+
     from ..lib.hooks.drift import Drift, repair_repo, verify_repo
     from ..lib.tracked_repos import get_all_tracked_paths
 
@@ -78,6 +94,36 @@ def verify(
         )
         _console.print(f"\n[red]{total_drift} hook(s) drifted.[/red] {hint}")
         raise typer.Exit(1)
+
+
+def _verify_user() -> None:
+    from ..lib.hooks.user_drift import verify_user_hooks
+    from ..lib.sources import get_source_dirs
+
+    hooks = verify_user_hooks(Path.home(), get_source_dirs()["skills"])
+    if not hooks:
+        _console.print("[green]ok[/green] no user-global hooks configured")
+        return
+    for h in hooks:
+        where = f"{h.agent} {h.event}".rstrip()
+        lines = [f"{h.status.value}  {where}  {h.path or ''}".rstrip()]
+        if h.sha256:
+            lines.append(f"  sha256 {h.sha256[:12]}  version {h.version or 'none'}")
+        if h.source:
+            lines.append(f"  shipped {h.source}  version {h.source_version or 'none'}")
+        if h.detail:
+            lines.append(f"  {h.detail}")
+        # markup=False: paths may contain [brackets]
+        _console.print("\n".join(lines), markup=False, highlight=False, soft_wrap=True)
+
+    drifted = sum(h.drifted for h in hooks)
+    if drifted:
+        _console.print(
+            f"\n[red]{drifted} user-global hook(s) drifted.[/red] Nothing was changed: "
+            "compare each file with its shipped source before you replace it."
+        )
+        raise typer.Exit(1)
+    _console.print("\n[green]no drift[/green]")
 
 
 @hooks_app.command("validate")
