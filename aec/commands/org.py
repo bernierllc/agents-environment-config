@@ -529,7 +529,7 @@ def _refresh_one(paths: OrgPaths, st: OrgState) -> tuple[str, bool]:
             changes.append(f"catalog moved {str(st.resolved_commit)[:12]} -> {commit[:12]}")
         if changes:
             summary = "; ".join(changes)
-            typer.echo(f"org '{st.org_id}': {summary}; review it, then run `aec org apply`")
+            typer.echo(f"org '{st.org_id}': {summary}; review it, then run `aec org apply --org {st.org_id}`")
             _set_pending(
                 paths, st, {"kind": "review", "commit": commit, "summary": summary, "sources": moved}
             )
@@ -592,7 +592,7 @@ def _refresh_one(paths: OrgPaths, st: OrgState) -> tuple[str, bool]:
     staged = _staged_path(paths, st.org_id)
     staged.parent.mkdir(parents=True, exist_ok=True)
     staged.write_bytes(raw)
-    typer.echo(f"org '{st.org_id}' changed upstream; review it, then run `aec org apply`:")
+    typer.echo(f"org '{st.org_id}' changed upstream; review it, then run `aec org apply --org {st.org_id}`:")
     summary = _review_summary(paths, st.org_id, cfg)
     pending = {"kind": "review", "commit": commit, "summary": summary}
     if tips:
@@ -704,7 +704,7 @@ def pending_fix(st: OrgState) -> str:
     if kind == "review":
         return (
             f"org '{st.org_id}' has an unreviewed change ({st.pending.get('summary')}): "
-            f"run `aec org apply`, or `aec org apply --decline {_bare_commit(st.pending.get('commit'))[:12]}`"
+            f"run `aec org apply --org {st.org_id}`, or `aec org apply --decline {_bare_commit(st.pending.get('commit'))[:12]}`"
         )
     if kind == "trust_change":
         return (
@@ -980,10 +980,16 @@ def _readable_states(paths: OrgPaths) -> list[OrgState]:
 
     states = []
     try:
-        for enrolled in discover_enrolled_orgs(paths):
-            states.append(read_state_readonly(paths, enrolled.config.org_id))
+        enrolled_orgs = discover_enrolled_orgs(paths)
     except Exception as exc:  # noqa: BLE001 - reported, never a traceback in a check
-        typer.echo(f"aec-org-check: NOTE org state unreadable ({_one_line(exc)})", err=True)
+        typer.echo(f"aec-org-check: NOTE org configs unreadable ({_one_line(exc)})", err=True)
+        return []
+    for enrolled in enrolled_orgs:
+        org_id = enrolled.config.org_id
+        try:
+            states.append(read_state_readonly(paths, org_id))
+        except Exception as exc:  # noqa: BLE001 - one bad state file must not hide the others
+            typer.echo(f"aec-org-check: NOTE org '{org_id}' state unreadable ({_one_line(exc)})", err=True)
     return [st for st in states if st is not None]
 
 
@@ -997,7 +1003,7 @@ def _session_start_lines(paths: OrgPaths) -> None:
             continue
         try:
             if checkouts.status(current, st) == "stale":
-                typer.echo(f"org {st.org_id} is behind here; run aec org apply")
+                typer.echo(f"org {st.org_id} is behind here; run aec org apply --org {st.org_id}")
         except OrgConfigError as exc:
             typer.echo(f"aec org check: {_one_line(exc)}", err=True)
 
@@ -1310,15 +1316,13 @@ def apply_cmd(
     """Apply enrolled org policy to this environment (preferences, prompts, items).
 
     A change ``aec update`` staged for review is part of what this applies;
-    ``--decline <commit>`` discards it instead.
+    ``--decline <commit>`` discards it instead. Without a terminal (or with
+    ``--non-interactive``) a staged change is approved only for orgs named with
+    ``--org``; one left unapproved exits 14.
     """
     paths = _paths()
     if repo_only and all_repos:
         typer.echo("error: --repo-only and --all-repos are opposites", err=True)
-        raise typer.Exit(code=EXIT_VALIDATION)
-    unknown = set(org or ()) - {e.config.org_id for e in discover_enrolled_orgs(paths)}
-    if unknown and not enroll:
-        typer.echo(f"error: not enrolled: {', '.join(sorted(unknown))}", err=True)
         raise typer.Exit(code=EXIT_VALIDATION)
     current = checkouts.repo_root(repo or Path.cwd())
     if repo is not None and current is None:
@@ -1331,6 +1335,11 @@ def apply_cmd(
         with org_operation(paths):
             if decline is None and enroll:
                 perform_enroll(enroll, allow_unsigned=allow_unsigned, yes=yes)
+            # After --enroll, so the org it just added can be named.
+            unknown = set(org or ()) - {e.config.org_id for e in discover_enrolled_orgs(paths)}
+            if unknown:
+                typer.echo(f"error: not enrolled: {', '.join(sorted(unknown))}", err=True)
+                raise typer.Exit(code=EXIT_VALIDATION)
             _apply_cmd_locked(paths, decline, managed, dry_run, yes, set(org or ()), current, scope)
     except OrgBusyError as exc:
         typer.echo(f"error: {exc}", err=True)
@@ -1358,7 +1367,7 @@ def _apply_cmd_locked(paths: OrgPaths, decline, managed, dry_run, yes, only, cur
             _staged_path(paths, org_id).unlink(missing_ok=True)
 
     try:
-        _promote_staged_reviews(paths, backups, only)
+        unapproved = _promote_staged_reviews(paths, backups, only, dry_run)
         outcome = apply_org_policy(
             paths,
             mode_override="managed" if managed else None,
@@ -1376,10 +1385,14 @@ def _apply_cmd_locked(paths: OrgPaths, decline, managed, dry_run, yes, only, cur
     exit_for_outcome(outcome)
     if not recorded:
         raise typer.Exit(code=EXIT_VALIDATION)
+    if unapproved:  # a script must not read "left untouched" as success
+        raise typer.Exit(code=EXIT_PENDING)
 
 
 def _attended() -> bool:
-    return sys.stdin.isatty()
+    from ..lib.prompts import is_non_interactive
+
+    return sys.stdin.isatty() and not is_non_interactive()
 
 
 def _ask_scope(org_id: str, behind: int) -> str:
@@ -1457,9 +1470,13 @@ def exit_for_outcome(outcome) -> None:
         raise typer.Exit(code=EXIT_VALIDATION)
 
 
-def _promote_staged_reviews(paths: OrgPaths, backups: dict, only: set) -> None:
+def _promote_staged_reviews(paths: OrgPaths, backups: dict, only: set, dry_run: bool) -> bool:
     """Promote every staged review, recording ``{org_id: StateSnapshot}`` in
-    ``backups`` before each one so a failure part-way can still roll back."""
+    ``backups`` before each one so a failure part-way can still roll back.
+
+    True if an unattended run naming no org left a review unapproved. A dry run
+    previews every review, since its changes are always rolled back."""
+    unapproved = False
     for st in pending_orgs(paths):
         staged = _staged_path(paths, st.org_id)
         sources = st.pending.get("sources") or {}
@@ -1467,7 +1484,8 @@ def _promote_staged_reviews(paths: OrgPaths, backups: dict, only: set) -> None:
         catalog_moved = st.source_of_record == "git" and commit not in (None, st.resolved_commit)
         if st.pending.get("kind") != "review" or not (staged.exists() or sources or catalog_moved):
             continue
-        if st.org_id not in only and (only or not _attended()):
+        if st.org_id not in only and (only or not (dry_run or _attended())):
+            unapproved = unapproved or not only
             typer.echo(
                 f"org '{st.org_id}' has a pending change, left untouched: "
                 f"run `aec org apply --org {st.org_id}` to approve it"
@@ -1489,6 +1507,7 @@ def _promote_staged_reviews(paths: OrgPaths, backups: dict, only: set) -> None:
         frontmatter, body = parse_org_config_text(raw.decode("utf-8"))
         cfg = validate_org_config(frontmatter, body)
         _promote(paths, st, raw, cfg, commit, _now_iso_utc())
+    return unapproved
 
 
 def _bare_commit(commit) -> str:

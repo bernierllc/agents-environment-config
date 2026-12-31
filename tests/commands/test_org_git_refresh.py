@@ -278,7 +278,8 @@ def test_apply_promotes_staged_review(remote, paths, home):
     commit = _stage_review(remote, paths)
 
     unnamed = runner.invoke(app, ["org", "apply", "--yes"], env={"HOME": str(home)})
-    assert "left untouched" in unnamed.output
+    assert unnamed.exit_code == org_cmd.EXIT_PENDING, unnamed.output
+    assert "aec org apply --org my-org" in unnamed.output
     assert read_state(paths, "my-org").pending["kind"] == "review"
 
     result = runner.invoke(app, ["org", "apply", "--yes", "--org", "my-org"], env={"HOME": str(home)})
@@ -310,9 +311,10 @@ def test_apply_interrupted_restores_and_keeps_staged(remote, paths, home):
     before_yaml = paths.config_for("my-org").read_bytes()
     before_state = read_state(paths, "my-org")
 
-    result = runner.invoke(app, ["org", "apply"], env={"HOME": str(home)}, input="")
+    result = runner.invoke(app, ["org", "apply", "--org", "my-org"], env={"HOME": str(home)}, input="")
 
     assert result.exit_code != 0
+    assert "left untouched" not in result.output
     assert paths.config_for("my-org").read_bytes() == before_yaml
     assert read_state(paths, "my-org") == before_state
     assert (paths.org_dir_for("my-org") / "staged.yaml").exists()

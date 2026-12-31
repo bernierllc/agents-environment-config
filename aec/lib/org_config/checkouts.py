@@ -72,8 +72,10 @@ def record(paths: OrgPaths, root: Path, st: OrgState, now: str) -> None:
     marker[st.org_id] = {"applied_revision": revision(st), "applied_at": now}
     (root / MARKER).parent.mkdir(exist_ok=True)
     ignore = root / MARKER.parent / ".gitignore"
-    if not ignore.exists():  # the marker is about this machine: a committed one would mark every clone
-        ignore.write_text(f".gitignore\n{MARKER.name}\n", encoding="utf-8")
+    # The marker is about this machine: a committed one would mark every clone.
+    lines = ignore.read_text(encoding="utf-8").splitlines() if ignore.exists() else [".gitignore"]
+    if MARKER.name not in lines:
+        ignore.write_text("\n".join([*lines, MARKER.name]) + "\n", encoding="utf-8")
     atomic_write_json(root / MARKER, marker)
     index = _read_json_object(_index_path(paths))
     index[st.org_id] = sorted({*index.get(st.org_id, []), str(root)})

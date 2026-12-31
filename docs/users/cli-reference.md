@@ -66,7 +66,7 @@ Needs the `org-configs-preview` extra. Details: [Org configs](org-configs.md).
 | Command | Description |
 |---------|-------------|
 | `aec org enroll <source> [--delivery self\|managed]` | Enroll an org config; `managed` is for IT/MDM scripts and is never flagged as behind |
-| `aec org apply [--org <id>] [--repo <path>] [--repo-only\|--all-repos]` | Apply policy and record which repos now have it |
+| `aec org apply [--org <id>] [--repo <path>] [--repo-only\|--all-repos]` | Apply policy and record which repos now have it; without a terminal, a staged change needs `--org` (exit 14 otherwise) |
 | `aec org status` | Org state, including repos that are behind |
 | `aec org check [--repo <path>] [--stale] [--discover [--root <dir>]]` | Read-only PASS/FAIL; `--stale` also fails on repos that are behind |
 

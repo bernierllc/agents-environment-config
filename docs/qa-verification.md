@@ -103,8 +103,8 @@ Use a scratch git repo you can push to, holding `org/my-org.yaml` (unsigned).
 ### Enroll and refresh
 1. `aec org enroll 'git+https://<host>/<repo>.git#main:org/my-org.yaml' --allow-unsigned`; `aec org status` shows the git source, the commit, and "never applied".
 2. `aec update` with no upstream change: the org reports "up to date" and the exit code is 0.
-3. Bump `config_version` upstream and push. `aec update` prints the diff, reports "pending review", and exits 14. `aec doctor` fails and names `aec org apply`. `~/.aec/orgs/my-org.yaml` is unchanged.
-4. `aec org apply --dry-run`: nothing changes and the review stays staged. `aec org apply --yes`: the new version is enrolled and the pending is cleared.
+3. Bump `config_version` upstream and push. `aec update` prints the diff, reports "pending review", and exits 14. `aec doctor` fails and names `aec org apply --org my-org`. `~/.aec/orgs/my-org.yaml` is unchanged.
+4. `aec org apply --dry-run`: nothing changes and the review stays staged. `aec org apply --yes < /dev/null` (no terminal): the change is left untouched and the exit code is 14. `aec org apply --yes --org my-org`: the new version is enrolled and the pending is cleared.
 5. Push another change, `aec update`, then `aec org apply --decline <first 7 of commit>`: the pending is cleared and the old version kept.
 
 ### `aec org check`
@@ -124,8 +124,14 @@ Use a scratch git repo you can push to, holding `org/my-org.yaml` (unsigned).
 ### Custom sources
 Use a second scratch repo holding `.agent-rules/team/example-rule.md` (`name: example-rule`, `version: 1.0.0`), and add it to `my-org.yaml` under `sources.custom` with `id: team-rules`, `ref: main`, `contributes: ["rules"]`, plus an item `rules.example-rule` with `source: team-rules` and `stance: required`.
 1. `aec org apply --yes` installs the rule. `~/.aec/orgs/my-org.d/sources/team-rules/` holds the clone. The manifest record for `example-rule` has `"source": "my-org/team-rules"`.
-2. Bump the rule to `1.1.0` in the source repo and push. `aec update` reports "pending review" (exit 14) and the rule stays at `1.0.0`. `aec org apply --yes` installs `1.1.0`.
+2. Bump the rule to `1.1.0` in the source repo and push. `aec update` reports "pending review" (exit 14) and the rule stays at `1.0.0`. `aec org apply --yes --org my-org` installs `1.1.0`.
 3. Pin the source with `commit:` set to a SHA that does not exist. `aec org apply --yes` names the source, says "Nothing was applied", and exits non-zero.
+
+### Repos behind their org
+1. Run `aec org apply --yes` inside two scratch repos. Each gets `.aec/org-applied.json`, and `git status` does not show it.
+2. Push a new `config_version` and run `aec update`. `aec org status` lists both repos, and `aec org check --session-start` inside one says it is behind.
+3. `aec org apply --org my-org --repo-only` in the first repo: only the second is still behind. `--all-repos` clears both.
+4. Enroll with `--delivery managed`: no marker is written and no repo is flagged.
 
 ## Hook resource setup
 

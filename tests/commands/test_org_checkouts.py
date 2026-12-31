@@ -3,8 +3,10 @@
 Real git remote, real ``~/.aec`` and real checkouts under ``tmp_path``. Nothing AEC owns is mocked.
 """
 import json
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -207,7 +209,7 @@ def test_session_start_line_uses_local_state_only(remote, paths, two, monkeypatc
     result = runner.invoke(app, ["org", "check", "--session-start"])
 
     assert result.exit_code == 0
-    assert result.output == "org my-org is behind here; run aec org apply\n"
+    assert result.output == "org my-org is behind here; run aec org apply --org my-org\n"
 
 
 def test_apply_installs_the_session_start_hook_once(remote, paths, home, tmp_path):
@@ -261,3 +263,91 @@ def test_discover_lists_candidates_and_linked_worktrees_and_writes_nothing(two, 
     assert f"CANDIDATE repo={one}" not in discovered.output
     assert discovered.exit_code == plain.exit_code
     assert not (candidate / ".aec").exists()
+
+
+@pytest.mark.parametrize("name", ["MY-ORG", " my-org", "my-org ", "my-*"])
+def test_org_is_matched_exactly_and_approves_nothing_otherwise(remote, paths, two, name):
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", name])
+
+    assert result.exit_code == org_cmd.EXIT_VALIDATION, result.output
+    assert read_state(paths, "my-org").pending["kind"] == "review"
+
+
+def test_enroll_does_not_excuse_an_unknown_org(remote, paths):
+    result = runner.invoke(
+        app,
+        ["org", "apply", "--enroll", str(FIXTURE), "--allow-unsigned", "--yes", "--org", "my-api"],
+    )
+
+    assert result.exit_code == org_cmd.EXIT_VALIDATION, result.output
+    assert "not enrolled: my-api" in result.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a pseudo-terminal")
+@pytest.mark.parametrize("flags, env", [(["--non-interactive"], {}), ([], {"AEC_NONINTERACTIVE": "1"})])
+def test_non_interactive_on_a_terminal_still_needs_org(remote, paths, two, home, flags, env):
+    import pty
+
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+    controller, terminal = pty.openpty()
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", "from aec.cli import app; app()", *flags, "org", "apply", "--yes"],
+            stdin=terminal, capture_output=True, text=True, timeout=60, cwd=two[0],
+            env={**os.environ, "HOME": str(home), "PYTHONPATH": str(Path(__file__).parents[2]), **env},
+        )
+    finally:
+        os.close(controller)
+        os.close(terminal)
+
+    assert result.returncode == org_cmd.EXIT_PENDING, result.stdout + result.stderr
+    assert "left untouched" in result.stdout
+    assert read_state(paths, "my-org").pending["kind"] == "review"
+
+
+def test_managed_install_mode_enrolled_by_hand_is_still_flagged(remote, paths, tmp_path):
+    def config(version):
+        head, tail = UNSIGNED.format(version=version).rsplit("---", 1)
+        return head + "install:\n  mode: managed\n---" + tail
+
+    commit_file(remote, "org/my-org.yaml", config("1.0.0"))
+    result = runner.invoke(app, ["org", "enroll", SOURCE, "--allow-unsigned", "--yes"])
+    assert result.exit_code == 0, result.output
+    repo = _repo(tmp_path / "my-project")
+    _apply(repo)
+    commit_file(remote, "org/my-org.yaml", config("2.0.0"))
+    _upstream_change(paths)
+
+    assert _state(paths, repo) == "stale"
+
+
+def test_existing_aec_gitignore_gains_the_marker(remote, paths, tmp_path):
+    _enroll_unsigned(remote)
+    repo = _repo(tmp_path / "my-project")
+    (repo / ".aec").mkdir()
+    (repo / ".aec" / ".gitignore").write_text("cache/", encoding="utf-8")
+
+    _apply(repo)
+    _apply(repo)
+
+    ignored = (repo / ".aec" / ".gitignore").read_text()
+    assert ignored == "cache/\n" + checkouts.MARKER.name + "\n"
+
+
+def test_one_unreadable_state_does_not_hide_the_other_orgs(remote, paths, two, monkeypatch):
+    enrolled = runner.invoke(app, ["org", "enroll", str(FIXTURE), "--allow-unsigned", "--yes"])
+    assert enrolled.exit_code == 0, enrolled.output
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+    # "minimal" sorts before "my-org", so its bad state is read first.
+    (paths.orgs_dir / "minimal.state.json").write_text("not json", encoding="utf-8")
+    monkeypatch.chdir(two[0])
+
+    result = runner.invoke(app, ["org", "check", "--session-start"])
+
+    assert result.exit_code == 0
+    assert "org my-org is behind here" in result.output

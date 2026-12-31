@@ -61,7 +61,7 @@ aec org enroll --replace my-org 'git+https://git.example.com/my-org/aec-catalog.
 
 If anything is pending, `aec update` finishes its other steps and then exits with code **14**, and `aec doctor` fails until it's cleared:
 
-- **Review:** `aec org apply` applies the staged change (if you decline at the prompt or use `--dry-run`, it stays staged). `aec org apply --decline <commit>` discards it (at least 7 characters of the commit; for a URL source, the config hash shown). Without a terminal (scripts, CI), `aec org apply` approves a staged change only for orgs named with `--org <id>`; the others are listed and left untouched.
+- **Review:** `aec org apply` applies the staged change (if you decline at the prompt or use `--dry-run`, it stays staged). `aec org apply --decline <commit>` discards it (at least 7 characters of the commit; for a URL source, the config hash shown). Without a terminal (scripts, CI) or with `--non-interactive`, `aec org apply` approves a staged change only for orgs named with `--org <id>`; if no org is named, the staged changes are listed, left untouched, and the command exits 14.
 - **Trust change:** only `aec org enroll --replace <org_id> <source>` at an interactive prompt clears it. `--yes` is refused, and so are `--decline` and `aec org trust-rotate`.
 - **Verify failed:** fix the source, then run `aec update` again.
 
