@@ -9,8 +9,10 @@ Hook command text is never kept or returned: it can hold credentials.
 
 import hashlib
 import json
+import os
 import re
 import shlex
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -67,12 +69,36 @@ def _older(installed: Optional[str], shipped: Optional[str]) -> bool:
     return tuple(map(int, installed.split("."))) < tuple(map(int, shipped.split(".")))
 
 
+def _problem(path: Path) -> Optional[str]:
+    """None for a regular file, "absent", else why it must not be read.
+
+    `exists()`/`is_file()` can answer False for an unsearchable parent or a
+    dangling link, which would pass as nothing there. Reading a FIFO blocks.
+    """
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        dangling = path.parent.is_symlink() and not path.parent.exists()
+        return "cannot access: dangling directory link" if dangling else "absent"
+    except (OSError, ValueError) as exc:
+        return f"cannot access: {exc}"
+    try:
+        mode = path.stat().st_mode
+    except OSError as exc:
+        return f"cannot access: {exc}"
+    return None if stat.S_ISREG(mode) else "not a regular file"
+
+
 def _inspect(path: Path, source: Optional[Path], agent: str, event: str) -> UserHook:
     hook = UserHook(Drift.UNMANAGED, agent, event, path=path, source=source)
+    problem = _problem(path)
+    if problem == "absent":
+        hook.status = Drift.MISSING
+        return hook
+    if problem:
+        hook.status, hook.detail = Drift.ERROR, problem
+        return hook
     try:
-        if not path.is_file():
-            hook.status = Drift.MISSING
-            return hook
         data = path.read_bytes()
         hook.sha256 = hashlib.sha256(data).hexdigest()
         hook.version = _version(path)
@@ -91,16 +117,29 @@ def _inspect(path: Path, source: Optional[Path], agent: str, event: str) -> User
     return hook
 
 
-def _commands(node, event: str = ""):
-    """(event, command) for every hook command, whatever shape the agent nests it in."""
-    if isinstance(node, dict):
-        if isinstance(node.get("command"), str):
-            yield event, node["command"]
-        for key, value in node.items():
-            yield from _commands(value, event or key)
-    elif isinstance(node, list):
-        for value in node:
-            yield from _commands(value, event)
+def _commands(section):
+    """(event, command) per hook command; command is None where the shape is wrong.
+
+    Claude and Gemini nest commands under each entry's "hooks"; Cursor puts them
+    on the entry itself.
+    """
+    if not isinstance(section, dict):
+        yield "", None
+        return
+    for event, entries in section.items():
+        if not isinstance(entries, list):
+            yield event, None
+            continue
+        for entry in entries:
+            nested = entry.get("hooks", []) if isinstance(entry, dict) else None
+            if not isinstance(nested, list):
+                yield event, None
+                continue
+            for hook in [entry, *nested]:
+                if not isinstance(hook, dict) or not isinstance(hook.get("command", ""), str):
+                    yield event, None
+                elif "command" in hook:
+                    yield event, hook["command"]
 
 
 def _script_paths(command: str, home: Path, shipped: Dict[str, Path]) -> List[Path]:
@@ -131,17 +170,25 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
 
     for agent, (settings_rel, hooks_rel) in _USER_CONFIGS.items():
         settings = home / settings_rel
-        configured = configured or settings.exists() or (home / hooks_rel).is_dir()
-        if not settings.exists():
+        problem = _problem(settings)
+        if problem == "absent":
             continue
+        configured = True
         try:
+            if problem:
+                raise OSError(problem)
             data = json.loads(settings.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            if not isinstance(data, dict):
+                raise ValueError("root is not an object")
+        except (OSError, ValueError, RecursionError) as exc:
             hooks.append(UserHook(Drift.ERROR, agent, path=settings,
                                   detail=f"cannot read settings: {exc}"))
             continue
-        section = data.get("hooks", {}) if isinstance(data, dict) else {}
-        for event, command in _commands(section):
+        for event, command in _commands(data.get("hooks", {})):
+            if command is None:
+                hooks.append(UserHook(Drift.ERROR, agent, event, path=settings,
+                                      detail="malformed hooks entry"))
+                continue
             try:
                 paths = _script_paths(command, home, shipped)
             except ValueError as exc:
@@ -168,9 +215,23 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
 
     # A shipped guard sitting in a hooks directory that no settings run.
     for agent, (_, hooks_rel) in _USER_CONFIGS.items():
+        hooks_dir = home / hooks_rel
+        try:
+            installed = set(os.listdir(hooks_dir))
+        except FileNotFoundError:
+            if not (hooks_dir.is_symlink() or hooks_dir.parent.is_symlink() and not hooks_dir.parent.exists()):
+                continue
+            installed = None
+        except OSError:
+            installed = None
+        configured = True
+        if installed is None:
+            hooks.append(UserHook(Drift.ERROR, agent, path=hooks_dir,
+                                  detail="cannot list hooks directory"))
+            continue
         for name, source in shipped.items():
-            path = home / hooks_rel / name
-            if path.is_file() and path not in referenced:
+            path = hooks_dir / name
+            if name in installed and path not in referenced:
                 extra = _inspect(path, source, agent, "")
                 if extra.status is not Drift.ERROR:
                     extra.status, extra.detail = Drift.EXTRA, "installed but not wired in settings"

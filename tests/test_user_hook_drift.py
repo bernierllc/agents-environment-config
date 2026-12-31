@@ -1,6 +1,7 @@
 """`aec hooks verify --user`: user-global hooks against shipped guards, in a temp HOME."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -125,6 +126,61 @@ def test_unreadable_inputs_are_errors_not_passes(home, skills, tmp_path):
 
     assert [h.status for h in hooks] == [Drift.ERROR, Drift.ERROR]
     assert verify_user_hooks(home, tmp_path / "nothing")[-1].status is Drift.ERROR
+
+
+def _assert_error(home, skills):
+    assert Drift.ERROR in [h.status for h in verify_user_hooks(home, skills)]
+    result = CliRunner().invoke(app, ["hooks", "verify", "--user"])
+    assert result.exit_code == 1 and "ERROR" in result.output, result.output
+
+
+@pytest.mark.parametrize("text", [
+    "[]",
+    '"x"',
+    '{"hooks": null}',
+    '{"hooks": "python3 x.py"}',
+    '{"hooks": {"PreToolUse": "python3 x.py"}}',
+    '{"hooks": {"PreToolUse": ["python3 x.py"]}}',
+    '{"hooks": {"PreToolUse": [{"hooks": null}]}}',
+    '{"hooks": {"PreToolUse": [{"hooks": [{"command": ["python3", "x.py"]}]}]}}',
+    '{"hooks":' + '{"a":' * 100000 + "1" + "}" * 100001,
+], ids=["list-root", "string-root", "null", "string", "event-string", "entry-string",
+        "nested-null", "list-command", "deep-nesting"])
+def test_malformed_settings_are_errors(home, skills, text):
+    _write(home / ".claude/settings.json", text)
+    _assert_error(home, skills)
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs POSIX non-root")
+@pytest.mark.parametrize("locked", [".claude", ".claude/hooks"])
+def test_unsearchable_directory_is_an_error(home, skills, locked):
+    _write(home / ".claude/settings.json", "{}")
+    (home / ".claude/hooks").mkdir()
+    (home / locked).chmod(0)
+    try:
+        _assert_error(home, skills)
+    finally:
+        (home / locked).chmod(0o755)
+
+
+@pytest.mark.parametrize("link", [".claude/settings.json", ".claude", ".claude/hooks"])
+def test_dangling_link_is_an_error(home, skills, link):
+    path = home / link
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(home / "gone")
+    _assert_error(home, skills)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+@pytest.mark.parametrize("fifo", [".claude/settings.json", ".claude/hooks/alpha-guard.py"])
+def test_fifo_is_refused_not_read(home, skills, fifo):
+    _wire(home, "python3 ~/.claude/hooks/alpha-guard.py")
+    path = home / fifo
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    os.mkfifo(path)
+    _assert_error(home, skills)
 
 
 def test_shipped_guard_names_are_unique():

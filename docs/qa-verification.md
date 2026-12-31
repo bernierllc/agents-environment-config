@@ -55,11 +55,12 @@ relevant subsystems before merging.
 ### User-global hook drift
 Use a throwaway `HOME` for every step.
 1. With no agent settings, run `aec hooks verify --user`; exit 0.
-2. Copy a shipped guard into `$HOME/.claude/hooks/` and wire it in `$HOME/.claude/settings.json`; the command reports it `OK`, exit 0.
+2. Copy `gh-api-write-guard.py` (a single-file guard; other guards report their companions `MISSING` unless those are copied too) into `$HOME/.claude/hooks/` and wire it in `$HOME/.claude/settings.json`; the command reports it `OK`, exit 0.
 3. Append a line to the copy; it reports `MODIFIED`, exit 1, and the file is unchanged. `aec doctor` reports the same.
 4. Delete the copy; it reports `MISSING`.
 5. Restore the copy and remove the settings entry; it reports `EXTRA`.
 6. Add `--repair`; exit 2, nothing changes.
+7. Write `[]` to `$HOME/.claude/settings.json`; it reports `ERROR`, exit 1.
 
 ### Required MCP servers
 1. In `~/.agents-environment-config/preferences.json` set `"settings": {"required_mcp_servers": ["my-server"]}`.
