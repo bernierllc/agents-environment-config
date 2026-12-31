@@ -19,9 +19,10 @@ Containers are judged and stopped as groups:
 
 A group is stopped once no sample has seen a connection for STOP_IDLE_HOURS (default 2, at least 1),
 measured across runs in a small state file keyed by the group, its container ids and their start
-times, so a project recreated or restarted under the same name starts a fresh clock. connections are
-sampled again right before each stop, and a group in use by then is kept. A run holds a lock beside
-the state file; a run that finds it held exits 1. Never touched: groups with no published TCP ports (no
+times (StartedAt), so a project recreated or restarted under the same name starts a fresh clock.
+Right before each stop the group is inspected and its connections sampled again; a group restarted
+or in use by then is kept. A run holds a lock beside the state file; a run that finds it held does
+nothing and exits 0. Never touched: groups with no published TCP ports (no
 signal), with a published UDP port (lsof cannot show UDP use), with an --rm container (stopping
 deletes it), Compose or plain containers that mount an anonymous volume (a docker prune of stopped
 containers would take the volume's data with it), and anything when the Docker CLI points at a
@@ -29,8 +30,10 @@ non-local endpoint (unix socket only, pinned for every call).
 
 It only reports what it would stop unless STOP_IDLE_CONTAINERS=1. Env: STOP_IDLE_HOURS,
 STOP_IDLE_STATE (state file, default ~/.local/state/aec/stop-idle-containers.json).
-Exit 0 ok (including Docker not running), 1 a stop failed, Docker did not answer, or the inputs
-could not be read (then nothing is stopped).
+Exit 0 ok (including Docker not running and lock contention); 1 a stop or a pre-stop re-check
+failed (other groups may already have been stopped in that run), or Docker's endpoint, container
+list, connections or state file could not be read (then nothing is stopped); 130 interrupted, with
+the clocks updated so far saved.
 """
 
 from __future__ import annotations
