@@ -174,8 +174,14 @@ def is_num(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+CLOCK_SKEW_S = 300
+
+
 def is_ts(v) -> bool:
-    return is_num(v) and 0 <= v < 4102444800  # before 2100, so time.gmtime() can format it
+    """A time not in the future (beyond clock skew): a future row would count as recent for years.
+
+    That also keeps it well inside what time.gmtime() can format."""
+    return is_num(v) and 0 <= v <= time.time() + CLOCK_SKEW_S
 
 
 EVENT_SHAPE: Dict[str, Callable[[object], bool]] = {"ts": is_ts, "key": lambda v: isinstance(v, str)}
@@ -211,10 +217,18 @@ def read_jsonl(path: Path, shape: Dict[str, Callable[[object], bool]]) -> List[d
 
 
 def write_jsonl(path: Path, rows: List[dict]) -> None:
-    """Write beside the file, then rename over it, so a kill mid-write never loses the log."""
+    """Write beside the file, then rename over it, so a kill mid-write never loses the log.
+
+    A kill before the rename leaves <name>.tmp beside an intact log; the next run's write
+    overwrites and renames it, so nothing needs cleaning up."""
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text("".join(json.dumps(r) + "\n" for r in rows))
     os.replace(tmp, path)
+
+
+# Text goes in as argv, never spliced into the script, so no quoting or non-ASCII text can break it.
+NOTIFY_SCRIPT = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+                 "-e", "end run"]
 
 
 def notify(title: str, msg: str) -> bool:
@@ -222,7 +236,7 @@ def notify(title: str, msg: str) -> bool:
     if DRY_RUN:
         return True
     try:
-        run(["osascript", "-e", f"display notification {json.dumps(msg)} with title {json.dumps(title)}"], 15)
+        run(["osascript", *NOTIFY_SCRIPT, msg, title], 15)
         return True
     except (subprocess.SubprocessError, OSError) as e:
         print(f"notification failed: {why(e)}", file=sys.stderr)

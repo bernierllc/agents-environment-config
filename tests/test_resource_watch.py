@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
 from pathlib import Path
 
 import pytest
@@ -259,3 +260,57 @@ def test_failed_notification_fails_the_run(machine, monkeypatch):
 
     monkeypatch.setattr(rw, "run", no_osascript)
     assert rw.main() == 1  # the pressure notification could not be shown
+
+
+def test_notification_text_is_passed_as_argv(machine, monkeypatch, tmp_path):
+    """Non-ASCII process names and log dirs reach osascript untouched; the run converges."""
+    calls, _ = machine
+    logs = tmp_path / "Logs Café"
+    monkeypatch.setattr(rw, "LOG_DIR", logs)
+    monkeypatch.setattr(rw, "SAMPLES", logs / "samples.jsonl")
+    monkeypatch.setattr(rw, "EVENTS", logs / "events.jsonl")
+    monkeypatch.setattr(rw, "parse_ps", lambda text: ({}, {1611: 'Café "q" \\ app'}))
+    for _ in range(3):
+        assert rw.main() == 0
+    notes = [c for c in calls if c[0] == "osascript"]
+    assert all(c[1:-2] == rw.NOTIFY_SCRIPT for c in notes)
+    assert any('Café "q" \\ app' in c[-2] for c in notes)
+    assert any(str(logs) in c[-2] for c in notes)
+    keys = [e["key"] for e in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
+    assert keys.count("escalated:pressure") == 1
+
+
+@pytest.mark.skipif(not shutil.which("osascript"), reason="macOS only")
+def test_osascript_passes_non_ascii_argv_through():
+    """Validates the mechanism NOTIFY_SCRIPT relies on against the real osascript."""
+    text = 'Café "q" \\ ünï'
+    out = rw.subprocess.run(["osascript", "-e", "on run argv", "-e", "return item 1 of argv", "-e", "end run",
+                             text], capture_output=True, text=True, check=True).stdout
+    assert out.strip() == text
+
+
+def test_bad_timestamps_and_label_values_are_rejected(machine, capsys):
+    _, logs = machine
+    logs.mkdir()
+    now = rw.time.time()
+    good = '"swap_used_mb": 1, "swap_total_mb": 2, "mem_free_pct": 3, "disk_free_pct": 4'
+    (logs / "events.jsonl").write_text(
+        "".join(f'{{"ts": {now + 30 * 86400}, "key": "restart:com.example.svc"}}\n' for _ in range(3))
+        + '{"ts": -1, "key": "pressure"}\n')
+    (logs / "samples.jsonl").write_text(
+        f'{{"ts": {now}, "labels": {{"com.example.svc": NaN}}, {good}}}\n'
+        f'{{"ts": {now}, "labels": {{"com.example.svc": Infinity}}, {good}}}\n'
+        f'{{"ts": {now}, "labels": {{"com.example.svc": -Infinity}}, {good}}}\n')
+    assert rw.main() == 0
+    assert capsys.readouterr().err.count("skipping malformed row") == 7
+    assert "restart:com.example.svc" not in (logs / "events.jsonl").read_text()  # future rows never escalate
+
+
+def test_stale_tmp_from_a_killed_write_is_replaced(machine):
+    _, logs = machine
+    logs.mkdir()
+    (logs / "events.jsonl").write_text("")
+    (logs / "events.jsonl.tmp").write_text("half a line")
+    assert rw.main() == 0
+    assert not (logs / "events.jsonl.tmp").exists()
+    assert "pressure" in (logs / "events.jsonl").read_text()
