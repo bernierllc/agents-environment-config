@@ -61,3 +61,14 @@ Beyond processes and Docker, the macOS/Linux script frees disk that builds up si
 Below `LOW_DISK_GB` free (default 30) it uses 2-hour / 1-day thresholds and posts a notification (macOS). Set `LOW_DISK_CLEANUP=1` to also run `cleanup-hung-processes.sh` at that point; it is opt-in because that script kills hung processes and prunes Docker, including anonymous volumes.
 
 It runs on macOS and Linux. Without `gh` it removes nothing and only strips idle `node_modules`; without `lsof` (or `/proc` on Linux) it cannot tell which worktrees are in use and leaves them all alone. `DRY_RUN=1` prints what it would do. It is idempotent, so schedule it hourly (launchd `StartInterval 3600` or cron).
+
+### Memory and disk watch (macOS)
+
+`scripts/resource-watch.py` runs hourly from the LaunchAgent `com.mattbernier.resource-watch` and logs to `~/Library/Logs/resource-watch/` (`samples.jsonl` and `events.jsonl` keep 7 days; `run.log` is the launchd output). Each run it:
+
+- samples per-process memory footprint (top's `MEM`, which counts compressed pages; `ps` RSS misses a leaker once it is compressed), swap, memory-pressure free % and disk free %;
+- restarts any of your own launchd services (labels starting `com.bernierllc.`, `com.mattbernier.` or `io.nevar.`; override with `RESOURCE_WATCH_RESTART_PREFIXES`) whose process tree uses `RESOURCE_WATCH_RESTART_CEILING_MB` (default 2048) or more, with `launchctl kickstart -k`;
+- under memory pressure (swap 80%+ used or under 20% free), stops (never removes) Docker containers whose name contains `test`/`vitest` and that have been up 24h+, and posts a notification naming the biggest processes. Other processes are reported, never killed;
+- when the same event (a restart of one service, pressure, stopping test containers, disk under `CLEANUP_MIN_FREE_PERCENT`) happens 3 times in 7 days, posts a `BETTER PRACTICE` FYI with the evidence to the ACK log so the owner fixes the root cause instead of the watch repeating the cleanup. It posts once per event kind per 7 days.
+
+`RESOURCE_WATCH_DRY_RUN=1` prints what it would do and records no events. The LaunchAgent runs `/usr/bin/python3 ~/projects/agents-environment-config/scripts/resource-watch.py` with `StartInterval 3600`, `MACHINE_NAME` and a Homebrew `PATH` (for `gh`, `doppler`, `docker`) in `EnvironmentVariables`, and both output paths set to `~/Library/Logs/resource-watch/run.log`.
