@@ -82,18 +82,6 @@ Database work MUST classify data correctly before it ships. Misclassification le
 - Secrets management approach
 - Configuration files location
 
-## Port Registry
-
-This project's ports are registered with AEC. Before assigning new ports,
-check `aec ports list` to see all registered ports and avoid conflicts.
-
-To register new ports:
-1. Add them to `.aec.json` in the `ports` section
-2. Run `aec ports register` to register them centrally
-
-Port assignments use first-come-first-served. See `.aec.json` for this
-project's current port assignments.
-
 ## Documentation
 
 - Where docs live

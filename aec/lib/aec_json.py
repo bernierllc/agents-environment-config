@@ -23,20 +23,26 @@ def create_skeleton(project_name: str, description: str = "") -> dict:
     }
 
 
+def read_aec_json(project_dir: Path) -> Optional[dict]:
+    """Strict read: None if absent, OSError or ValueError if not a readable JSON object."""
+    filepath = project_dir / AEC_JSON_FILENAME
+    if not filepath.exists():
+        return None
+    data = json.loads(filepath.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("not a JSON object")
+    return data
+
+
 def load_aec_json(project_dir: Path) -> Optional[dict]:
     """Load .aec.json from project dir.
 
     Returns None if the file does not exist.
-    Returns a default skeleton if the file contains corrupt JSON (logs warning).
+    Returns a default skeleton if the file cannot be read as a JSON object (logs warning).
     """
-    filepath = project_dir / AEC_JSON_FILENAME
-    if not filepath.exists():
-        return None
-
-    text = filepath.read_text(encoding="utf-8")
     try:
-        return json.loads(text)
-    except (json.JSONDecodeError, ValueError) as exc:
+        return read_aec_json(project_dir)
+    except (OSError, ValueError) as exc:
         logger.warning("Corrupt .aec.json in %s: %s — returning default skeleton", project_dir, exc)
         return create_skeleton(project_name=project_dir.name)
 

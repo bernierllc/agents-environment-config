@@ -72,7 +72,7 @@ When the port registry is enabled, AEC adds a Port Registry section to the repo'
 "port_registry": false
 ```
 
-`aec setup` and `aec upgrade` then leave the section out. The bundled port-management rule only applies where the section exists, so it does not apply to that repo. The key does not stop `ports` from being registered, and it does not remove a section already in the file; delete that once. If `.aec.json` is gitignored, the key does not reach new clones or worktrees.
+`aec setup` and `aec upgrade` then leave the section out. If `.aec.json` cannot be read as a JSON object, they warn and add nothing; a value other than `true`, `false` or `null` is warned about and ignored. The bundled port-management rule only applies where the section exists, so it does not apply to that repo. The key does not stop `ports` from being registered, and it does not remove a section already in the file; delete that once. If `.aec.json` is gitignored, the key does not reach new clones or worktrees.
 
 ## Sections
 

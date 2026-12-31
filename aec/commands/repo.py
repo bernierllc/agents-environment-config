@@ -961,7 +961,7 @@ def _inject_port_registry(
         project_dir: Path to the project root.
         dry_run: If True, report what would happen without making changes.
     """
-    from ..lib.aec_json import load_aec_json
+    from ..lib.aec_json import read_aec_json
     from ..lib.preferences import get_preference
 
     port_enabled = get_preference("port_registry_enabled")
@@ -993,8 +993,15 @@ def _inject_port_registry(
     if _PORT_START in content:
         return
     # A missing marker cannot tell "never added" from "declined"; the repo says which.
-    if (load_aec_json(project_dir) or {}).get("port_registry") is False:
+    try:
+        opt = (read_aec_json(project_dir) or {}).get("port_registry")
+    except (OSError, ValueError) as exc:
+        Console.warning(f"Skipping the Port Registry section in {name}: cannot read .aec.json: {exc}")
         return
+    if opt is False:
+        return
+    if opt is not None and not isinstance(opt, bool):
+        Console.warning(f'Ignoring "port_registry" in .aec.json: use true or false, not {opt!r}')
     block = f"{_PORT_START}\n{_PORT_SECTION_BODY}{_PORT_END}\n"
     legacy = "\n" + _PORT_SECTION_BODY
     if dry_run:
@@ -1426,8 +1433,14 @@ def setup(
 
     # Save updated .aec.json (if we modified it)
     if not dry_run:
-        from ..lib.aec_json import save_aec_json
-        save_aec_json(project_dir, aec_data)
+        from ..lib.aec_json import read_aec_json, save_aec_json
+        try:
+            read_aec_json(project_dir)
+        except (OSError, ValueError) as exc:
+            # aec_data is a skeleton here; saving it would erase what the file says.
+            Console.warning(f"Leaving .aec.json unchanged, it cannot be read: {exc}")
+        else:
+            save_aec_json(project_dir, aec_data)
 
     # Git essentials creation (runs after test suite detection so language data is available)
     if not dry_run:
