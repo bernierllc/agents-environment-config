@@ -35,7 +35,13 @@ class Drift(str, Enum):
     OK = "OK"
     MISSING = "MISSING"
     STALE = "STALE"
-    # ponytail: MODIFIED/ORPHAN need a stable identity marker in the written
+    # User-global hooks (user_drift.py) compare files, so they can tell these apart.
+    MODIFIED = "MODIFIED"
+    OUTDATED = "OUTDATED"
+    EXTRA = "EXTRA"
+    UNMANAGED = "UNMANAGED"
+    ERROR = "ERROR"
+    # ponytail: repo-hook MODIFIED/ORPHAN need a stable identity marker in the written
     # payload, which AEC doesn't write yet — add when the payload carries one.
 
 

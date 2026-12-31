@@ -2,7 +2,7 @@
 
 AEC does not yet install hooks into your user-level `~/.claude/settings.json`; it installs them per repo (see [Lint hooks](lint-hooks.md)). Until user-scope hooks ship (tracked in [`plans/2026-12-07-hook-install-crash-recovery.md`](../../plans/2026-12-07-hook-install-crash-recovery.md)), a hook that must fire outside any repo is installed by hand. This page is that interim. It ends when user-scope hooks ship.
 
-AEC does not track or repair a hook installed this way. `aec doctor` verifies one hook by name, the `gh-api-write-guard` hook (see below). Repeat the steps on every machine, and keep the script in a repository you control so a new machine does not lose it.
+AEC does not repair a hook installed this way. It can report drift from the guards it ships (see [Check for drift](#check-for-drift)), and `aec doctor` also checks one hook's wiring by name (see below). Repeat the steps on every machine, and keep the script in a repository you control so a new machine does not lose it.
 
 ## Steps
 
@@ -34,6 +34,24 @@ AEC does not track or repair a hook installed this way. `aec doctor` verifies on
 - `python3 -c "import json,pathlib; json.loads(pathlib.Path.home().joinpath('.claude/settings.json').read_text())"` exits 0 (the file is still valid JSON).
 - Run the script once by hand and check it exits 0.
 - Open a new session and confirm the effect the hook is meant to have.
+
+## Check for drift
+
+`aec hooks verify --user` reads `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.gemini/settings.json` and `~/.cursor/hooks.json`, lists the script files their hooks run with SHA-256 and version, and compares the hook scripts AEC ships in its skills (`destructive-guard.py`, `gh-api-write-guard.py`, `merge-guard.py`, `pr-guard.py`, `railway-backup-guard.py`, and the files they cannot work without) by file name. Copy those companion files too: a guard installed alone reports each one `MISSING`. They are looked for beside the guard, or beside the link target for a symlinked `merge-guard.py`. A relative path in `~/.cursor/hooks.json` is resolved against `~/.cursor/`, where Cursor runs user hooks; a relative path in Claude or Gemini settings depends on the project and is not followed: it is listed as `UNMANAGED`, and a shipped guard it may point at in the agent's hooks directory also shows as `EXTRA`. Wire it with `~/` to have it compared. Claude Code reads `~/.claude/settings.local.json` only in sessions started in the home directory, and hooks found there say so. A guard installed under another name is listed as `UNMANAGED` and not compared.
+
+| Status | Meaning | Drift |
+|---|---|---|
+| `OK` | Same content as the shipped guard (line endings ignored) | no |
+| `UNMANAGED` | Your own script, or an inline command | no |
+| `MISSING` | Settings run a script that is not there, or a guard lacks the second file it ships with | yes |
+| `OUTDATED` | Differs, and its version is lower than the shipped one | yes |
+| `MODIFIED` | Differs any other way, including a copy with no version marker | yes |
+| `EXTRA` | A shipped guard is in an agent's hooks directory but no settings run it, or a command names it in a form the check cannot read (the finding says which) | yes |
+| `ERROR` | A settings file, command or script could not be read, `disableAllHooks` turns wired Claude hooks off or is not a boolean (wired or not), or a shipped file is missing from AEC's own catalog | yes |
+
+It exits 1 on any drift and changes nothing; there is no repair option. To fix a finding, compare your file with the shipped source it prints, then copy it over yourself. `aec doctor` reports the same drift. Command text is never printed.
+
+Not covered: managed (administrator) settings, a relocated config directory such as `CLAUDE_CONFIG_DIR`, scripts run from inside a quoted `sh -c` string, and unquoted Windows backslash paths.
 
 ## Check a hand-wired hook with `aec doctor`
 

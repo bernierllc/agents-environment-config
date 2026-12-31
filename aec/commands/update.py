@@ -115,7 +115,8 @@ def _refresh_org_configs() -> bool:
             Console.warning(f"  {org_id}: {status}")
     for st in pending:
         Console.warning(pending_fix(st))
-    return bool(pending)
+    # A skipped org was not refreshed (another aec process held it): not "up to date", so retry.
+    return bool(pending) or any(status.startswith("skipped") for _, status in results)
 
 
 def check_blurb_drift(root: Path) -> int:

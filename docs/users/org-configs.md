@@ -52,7 +52,8 @@ aec org enroll --replace my-org 'git+https://git.example.com/my-org/aec-catalog.
 
 | Upstream | What happens |
 |---|---|
-| Same content as what you enrolled | Nothing. Any stale pending review is cleared. |
+| Same content, catalog commit, and custom-source commits as you approved | Nothing. Any stale pending review is cleared. |
+| Same config, but the git catalog or a custom source moved | Staged for **review**. |
 | Trust anchor changed (trust mode, pinned key, key URL, or DNS domain) | Recorded as a pending **trust change**. Nothing is applied. |
 | Can't fetch, parse, or verify (bad signature, wrong `org_id`) | Recorded as **verify failed**. Your current config is untouched. |
 | Signed, verified, and `install.mode: managed` | Applied. |
@@ -60,7 +61,7 @@ aec org enroll --replace my-org 'git+https://git.example.com/my-org/aec-catalog.
 
 If anything is pending, `aec update` finishes its other steps and then exits with code **14**, and `aec doctor` fails until it's cleared:
 
-- **Review:** `aec org apply` applies the staged change (if you decline at the prompt or use `--dry-run`, it stays staged). `aec org apply --decline <commit>` discards it (at least 7 characters of the commit; for a URL source, the config hash shown).
+- **Review:** `aec org apply` applies the staged change (if you decline at the prompt or use `--dry-run`, it stays staged). `aec org apply --decline <commit>` discards it (at least 7 characters of the commit; for a URL source, the config hash shown). Without a terminal (scripts, CI) or with `--non-interactive`, `aec org apply` approves a staged change only for orgs named with `--org <id>`; if no org is named, the staged changes are listed, left untouched, nothing is applied, and the command exits 14. `--yes` does not answer the repo scope question; use `--repo-only` or `--all-repos`.
 - **Trust change:** only `aec org enroll --replace <org_id> <source>` at an interactive prompt clears it. `--yes` is refused, and so are `--decline` and `aec org trust-rotate`.
 - **Verify failed:** fix the source, then run `aec update` again.
 
@@ -148,15 +149,36 @@ aec org apply --enroll https://acme.example/aec.yaml   # enroll then apply in on
 - If an org's signing key is in rotation lockout, apply refuses until you run
   `aec org trust-rotate`.
 
+## Knowing when a repo is behind
+
+`aec org apply`, run inside a git repo (or with `--repo <path>`), records the org revision that repo applied in `.aec/org-applied.json`, which stays out of git (commit the `.aec/.gitignore` that lists it). A repo is **behind** when that revision differs from the one you have approved, or when a change is staged for review. A failed fetch or apply is reported as an error, not as behind.
+
+- `aec org status` lists the repos that are behind, and `aec org check --stale` adds a `STALE` line for each and exits 14.
+- Apply also installs a SessionStart hook for Claude Code and Gemini CLI that prints one line in a repo that is behind. It reads local files only; `aec update` does the fetching.
+- When other recorded repos are behind, apply asks "Just this repo or all repos this aec org is installed to?". `--repo-only` and `--all-repos` answer it; without a terminal or either flag, only the current repo is updated. "All repos" means the repos recorded on this machine.
+- `aec org check --discover [--root <dir>]` lists git repos with no aec record (default folder: the parent of the current repo). It changes nothing; to add one, run `aec org apply --repo <path>`.
+- A repo with no record shows "no recorded check" until you apply there once. Older AEC versions ignore the file.
+
+**For IT and MDM scripts:** orgs you deliver should never be flagged. Enroll them with `--delivery managed`:
+
+```bash
+aec org enroll <source> --delivery managed
+```
+
+Orgs enrolled before this option existed count as `self`. Run the enroll command once more with `--delivery managed` to change that. `aec org apply --enroll` and `aec install --org-config` always enroll as `self`.
+
 ## Inspecting
 
 ```bash
 aec org list                # all enrolled orgs
 aec org status              # trust mode, fingerprint, source, last applied (or "never applied"), pending
+aec org check [--repo .]    # read-only: one `aec-org-check: PASS ...` line per org, or `FAIL <reason>` and exit 14; --repo also requires the repo to be tracked by aec
 aec org show <org_id>       # full validated config as YAML
 aec org resolve --list      # any unresolved cross-org conflicts
 aec doctor                  # "Org configurations" + "Org conflicts" sections
 ```
+
+`aec org check` reports what aec recorded: the last applied config hash and any pending marker. It does not re-verify installed items, and two aec processes applying or enrolling at the same moment can leave a record it cannot see. Run `aec org apply` again if you suspect that.
 
 ## Leaving
 

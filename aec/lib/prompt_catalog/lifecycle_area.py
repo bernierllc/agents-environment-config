@@ -30,6 +30,7 @@ UNTRACK_CONFIRM_PREFIX = "untrack.confirm"
 
 APPLY_PLUGINS_CONFIRM = "apply.plugins.confirm"
 ORG_APPLY_CONFIRM = "org.apply.confirm"
+ORG_APPLY_SCOPE = "org.apply.scope"
 
 
 SPECS: tuple[PromptSpec, ...] = (
@@ -49,6 +50,14 @@ SPECS: tuple[PromptSpec, ...] = (
         ),
         type="yes_no",
         default=False,
+    ),
+    PromptSpec(
+        ORG_APPLY_SCOPE,
+        command="org apply",
+        summary="Record an org update for just this repo, or all repos the org was applied to.",
+        type="enum",
+        default="this",
+        choices=("this", "all"),
     ),
 )
 

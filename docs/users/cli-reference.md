@@ -59,6 +59,17 @@ On Windows, the CLI uses NTFS junctions (no admin required) instead of symlinks 
 | `aec config set <key> <value>` | Set a preference |
 | `aec config reset <key>` | Reset a preference (re-prompts on next run) |
 
+### Org configs
+
+Needs the `org-configs-preview` extra. Details: [Org configs](org-configs.md).
+
+| Command | Description |
+|---------|-------------|
+| `aec org enroll <source> [--delivery self\|managed]` | Enroll an org config; `managed` is for IT/MDM scripts and is never flagged as behind |
+| `aec org apply [--org <id>] [--repo <path>] [--repo-only\|--all-repos]` | Apply policy and record which repos now have it; without a terminal, a staged change needs `--org`, and a run that names no org applies nothing and exits 14; `--yes` does not answer the repo scope question (use `--repo-only` or `--all-repos`) |
+| `aec org status` | Org state, including repos that are behind |
+| `aec org check [--repo <path>] [--stale] [--discover [--root <dir>]] [--session-start]` | Read-only PASS/FAIL; `--stale` also fails on repos that are behind; `--session-start` prints a line only when the current repo is behind |
+
 ### Feedback
 
 Needs the `feedback-loop` skill (`aec install skill feedback-loop`). Everything after `aec feedback` goes to that skill's `feedback.py`; the store stays on this machine.
@@ -200,3 +211,5 @@ Most operations are available through both the Python CLI and shell scripts:
 | Health check | `aec doctor` | — |
 | Install git hooks | — | `scripts/install-git-hooks.sh` |
 | Cleanup hung processes | — | `scripts/cleanup-hung-processes.sh` (macOS/Linux) or `scripts/cleanup-hung-processes.ps1` (Windows) |
+| Hourly memory and disk watch | — | `scripts/resource-watch.py` (macOS; see [Raycast integration](raycast.md#memory-and-disk-watch-macos)) |
+| Stop idle local containers | — | `scripts/stop-idle-containers.py` (macOS/Linux; see [Raycast integration](raycast.md#stopping-idle-containers)) |

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import shutil
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Annotated, Optional
 
 import typer
 
+from ..lib.scope import get_all_tracked_repos
 from ..lib.org_config import (
     OrgConfigCryptoUnavailable,
     OrgConfigError,
@@ -25,7 +27,7 @@ from ..lib.org_config import (
     OrgPaths,
     discover_enrolled_orgs,
 )
-from ..lib.org_config import git_source
+from ..lib.org_config import checkouts, git_source
 from ..lib.atomic_write import atomic_write_text
 from ..lib.org_config.apply import apply_org_policy, revoke_approved_prompts
 from ..lib.org_config.errors import OrgApplyCommittedError
@@ -38,7 +40,7 @@ from ..lib.org_config.reconcile import open_conflicts
 from ..lib.org_config.resolutions import Resolution, save_resolution
 from ..lib.org_config.rotation import rotation_status
 from ..lib.org_config.schema import ITEM_TYPES
-from ..lib.org_config.state import OrgState, StateSnapshot, read_state, write_state
+from ..lib.org_config.state import OrgBusyError, OrgState, StateSnapshot, org_operation, org_operation_shared, read_state, update_pending, write_state
 from ..lib.org_config.trust import UnsignedConsent, UnsignedConsentDeclined, verify_trust
 from ..lib.org_config.validator import validate_org_config
 
@@ -211,8 +213,15 @@ def enroll_cmd(
         "--replace", metavar="ORG_ID",
         help="Swap an enrolled org's source, keeping its conflict resolutions",
     )] = None,
+    delivery: Annotated[str, typer.Option(
+        "--delivery",
+        help="Who delivers this enrollment: self, or managed (IT/MDM; never flagged as behind)",
+    )] = "self",
 ):
     """Enroll an org configuration from a local file, an https URL, or a git repo."""
+    if delivery not in ("self", "managed"):
+        typer.echo("error: --delivery must be 'self' or 'managed'", err=True)
+        raise typer.Exit(code=EXIT_VALIDATION)
     perform_enroll(
         source,
         allow_unsigned=allow_unsigned,
@@ -220,6 +229,7 @@ def enroll_cmd(
         trust_fingerprint=trust_fingerprint,
         yes=yes,
         replace=replace,
+        delivery=delivery,
     )
 
 
@@ -273,6 +283,8 @@ def perform_enroll(
     trust_fingerprint: bool = False,
     yes: bool = False,
     replace: Optional[str] = None,
+    delivery: str = "self",
+    named_orgs: frozenset = frozenset(),
 ) -> str:
     """Read, verify, and persist an org config. Returns the org_id.
 
@@ -281,6 +293,9 @@ def perform_enroll(
     key, dns domain) needs a person at a prompt, so ``--yes`` refuses it.
     """
     paths = _paths()
+    # Enroll takes only the per-org state lock, not the org-operation lock: it can wait on a consent
+    # prompt, which must not block checks and refreshes of every other org. Callers that enroll and
+    # then apply (`org apply --enroll`, `install --org-config`) hold org_operation around both.
     if replace is not None:
         if read_state(paths, replace) is None and not paths.config_for(replace).exists():
             typer.echo(f"error: org '{replace}' is not enrolled; --replace needs an enrolled org", err=True)
@@ -291,12 +306,18 @@ def perform_enroll(
     paths.orgs_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=".tmp-enroll-", dir=paths.orgs_dir))
     try:
-        return _enroll_from(paths, source, tmp_dir, allow_unsigned, signature, trust_fingerprint, yes, replace)
+        return _enroll_from(
+            paths, source, tmp_dir, allow_unsigned, signature, trust_fingerprint, yes, replace, delivery,
+            named_orgs,
+        )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _enroll_from(paths, source, tmp_dir, allow_unsigned, signature, trust_fingerprint, yes, replace) -> str:
+def _enroll_from(
+    paths, source, tmp_dir, allow_unsigned, signature, trust_fingerprint, yes, replace, delivery,
+    named_orgs,
+) -> str:
     raw_bytes, sig_loader, source_fields, clone = _read_source(source, signature, tmp_dir)
 
     try:
@@ -311,6 +332,8 @@ def _enroll_from(paths, source, tmp_dir, allow_unsigned, signature, trust_finger
             err=True,
         )
         raise typer.Exit(code=EXIT_VALIDATION)
+    # Before anything is written: a mistyped `apply --org` must not leave a new enrollment behind.
+    _require_enrolled(paths, named_orgs - {config.org_id})
 
     prior = migrate_state(paths, config.org_id)
     pubkey_b64 = None
@@ -392,14 +415,51 @@ def _enroll_from(paths, source, tmp_dir, allow_unsigned, signature, trust_finger
         pubkey_source=pubkey_source,
         last_verified_at=now,
         last_applied_at=prior.last_applied_at if prior else None,
+        last_applied_config_hash=(
+            prior.last_applied_config_hash
+            if prior and prior.config_hash == hash_config_bytes(raw_bytes) else None
+        ),
+        # Identical bytes keep an interrupted-apply marker: the enrollment does not finish the apply.
+        pending=(
+            prior.pending
+            if prior and prior.config_hash == hash_config_bytes(raw_bytes)
+            and (prior.pending or {}).get("kind") == "apply_failed"
+            else None
+        ),
         unsigned_warning_acknowledged_at=now if config.trust_mode == "unsigned" else None,
         key_rotation_pending=None,
+        delivery=delivery,
         trust_dns_domain=config.trust_dns_domain if config.trust_mode == "dns_anchor" else None,
         **source_fields,
     ))
 
+    if delivery == "managed":
+        # A managed org is never flagged, so markers from an earlier self delivery are removed.
+        _forget_markers(paths, config.org_id)
     typer.echo(f"enrolled org '{config.org_id}'")
     return config.org_id
+
+
+def _forget_markers(paths: OrgPaths, org_id: str) -> None:
+    """Remove the org's repo markers. A failure is reported; the caller's change stands."""
+    try:
+        with org_operation(paths):
+            # shortcut: if the list of applied repos is lost, only tracked repos and this one are found.
+            current = checkouts.repo_root(Path.cwd())
+            others = [*get_all_tracked_repos(), *([current] if current else [])]
+            for root in checkouts.forget(paths, org_id, others):
+                typer.echo(f"warning: could not remove the org marker in {root}", err=True)
+    except (OrgBusyError, OrgConfigError, OSError) as exc:
+        typer.echo(f"warning: could not remove this org's repo markers: {exc}", err=True)
+
+
+def _require_enrolled(paths: OrgPaths, names) -> None:
+    if not names:
+        return
+    unknown = set(names) - {e.config.org_id for e in discover_enrolled_orgs(paths)}
+    if unknown:
+        typer.echo(f"error: not enrolled: {', '.join(sorted(unknown))}", err=True)
+        raise typer.Exit(code=EXIT_VALIDATION)
 
 
 # --------------------------------------------------------------------------- #
@@ -416,12 +476,11 @@ def _staged_path(paths: OrgPaths, org_id: str) -> Path:
 
 def _set_pending(paths: OrgPaths, st: OrgState, pending: dict) -> OrgState:
     """Record ``pending``. A ``trust_change`` is never downgraded to a lesser kind."""
-    current = st.pending or {}
-    if current.get("kind") == "trust_change" and pending["kind"] != "trust_change":
-        return st
-    st = dataclasses.replace(st, pending=pending)
-    write_state(paths, st)
-    return st
+    def decide(current):
+        return not ((current or {}).get("kind") == "trust_change" and pending["kind"] != "trust_change"), pending
+
+    # ``st`` was read before a fetch: decide and write under the state lock from what is on disk now.
+    return update_pending(paths, st.org_id, decide) or st
 
 
 def _fetch_remote(paths: OrgPaths, st: OrgState):
@@ -487,22 +546,32 @@ def _refresh_one(paths: OrgPaths, st: OrgState) -> tuple[str, bool]:
             tips = _ref_only_tips(validate_org_config(*parse_org_config_text(raw.decode("utf-8"))))
         except OrgConfigError as exc:
             return failed(str(exc))
-        moved = {sid: sha for sid, sha in tips.items() if sid in (st.source_commits or {})}
-        moved = {sid: sha for sid, sha in moved.items() if sha != st.source_commits[sid]}
-        if moved:
-            summary = "; ".join(
-                f"source {sid} moved {st.source_commits[sid][:12]} -> {sha[:12]}"
-                for sid, sha in sorted(moved.items())
-            )
-            typer.echo(f"org '{st.org_id}': {summary}; review it, then run `aec org apply`")
+        approved = st.source_commits or {}
+        # A source never approved counts too, once the org has been applied.
+        moved = {
+            sid: sha for sid, sha in tips.items()
+            if sha != approved.get(sid) and (sid in approved or st.last_applied_at)
+        }
+        changes = [
+            f"source {sid} moved {approved.get(sid, 'new')[:12]} -> {sha[:12]}"
+            for sid, sha in sorted(moved.items())
+        ]
+        if st.source_of_record == "git" and commit != st.resolved_commit:
+            changes.append(f"catalog moved {str(st.resolved_commit)[:12]} -> {commit[:12]}")
+        if changes:
+            summary = "; ".join(changes)
+            typer.echo(f"org '{st.org_id}': {summary}; review it, then run `aec org apply --org {st.org_id}`")
             _set_pending(
                 paths, st, {"kind": "review", "commit": commit, "summary": summary, "sources": moved}
             )
             return "pending review", False
         # Back to the applied content: a stale review or verify failure no longer applies.
         # apply_failed stays: the enrolled config is right but still unapplied.
-        if st.pending and st.pending.get("kind") != "apply_failed":
-            write_state(paths, dataclasses.replace(st, pending=None))
+        # Clear only the marker this refresh read: a newer one (trust_change, a later apply's) stays.
+        update_pending(
+            paths, st.org_id,
+            lambda cur: (bool(cur) and cur == st.pending and cur.get("kind") != "apply_failed", None),
+        )
         return "unchanged", False
 
     try:
@@ -554,7 +623,7 @@ def _refresh_one(paths: OrgPaths, st: OrgState) -> tuple[str, bool]:
     staged = _staged_path(paths, st.org_id)
     staged.parent.mkdir(parents=True, exist_ok=True)
     staged.write_bytes(raw)
-    typer.echo(f"org '{st.org_id}' changed upstream; review it, then run `aec org apply`:")
+    typer.echo(f"org '{st.org_id}' changed upstream; review it, then run `aec org apply --org {st.org_id}`:")
     summary = _review_summary(paths, st.org_id, cfg)
     pending = {"kind": "review", "commit": commit, "summary": summary}
     if tips:
@@ -601,10 +670,20 @@ def refresh_remote_orgs(paths: OrgPaths) -> list[tuple[str, str]]:
     managed + verified changes are applied; everything else lands in
     ``pending`` for a person.
     """
+    try:
+        # One lock across discovery, fetch, promote, apply and the apply_failed marker, so no other
+        # command can enroll, remove or write state between a promotion and its apply result.
+        with org_operation(paths):
+            enrolled_ids = [e.config.org_id for e in discover_enrolled_orgs(paths)]
+            return _refresh_remote_orgs_locked(paths, enrolled_ids)
+    except OrgBusyError:  # another aec process is working on the orgs: it will see the result
+        return [("(all orgs)", "skipped: another aec process is working on the enrolled orgs")]
+
+
+def _refresh_remote_orgs_locked(paths: OrgPaths, enrolled_ids: list[str]) -> list[tuple[str, str]]:
     results: list[tuple[str, str]] = []
     promoted = False
-    for enrolled in discover_enrolled_orgs(paths):
-        org_id = enrolled.config.org_id
+    for org_id in enrolled_ids:
         try:
             st = read_state(paths, org_id)
             if st is None or st.source_of_record not in ("url", "git"):
@@ -618,7 +697,12 @@ def refresh_remote_orgs(paths: OrgPaths) -> list[tuple[str, str]]:
         promoted = promoted or did_promote
     if promoted:
         outcome = apply_org_policy(paths, mode_override="managed")
-        if outcome.skipped_reason in ("source_failed", "install_failed"):
+        if outcome.skipped_reason == "locked":
+            # A key rotation blocked the apply: the promoted config is enrolled but not applied.
+            for i, (org_id, status) in enumerate(results):
+                if status == "updated":
+                    results[i] = (org_id, "skipped: apply blocked by a key rotation; run aec org apply")
+        elif outcome.skipped_reason in ("source_failed", "install_failed"):
             # The new config is enrolled but not applied; keep saying so until an apply succeeds.
             reason = outcome.skipped_reason.replace("_", " ")
             for i, (org_id, status) in enumerate(results):
@@ -632,6 +716,10 @@ def refresh_remote_orgs(paths: OrgPaths) -> list[tuple[str, str]]:
                 st = read_state(paths, org_id)
                 if st is not None and (st.pending or {}).get("kind") == "apply_failed":
                     results[i] = (org_id, f"apply_failed: {st.pending.get('reason')}")
+        applied = {org_id for org_id, status in results if status == "updated"}
+        if applied and outcome.skipped_reason is None:
+            # The policy is machine-wide, so every listed checkout now has it.
+            record_checkouts(paths, applied, None, "all")
     return results
 
 
@@ -651,7 +739,7 @@ def pending_fix(st: OrgState) -> str:
     if kind == "review":
         return (
             f"org '{st.org_id}' has an unreviewed change ({st.pending.get('summary')}): "
-            f"run `aec org apply`, or `aec org apply --decline {_bare_commit(st.pending.get('commit'))[:12]}`"
+            f"run `aec org apply --org {st.org_id}`, or `aec org apply --decline {_bare_commit(st.pending.get('commit'))[:12]}`"
         )
     if kind == "trust_change":
         return (
@@ -719,8 +807,28 @@ def _print_status_for(paths: OrgPaths, enrolled) -> None:
             typer.echo(f"  key_rotation: PENDING ({rs.days_remaining} days remaining) — {rs.message}")
         elif rs.state == "locked":
             typer.echo(f"  key_rotation: LOCKED — {rs.message}")
+        _print_checkouts(paths, state)
     else:
         typer.echo("  state: (no state file)")
+
+
+def _print_checkouts(paths: OrgPaths, st: OrgState) -> None:
+    if st.delivery == "managed":
+        typer.echo("  delivery: managed")
+        return
+    current = checkouts.repo_root(Path.cwd())
+    try:
+        surveyed = checkouts.survey(paths, st, current)
+    except OrgConfigError as exc:
+        typer.echo(f"  repos: {exc}")
+        return
+    labels = {
+        "stale": "behind", "no-record": "no recorded check", "missing": "missing, skipped",
+        "unreadable": "unreadable marker",
+    }
+    for root, state in surveyed:
+        if state in labels:
+            typer.echo(f"  repo {labels[state]}: {root}")
 
 
 @app.command("status")
@@ -745,6 +853,194 @@ def status_cmd(
 
     for enrolled in orgs:
         _print_status_for(paths, enrolled)
+
+
+def _one_line(text: object) -> str:
+    # backslashreplace: a lone surrogate in recorded text must not make the echo itself fail.
+    return " ".join(str(text).split()).encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _repo_is_tracked(repo: Path, find_tracked_repo) -> bool:
+    """True when ``repo`` exists and its own checkout is tracked: an untracked git
+    checkout nested inside a tracked one does not inherit the parent's tracking."""
+    path = repo.resolve()
+    if not path.is_dir():
+        return False
+    root = find_tracked_repo(path)
+    if root is None:
+        return False
+    d = path
+    while d != root:  # root is path or one of its parents
+        if (d / ".git").exists():
+            return False
+        d = d.parent
+    return True
+
+
+def _org_check_failures(paths: OrgPaths, repo: Optional[Path]) -> tuple[list[str], list[str]]:
+    """Return (pass lines, failure reasons) for ``aec org check``. Writes no org state.
+
+    Holds the org operation locks while it reads, so it never mixes the files of two
+    versions; if an apply or refresh is running it FAILs (fail-safe) instead of guessing."""
+    try:
+        with org_operation_shared(paths):
+            return _org_check_failures_locked(paths, repo)
+    except OrgBusyError as exc:
+        return [], [f"{_one_line(exc)}: rerun `aec org check` once it finishes"]
+    except OSError as exc:  # the lock file cannot be created (read-only org directory): FAIL, not a traceback
+        return [], [f"cannot take the org lock ({type(exc).__name__}: {_one_line(exc)})"]
+
+
+def _org_check_failures_locked(paths: OrgPaths, repo: Optional[Path]) -> tuple[list[str], list[str]]:
+    from ..lib.org_config.state import read_state_readonly
+    from ..lib.scope import find_tracked_repo
+
+    passed: list[str] = []
+    failed: list[str] = []
+    try:
+        orgs = discover_enrolled_orgs(paths)
+    except Exception as exc:  # noqa: BLE001 - a check reports any unreadable enrollment as a FAIL line, never a traceback
+        orgs = []
+        failed.append(f"enrolled org config unreadable ({type(exc).__name__}: {_one_line(exc)}): run `aec org list`")
+    else:
+        if not orgs:
+            failed.append("no org enrolled: run `aec org enroll <source>`")
+    for enrolled in orgs:
+        org_id = enrolled.config.org_id
+        try:
+            state = read_state_readonly(paths, org_id)
+        except OrgConfigError as exc:
+            failed.append(
+                f"org '{org_id}' state unreadable ({_one_line(exc)}): restore or delete "
+                f"{paths.state_for(org_id)}, then run `aec org enroll --replace {org_id} <source>`"
+            )
+            continue
+        try:
+            rec = state.key_rotation_pending if state is not None else None
+            if rec is not None and not (isinstance(rec, dict) and rec.get("detected_at")):
+                raise ValueError("key_rotation_pending is not a record with detected_at")
+            locked = state is not None and rotation_status(
+                pending=state.key_rotation_pending, now=_now_iso_utc(), org_id=org_id
+            ).state == "locked"
+        except Exception as exc:  # noqa: BLE001 - a malformed rotation record is a FAIL line, never a traceback
+            failed.append(
+                f"org '{org_id}' key rotation record unreadable ({type(exc).__name__}: {_one_line(exc)}): "
+                f"run `aec org enroll --replace {org_id} <source>`"
+            )
+            continue
+        if locked and not (state.pending and state.pending.get("kind") == "trust_change"):
+            # apply refuses while locked, so this outranks a pending item whose fix is `aec org apply`;
+            # a trust_change is recovered by enroll --replace, which trust-rotate itself points to
+            failed.append(f"org '{org_id}' is locked by an unacknowledged signing-key change: run `aec org trust-rotate {org_id}`")
+        elif state is not None and state.pending:
+            failed.append(_one_line(pending_fix(state)))
+        elif state is None or not state.last_applied_at:
+            failed.append(f"org '{org_id}' never applied: run `aec org apply`")
+        elif state.last_applied_config_hash != enrolled.content_hash:
+            failed.append(f"org '{org_id}' config_version {enrolled.config.config_version} is enrolled but not applied: run `aec org apply`")
+        else:
+            passed.append(
+                f"org={org_id} config_version={enrolled.config.config_version} "
+                f"applied={state.last_applied_at}"
+            )
+    if repo is not None:
+        try:
+            tracked = _repo_is_tracked(repo, find_tracked_repo)
+        except Exception as exc:  # noqa: BLE001 - a corrupt tracked-repos registry is a FAIL line, never a traceback
+            failed.append(f"tracked-repos registry unreadable ({type(exc).__name__}: {_one_line(exc)}): run `aec doctor`")
+        else:
+            if not tracked:
+                failed.append(f"repo {repo.resolve()} is not tracked by aec: run `aec setup` in it")
+    return passed, failed
+
+
+@app.command("check")
+def check_cmd(
+    repo: Annotated[
+        Optional[Path],
+        typer.Option("--repo", help="Also require this repo to be tracked by aec"),
+    ] = None,
+    stale: bool = typer.Option(False, "--stale", help="Also list repos behind their org; exit 14 if any"),
+    discover: bool = typer.Option(False, "--discover", help="Also list repos with no aec record"),
+    root: Optional[list[Path]] = typer.Option(
+        None, "--root", help="Folder of repos for --discover (repeatable; default: this repo's parent)"
+    ),
+    session_start: bool = typer.Option(False, "--session-start", help="One line per org this repo is behind"),
+):
+    """Read-only: print one PASS line per org, or FAIL lines and exit non-zero."""
+    paths = _paths()
+    if session_start:
+        _session_start_lines(paths)
+        return
+    passed, failed = _org_check_failures(paths, repo)
+    current = checkouts.repo_root(repo or Path.cwd())
+    notes: list[str] = []
+    behind = False
+    if stale:
+        for st in _readable_states(paths):
+            try:
+                for path, state in checkouts.survey(paths, st, current):
+                    if state == "stale":
+                        behind = True
+                        notes.append(f"STALE org={st.org_id} repo={path}")
+                    elif state == "unreadable":
+                        failed.append(f"org={st.org_id} repo={path} unreadable {checkouts.MARKER}")
+                    elif state in ("no-record", "missing"):
+                        why = "no recorded check" if state == "no-record" else "recorded repo missing, skipped"
+                        notes.append(f"NOTE org={st.org_id} repo={path} {why}")
+            except OrgConfigError as exc:
+                failed.append(str(exc))
+    if failed:
+        for reason in failed:
+            typer.echo(f"aec-org-check: FAIL {_one_line(reason)}")
+    else:
+        where = f" repo={repo.resolve()} tracked=yes" if repo is not None else ""
+        for line in passed:
+            typer.echo(_one_line(f"aec-org-check: PASS {line}{where}"))
+    if discover:
+        roots = root or ([current.parent] if current is not None else [])
+        found, problems = checkouts.candidates(roots)
+        if not roots:
+            problems = ["not in a git repository: name a folder with --root"]
+        notes += [f"CANDIDATE repo={path} org membership unknown" for path in found]
+        notes += [f"NOTE {problem}" for problem in problems]
+    for note in notes:
+        typer.echo(_one_line(f"aec-org-check: {note}"))
+    if failed or behind:
+        raise typer.Exit(code=EXIT_PENDING)
+
+
+def _readable_states(paths: OrgPaths) -> list[OrgState]:
+    from ..lib.org_config.state import read_state_readonly
+
+    states = []
+    try:
+        enrolled_orgs = discover_enrolled_orgs(paths)
+    except Exception as exc:  # noqa: BLE001 - reported, never a traceback in a check
+        typer.echo(f"aec-org-check: NOTE org configs unreadable ({_one_line(exc)})", err=True)
+        return []
+    for enrolled in enrolled_orgs:
+        org_id = enrolled.config.org_id
+        try:
+            states.append(read_state_readonly(paths, org_id))
+        except Exception as exc:  # noqa: BLE001 - one bad state file must not hide the others
+            typer.echo(f"aec-org-check: NOTE org '{org_id}' state unreadable ({_one_line(exc)})", err=True)
+    return [st for st in states if st is not None]
+
+
+def _session_start_lines(paths: OrgPaths) -> None:
+    """Local files only, and always exit 0: a session start is never blocked."""
+    current = checkouts.repo_root(Path.cwd())
+    if current is None:
+        return
+    for st in _readable_states(paths):
+        if st.delivery == "managed":
+            continue
+        try:
+            if checkouts.status(current, st) == "stale":
+                typer.echo(f"org {st.org_id} is behind here; run aec org apply --org {st.org_id}")
+        except OrgConfigError as exc:
+            typer.echo(f"aec org check: {_one_line(exc)}", err=True)
 
 
 @app.command("show")
@@ -798,7 +1094,6 @@ def remove_cmd(
     paths = _paths()
     cfg_path = paths.config_for(org_id)
     state_path = paths.state_for(org_id)
-    lock_path = paths.state_lock_for(org_id)
 
     if not cfg_path.exists() and not state_path.exists():
         typer.echo(f"error: org '{org_id}' is not enrolled", err=True)
@@ -810,15 +1105,23 @@ def remove_cmd(
             typer.echo("aborted")
             raise typer.Exit(code=1)
 
-    # Revoke first: if it fails the org stays enrolled, so `aec org remove` can be retried.
-    revoke_approved_prompts(paths, org_id)
-    for p in (cfg_path, state_path, lock_path):
-        try:
-            if p.exists():
-                p.unlink()
-        except OSError as exc:
-            typer.echo(f"warning: could not remove {p}: {exc}", err=True)
-    shutil.rmtree(paths.org_dir_for(org_id), ignore_errors=True)  # git clone + staged review
+    try:
+        # Same operation lock as apply, refresh and trust-rotate, so a rotation cannot recreate
+        # the state of an org that is being removed. Lock files stay: other processes may hold them.
+        with org_operation(paths):
+            # Revoke first: if it fails the org stays enrolled, so `aec org remove` can be retried.
+            revoke_approved_prompts(paths, org_id)
+            _forget_markers(paths, org_id)
+            for p in (cfg_path, state_path):
+                try:
+                    if p.exists():
+                        p.unlink()
+                except OSError as exc:
+                    typer.echo(f"warning: could not remove {p}: {exc}", err=True)
+            shutil.rmtree(paths.org_dir_for(org_id), ignore_errors=True)  # git clone + staged review
+    except OrgBusyError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=EXIT_VALIDATION)
 
     typer.echo(f"removed org '{org_id}'")
 
@@ -831,6 +1134,16 @@ def trust_rotate_cmd(
 ):
     """Acknowledge a rotated public key for a signed org (pinned_key or dns_anchor)."""
     paths = _paths()
+    try:
+        # Held from the first state read to the write, including the confirmation prompt.
+        with org_operation(paths):
+            _trust_rotate_locked(paths, org_id, signature, yes)
+    except OrgBusyError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+
+def _trust_rotate_locked(paths: OrgPaths, org_id: str, signature: Optional[str], yes: bool) -> None:
     cfg_path = paths.config_for(org_id)
     if not cfg_path.exists():
         typer.echo(f"error: org '{org_id}' is not enrolled", err=True)
@@ -1022,23 +1335,61 @@ def apply_cmd(
     allow_unsigned: bool = typer.Option(False, "--allow-unsigned", help="Allow an unsigned --enroll source"),
     managed: bool = typer.Option(False, "--managed", help="Force silent (managed) apply"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show the plan without applying"),
-    yes: bool = typer.Option(False, "--yes", "-y", help="Apply without confirmation (guided mode)"),
+    yes: bool = typer.Option(
+        False, "--yes", "-y",
+        help="Apply without confirmation (guided mode). Does not answer the repo scope question: "
+        "use --repo-only or --all-repos",
+    ),
     decline: Optional[str] = typer.Option(
         None, "--decline", metavar="COMMIT",
         help="Discard a pending upstream change (commit prefix, 7+ chars) instead of applying it",
     ),
+    repo_only: bool = typer.Option(False, "--repo-only", help="Record the update for this repo only"),
+    all_repos: bool = typer.Option(
+        False, "--all-repos", help="Record the update for every repo this org was applied to on this machine"
+    ),
+    org: Optional[list[str]] = typer.Option(
+        None, "--org", help="Limit approval and repo records to this org (repeatable)"
+    ),
+    repo: Optional[Path] = typer.Option(None, "--repo", help="Apply to this repo instead of the current one"),
 ):
     """Apply enrolled org policy to this environment (preferences, prompts, items).
 
     A change ``aec update`` staged for review is part of what this applies;
-    ``--decline <commit>`` discards it instead.
+    ``--decline <commit>`` discards it instead. Without a terminal (or with
+    ``--non-interactive``) a staged change is approved only for orgs named with
+    ``--org``; if one is left unapproved and no org was named, nothing is applied
+    and the exit code is 14.
     """
     paths = _paths()
+    if repo_only and all_repos:
+        typer.echo("error: --repo-only and --all-repos are opposites", err=True)
+        raise typer.Exit(code=EXIT_VALIDATION)
+    current = checkouts.repo_root(repo or Path.cwd())
+    if repo is not None and current is None:
+        typer.echo(f"error: {repo} is not in a git repository", err=True)
+        raise typer.Exit(code=EXIT_VALIDATION)
+    scope = "this" if repo_only else "all" if all_repos else None
+    # One operation lock for the whole command (enroll, promotion, apply, decline), so a refresh from
+    # `aec update`, a removal or a second apply cannot interleave with it.
+    try:
+        with org_operation(paths):
+            if decline is None and enroll:
+                perform_enroll(
+                    enroll, allow_unsigned=allow_unsigned, yes=yes, named_orgs=frozenset(org or ())
+                )
+            # After --enroll, so the org it just added can be named.
+            _require_enrolled(paths, org or ())
+            _apply_cmd_locked(paths, decline, managed, dry_run, yes, set(org or ()), current, scope)
+    except OrgBusyError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(code=EXIT_VALIDATION) from exc
+
+
+def _apply_cmd_locked(paths: OrgPaths, decline, managed, dry_run, yes, only, current, scope) -> None:
     if decline is not None:
         _decline_review(paths, decline)
         return
-    if enroll:
-        perform_enroll(enroll, allow_unsigned=allow_unsigned, yes=yes)
 
     # Promote staged reviews first so the propagation gate sees them as the
     # enrolled content; roll back unless apply_org_policy reached its commit point
@@ -1056,7 +1407,10 @@ def apply_cmd(
             _staged_path(paths, org_id).unlink(missing_ok=True)
 
     try:
-        _promote_staged_reviews(paths, backups)
+        if _promote_staged_reviews(paths, backups, only, dry_run):
+            # A script must not read "left untouched" as success, so nothing is applied or stamped.
+            typer.echo("Nothing was applied: name each pending org with --org, or run this at a terminal.")
+            raise typer.Exit(code=EXIT_PENDING)
         outcome = apply_org_policy(
             paths,
             mode_override="managed" if managed else None,
@@ -1070,7 +1424,83 @@ def apply_cmd(
     finally:
         for snapshot in backups.values():  # empty once committed
             snapshot.restore()
+    recorded = outcome.skipped_reason is not None or record_checkouts(paths, only, current, scope)
     exit_for_outcome(outcome)
+    if not recorded:
+        raise typer.Exit(code=EXIT_VALIDATION)
+
+
+def _attended() -> bool:
+    from ..lib.prompts import is_non_interactive
+
+    return sys.stdin.isatty() and not is_non_interactive()
+
+
+def _ask_scope(org_id: str, behind: int) -> str:
+    from ..lib.prompt_catalog.lifecycle_area import ORG_APPLY_SCOPE
+    from ..lib.prompts import prompt
+
+    return prompt(
+        ORG_APPLY_SCOPE,
+        f"org '{org_id}' ({behind} other repo(s) behind): Just this repo or all repos "
+        "this aec org is installed to? [THIS/all]: ",
+        type="enum",
+        default="this",
+        choices=["this", "all"],
+    ).strip()
+
+
+def record_checkouts(paths: OrgPaths, only: set, current: Optional[Path], scope: Optional[str]) -> bool:
+    """Mark the checkouts that now have each applied org's revision. False if any failed."""
+    ok, wrote = True, False
+    for enrolled in discover_enrolled_orgs(paths):
+        org_id = enrolled.config.org_id
+        if only and org_id not in only:
+            continue
+        st = read_state(paths, org_id)
+        if st is None or st.delivery == "managed":
+            continue
+        if st.pending or st.last_applied_config_hash != st.config_hash:
+            typer.echo(f"org '{org_id}' not recorded for any repo: it is not fully applied")
+            continue
+        try:
+            behind = []
+            for root, state in checkouts.survey(paths, st, current):
+                if state == "missing":
+                    typer.echo(f"org '{org_id}': recorded repo {root} is gone; dropped")
+                    checkouts.drop(paths, org_id, root)
+                elif root != current and state != "current":
+                    behind.append(root)
+            chosen = scope
+            if behind and chosen is None and _attended():
+                chosen = _ask_scope(org_id, len(behind))
+            targets = [current] if current is not None else []
+            if chosen == "all":
+                targets += behind
+                if current is not None and not checkouts.recorded(paths, org_id):
+                    typer.echo(f"org '{org_id}': no list of other repos on this machine; current repo only")
+            elif behind:
+                typer.echo(
+                    f"org '{org_id}': this repo only; {len(behind)} other repo(s) still behind (use --all-repos)"
+                )
+        except OrgConfigError as exc:
+            typer.echo(f"error: org '{org_id}': {exc}", err=True)
+            ok = False
+            continue
+        for root in targets:
+            try:
+                checkouts.record(paths, root, st, _now_iso_utc())
+                wrote = True
+                typer.echo(f"org '{org_id}': recorded as applied in {root}")
+            except (OSError, OrgConfigError) as exc:
+                typer.echo(f"error: org '{org_id}': could not record {root}: {exc}", err=True)
+                ok = False
+    if wrote:
+        try:
+            checkouts.install_session_check(paths)
+        except (OSError, ValueError) as exc:  # the apply stands; only the reminder is missing
+            typer.echo(f"warning: could not install the session-start check: {exc}", err=True)
+    return ok
 
 
 def exit_for_outcome(outcome) -> None:
@@ -1083,25 +1513,44 @@ def exit_for_outcome(outcome) -> None:
         raise typer.Exit(code=EXIT_VALIDATION)
 
 
-def _promote_staged_reviews(paths: OrgPaths, backups: dict) -> None:
+def _promote_staged_reviews(paths: OrgPaths, backups: dict, only: set, dry_run: bool) -> bool:
     """Promote every staged review, recording ``{org_id: StateSnapshot}`` in
-    ``backups`` before each one so a failure part-way can still roll back."""
+    ``backups`` before each one so a failure part-way can still roll back.
+
+    True if an unattended run naming no org left a review unapproved. A dry run
+    previews every review, since its changes are always rolled back."""
+    unapproved = False
     for st in pending_orgs(paths):
         staged = _staged_path(paths, st.org_id)
         sources = st.pending.get("sources") or {}
-        if st.pending.get("kind") != "review" or not (staged.exists() or sources):
+        commit = st.pending.get("commit")
+        catalog_moved = st.source_of_record == "git" and commit not in (None, st.resolved_commit)
+        if st.pending.get("kind") != "review" or not (staged.exists() or sources or catalog_moved):
+            continue
+        if st.org_id not in only and (only or not (dry_run or _attended())):
+            unapproved = unapproved or not only
+            typer.echo(
+                f"org '{st.org_id}' has a pending change, left untouched: "
+                f"run `aec org apply --org {st.org_id}` to approve it"
+            )
             continue
         backups[st.org_id] = StateSnapshot(paths, [st.org_id], config=True)
         if sources:
             # The reviewed source commits become the approved ones the apply checks out.
-            st = dataclasses.replace(st, source_commits={**(st.source_commits or {}), **sources})
+            # Approved but not yet checked out: not applied until apply stamps it again.
+            st = dataclasses.replace(
+                st, source_commits={**(st.source_commits or {}), **sources}, last_applied_config_hash=None,
+            )
         if not staged.exists():
+            if catalog_moved:
+                st = dataclasses.replace(st, resolved_commit=commit, last_applied_config_hash=None)
             write_state(paths, dataclasses.replace(st, pending=None))
             continue
         raw = staged.read_bytes()
         frontmatter, body = parse_org_config_text(raw.decode("utf-8"))
         cfg = validate_org_config(frontmatter, body)
-        _promote(paths, st, raw, cfg, st.pending.get("commit"), _now_iso_utc())
+        _promote(paths, st, raw, cfg, commit, _now_iso_utc())
+    return unapproved
 
 
 def _bare_commit(commit) -> str:

@@ -103,8 +103,10 @@ def _merge_scalar(
     return True, by_org[org]
 
 
-def effective_policy(paths: OrgPaths) -> EffectivePolicy:
-    orgs = discover_enrolled_orgs(paths)
+def effective_policy(paths: OrgPaths, orgs: Optional[list] = None) -> EffectivePolicy:
+    """``orgs`` is an enrollment snapshot to plan from; None reads the enrolled orgs now."""
+    if orgs is None:
+        orgs = discover_enrolled_orgs(paths)
     if not orgs:
         return EffectivePolicy({}, {}, {}, {}, [], None, ())
 

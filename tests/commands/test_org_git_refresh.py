@@ -6,6 +6,7 @@ for how the https URL is rewritten to it in a test-only git config) and a real
 """
 import base64
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ import typer
 from typer.testing import CliRunner
 
 import aec.commands.org as org_cmd
+from aec.lib.tracked_repos import add_tracked_repo
 from aec.cli import app
 from aec.lib.org_config.paths import OrgPaths
 from aec.lib.org_config.state import read_state, write_state
@@ -68,6 +70,11 @@ try:
 except ImportError:  # signed-mode tests need the crypto extra
     nacl_signing = None
 needs_nacl = pytest.mark.skipif(nacl_signing is None, reason="PyNaCl not installed")
+
+
+@pytest.fixture(autouse=True)
+def _outside_this_repo(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # apply records a marker in the current repo
 
 
 @pytest.fixture
@@ -199,13 +206,23 @@ def test_refresh_follows_force_push(remote, paths):
 
 def test_back_to_applied_content_clears_review(remote, paths):
     _enroll_unsigned(remote)
+    applied = _git("rev-parse", "HEAD", cwd=remote)
     _push_unsigned(remote, "2.0.0")
     org_cmd.refresh_remote_orgs(paths)
-    _push_unsigned(remote, "1.0.0")
+    _git("push", "-q", "--force", "origin", f"{applied}:main", cwd=remote)
 
     assert org_cmd.refresh_remote_orgs(paths) == [("my-org", "unchanged")]
     assert read_state(paths, "my-org").pending is None
     assert not (paths.org_dir_for("my-org") / "staged.yaml").exists()
+
+
+def test_catalog_commit_with_unchanged_yaml_stages_a_review(remote, paths):
+    _enroll_unsigned(remote)
+    moved = commit_file(remote, "README.md", "catalog only")
+
+    assert org_cmd.refresh_remote_orgs(paths) == [("my-org", "pending review")]
+    pending = read_state(paths, "my-org").pending
+    assert pending["commit"] == moved and "catalog moved" in pending["summary"]
 
 
 def test_update_reports_pending_and_doctor_fails(remote, paths, home):
@@ -267,7 +284,12 @@ def _stage_review(remote, paths):
 def test_apply_promotes_staged_review(remote, paths, home):
     commit = _stage_review(remote, paths)
 
-    result = runner.invoke(app, ["org", "apply", "--yes"], env={"HOME": str(home)})
+    unnamed = runner.invoke(app, ["org", "apply", "--yes"], env={"HOME": str(home)})
+    assert unnamed.exit_code == org_cmd.EXIT_PENDING, unnamed.output
+    assert "aec org apply --org my-org" in unnamed.output
+    assert read_state(paths, "my-org").pending["kind"] == "review"
+
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "my-org"], env={"HOME": str(home)})
 
     assert result.exit_code == 0, result.output
     st = read_state(paths, "my-org")
@@ -282,7 +304,7 @@ def test_apply_not_done_restores_and_keeps_staged(remote, paths, home, args, std
     before_yaml = paths.config_for("my-org").read_bytes()
     before_state = read_state(paths, "my-org")
 
-    result = runner.invoke(app, ["org", "apply", *args], env={"HOME": str(home)}, input=stdin)
+    result = runner.invoke(app, ["org", "apply", "--org", "my-org", *args], env={"HOME": str(home)}, input=stdin)
 
     assert result.exit_code == 0, result.output
     assert paths.config_for("my-org").read_bytes() == before_yaml
@@ -296,9 +318,10 @@ def test_apply_interrupted_restores_and_keeps_staged(remote, paths, home):
     before_yaml = paths.config_for("my-org").read_bytes()
     before_state = read_state(paths, "my-org")
 
-    result = runner.invoke(app, ["org", "apply"], env={"HOME": str(home)}, input="")
+    result = runner.invoke(app, ["org", "apply", "--org", "my-org"], env={"HOME": str(home)}, input="")
 
     assert result.exit_code != 0
+    assert "left untouched" not in result.output
     assert paths.config_for("my-org").read_bytes() == before_yaml
     assert read_state(paths, "my-org") == before_state
     assert (paths.org_dir_for("my-org") / "staged.yaml").exists()
@@ -422,6 +445,25 @@ def test_signed_managed_change_is_applied(remote, paths):
 
 
 @needs_nacl
+def test_signed_managed_auto_apply_records_the_checkouts(remote, paths, tmp_path):
+    key = nacl_signing.SigningKey.generate()
+    _enroll_signed(remote, key, MANAGED)
+    repo = tmp_path / "my-project"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    apply = runner.invoke(app, ["org", "apply", "--yes", "--org", "my-org", "--repo", str(repo)])
+    assert apply.exit_code == 0, apply.output
+    (repo / ".aec.json").write_text("{}", encoding="utf-8")  # check also wants a tracked repo
+    add_tracked_repo(repo.resolve(), "0")
+    _push_signed(remote, key, "2.0.0", MANAGED)
+
+    assert org_cmd.refresh_remote_orgs(paths) == [("my-org", "updated")]
+
+    check = runner.invoke(app, ["org", "check", "--stale", "--repo", str(repo)])
+    assert check.exit_code == 0, check.output
+    assert "STALE" not in check.output
+
+
+@needs_nacl
 @pytest.mark.parametrize("install", [GUIDED, ""])
 def test_signed_guided_or_unset_change_is_pending_review(remote, paths, install):
     key = nacl_signing.SigningKey.generate()
@@ -462,6 +504,24 @@ def test_unknown_state_key_is_ignored(remote, paths):
     data = json.loads(p.read_text(encoding="utf-8"))
     p.write_text(json.dumps({**data, "from_a_newer_aec": 1}), encoding="utf-8")
     assert read_state(paths, "my-org").org_id == "my-org"
+
+
+def test_unserved_pin_after_update_is_refused_then_named_apply_fails(remote, paths):
+    _enroll_unsigned(remote)
+    unserved = (
+        f'custom:\n    - id: "team-rules"\n      url: "{REMOTE_URL}"\n'
+        f'      commit: "{"0" * 40}"\n      contributes: ["rules"]'
+    )
+    commit_file(remote, "org/my-org.yaml", UNSIGNED.format(version="2.0.0").replace("custom: []", unserved))
+    assert org_cmd.refresh_remote_orgs(paths) == [("my-org", "pending review")]
+
+    unnamed = runner.invoke(app, ["org", "apply", "--yes"])
+    named = runner.invoke(app, ["org", "apply", "--yes", "--org", "my-org"])
+
+    assert unnamed.exit_code == org_cmd.EXIT_PENDING, unnamed.output
+    assert named.exit_code == org_cmd.EXIT_VALIDATION, named.output
+    assert "Nothing was applied" in named.output
+    assert read_state(paths, "my-org").pending["kind"] == "review"
 
 
 @needs_nacl

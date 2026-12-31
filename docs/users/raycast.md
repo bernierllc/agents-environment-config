@@ -46,6 +46,38 @@ Anonymous volumes are pruned, including those of containers the cleanup just rem
 
 From the terminal, the `cleanup` shell function runs the script as a subprocess, so the shell stays open when it finishes.
 
+### Stopping idle containers
+
+`scripts/stop-idle-containers.py` stops local Docker containers nobody has used for `STOP_IDLE_HOURS` (default 2, at least 1). "Used" means an established TCP connection to one of the container's published host ports, from any client: a dev server's database pool, a test run, Studio open in a browser, a client on the LAN. CPU and network counters are not used, because a Supabase stack's services poll each other all day.
+
+The check is sample-based: each run looks at the connections open at that moment (`lsof`) and resets a group's clock when it sees one. Use that starts and ends entirely between two runs is not seen, so run it every 10 minutes. Dev servers and test runs hold their connections open, so a 10-minute sample catches real sessions.
+
+Containers are judged and stopped as groups:
+
+| Group | Stopped with | Brought back with |
+|-------|--------------|-------------------|
+| Supabase CLI stack (`com.supabase.cli.project` label) | `supabase stop --project-id <id>` (keeps the data volumes) | `supabase start` in the project |
+| Compose project (`com.docker.compose.project` label) | `docker compose -p <project> stop` (Compose finds the containers by label; no compose file needed) | `docker compose up -d` in the project |
+| Any other container | `docker stop <name>` | the original `docker run` |
+
+Use the "brought back with" commands rather than `docker start`: `cleanup-hung-processes.sh` prunes stopped containers, so a stopped container may be gone by the next morning. Named volumes survive the prune.
+
+It never touches:
+
+- groups with no published TCP ports (no way to tell they are idle);
+- groups that publish a UDP port (`lsof` cannot show UDP use);
+- groups with an `--rm` container (stopping deletes it);
+- Compose projects and plain containers that mount an anonymous volume (the prune of stopped containers would take the volume's data with it). Supabase stacks use named volumes for their data and are still stopped;
+- anything when the Docker CLI points at a non-local endpoint. Every call is pinned to the local unix socket it resolved.
+
+Right before each stop the group is inspected and its connections sampled again: a group that was restarted or came into use during the run is kept, with a fresh clock. A client that connects in the seconds between that check and the stop is not seen. Idle time is keyed by the group, its container ids and their start times (`StartedAt`): a project that is recreated, restarted, or gains or loses a container starts a fresh clock. A run holds a lock beside the state file, and a run that starts while another is going does nothing and exits 0 (a long stop can outlast the 10-minute interval). The lock uses `fcntl`, so the script runs on macOS and Linux.
+
+Known limit: use that never opens a connection to a published TCP port, such as `docker exec` into a container or work running entirely inside it, looks idle. Keep such a container off the idle check by giving it no published ports, or stop the job while you work that way.
+
+Idle time is tracked across runs in `STOP_IDLE_STATE` (default `~/.local/state/aec/stop-idle-containers.json`), keyed by the group, its container ids and their start times: a group seen for the first time, or recreated under the same name, starts its clock then.
+
+It only reports what it would stop unless `STOP_IDLE_CONTAINERS=1` is set. Schedule it every 10 minutes (launchd `StartInterval 600` or cron `*/10`) with a `PATH` that includes `docker`, `lsof` and, for Supabase stacks, `supabase`; without the Supabase CLI those stacks are skipped. Exit code 0 means fine (including Docker not running); 1 means a stop failed, `STOP_IDLE_HOURS` is invalid, the Docker endpoint could not be resolved, Docker is up but did not answer `docker ps`, the container list, connections or state file could not be read (nothing is stopped), or a group could not be re-checked before its stop (that group is kept; groups stopped earlier in the run stay stopped). 130 means the run was interrupted; the clocks it had already updated are saved.
+
 ### Disk reclaim
 
 Beyond processes and Docker, the macOS/Linux script frees disk that builds up silently:
@@ -61,3 +93,16 @@ Beyond processes and Docker, the macOS/Linux script frees disk that builds up si
 Below `LOW_DISK_GB` free (default 30) it uses 2-hour / 1-day thresholds and posts a notification (macOS). Set `LOW_DISK_CLEANUP=1` to also run `cleanup-hung-processes.sh` at that point; it is opt-in because that script kills hung processes and prunes Docker, including anonymous volumes.
 
 It runs on macOS and Linux. Without `gh` it removes nothing and only strips idle `node_modules`; without `lsof` (or `/proc` on Linux) it cannot tell which worktrees are in use and leaves them all alone. `DRY_RUN=1` prints what it would do. It is idempotent, so schedule it hourly (launchd `StartInterval 3600` or cron).
+
+### Memory and disk watch (macOS)
+
+`scripts/resource-watch.py` is meant to run hourly from a LaunchAgent (`StartInterval 3600`) and logs to `~/Library/Logs/resource-watch/`, or `RESOURCE_WATCH_DIR` when set (`samples.jsonl` and `events.jsonl` keep 7 days; `run.log` is the launchd output). Each run it:
+
+- samples the memory footprint of every process (top's `MEM`, which counts compressed pages; `ps` RSS misses a leaker once it is compressed), swap, memory-pressure free % and disk free % (disk is a trend only; `cleanup-hung-processes.sh` owns low-disk alerts);
+- restarts any of your own launchd services (the comma-separated label prefixes in `RESOURCE_WATCH_RESTART_PREFIXES`, such as `com.example`, matched on whole label segments so `com.example` never matches `com.exampleevil`; unset means it restarts nothing) whose process tree uses `RESOURCE_WATCH_RESTART_CEILING_MB` (default 2048) or more, with `launchctl kickstart -k`;
+- under memory pressure (swap 80%+ used or under 20% free), posts a notification naming the biggest processes, the Docker VM included. It never kills or stops anything else;
+- when the same event (a restart of one service, or memory pressure) happens 3 times in 7 days, reports it with the evidence so someone fixes the root cause instead of the watch repeating the cleanup, once per event key per 7 days (restarts are keyed per service). The report goes on stdin to `RESOURCE_WATCH_ESCALATE_CMD` (run with bash, event key in `$RESOURCE_WATCH_KEY`; for example a script that files an issue), or, unset, to a notification and `recurring.log`. `recurring.log` rotates to a single `recurring.log.1` past 1 MB (the older backup is overwritten), and a report already in either file is never appended twice in its 7 days.
+
+A run holds `.lock` in the log dir and touches it when it starts, so a run that starts while another is going skips with exit 0, or exits 1 when the holder started over 3 hours ago, so a wedged run shows up as a failing job. Known limit: touching `.lock` (or dating it in the future) hides a wedged run; recover by stopping the stuck run (`pkill -f resource-watch.py`), not by deleting the lock, which would let two runs work at once. Exit 1 also means an action or notification failed, a report could not be sent to `RESOURCE_WATCH_ESCALATE_CMD` or written to `recurring.log`, the machine could not be sampled, or a setting such as `RESOURCE_WATCH_RESTART_CEILING_MB` is not a whole number above 0. A restart that fails is recorded under the same `restart:<label>` key (marked "kickstart failed"), so a service that keeps needing a restart is escalated whether or not the restarts work.
+
+`RESOURCE_WATCH_DRY_RUN=1` prints what it would do, including an escalation this run would trigger, and writes nothing to disk. A LaunchAgent for it runs `/usr/bin/python3 <your AEC checkout>/scripts/resource-watch.py` with `StartInterval 3600`, a `PATH` that finds whatever your escalation command needs, plus your `RESOURCE_WATCH_*` settings in `EnvironmentVariables`, and both output paths set to `~/Library/Logs/resource-watch/run.log`.

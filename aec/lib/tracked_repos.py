@@ -47,7 +47,7 @@ def _read_json(path: Path) -> dict:
     """Read and validate the JSON file, returning empty store on error."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or "repos" not in data:
+        if not isinstance(data, dict) or not isinstance(data.get("repos"), dict):
             return _empty_store()
         return data
     except (json.JSONDecodeError, OSError):

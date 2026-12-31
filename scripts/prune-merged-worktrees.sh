@@ -16,12 +16,26 @@
 # Works on macOS and Linux. Needs gh to remove worktrees (without it, only node_modules is stripped)
 # and lsof or /proc to see busy worktrees (without either, nothing is touched).
 # Kept and reported: dirty worktrees, unpushed commits, open-PR branches, busy or recent worktrees.
+# Busy = a process whose cwd is inside the tree; the refusal line names it (command and pid). VM daemons
+# (limactl, colima, qemu-system-*, and ssh run against a Lima/Colima instance directory) hold a cwd but run no work, so they are ignored.
 # A second pass deletes local branches that no worktree holds any more on the merged proof (merged PR, tip == merged head,
-# no open PR; never main, master, staging, develop or the default branch).
+# no open PR; never main, master, staging, develop, production or the default branch).
+# The merged proof is also met by a detached or differently named branch whose HEAD is the head of a merged PR (not a
+# promotion PR), once idle for PRUNE_IDLE_HOURS. A branch name the 1000-row merged list misses is asked for by name.
+# A worktree on a branch whose reflog shows no commit of its own (just cut from a merged or pushed tip) is removed for
+# any reason only once it is also PRUNE_IDLE_HOURS old; low disk does not shorten that.
+# Remote pass: origin's backup/<n>-pre-sync* is deleted when PR #<n> is MERGED and its content is proven to be in the
+# PR's base or merged head: its commits are reachable there, or every file version they ever made is in that history
+# (work later deleted or reverted counts) and either its tip tree is a tree there or every path they touched is
+# identical there. A matching patch-id is not proof. Otherwise it is kept and reported.
+# A worktree on main, master, staging, develop, production or the default branch is never removed. A detached worktree
+# whose HEAD reflog names a commit no ref contains is kept.
+# The open-PR list stops at 1000 and is not completed by branch name: past that, an open PR may go unseen.
 # Submodules of a scanned checkout are scanned like any repo (their worktrees live under the submodule, e.g.
 # .claude/skills/.worktrees); an uninitialised or unlistable submodule is reported, not skipped silently.
 # PRUNE_HOLD_FILE=<file>: one entry per line, either the exact real path of a worktree root (absolute) or the name of a
-# local branch; a blank line or a line starting with `#` is skipped, and there is no inline reason. A held worktree or
+# local branch or of an origin
+# backup/<n>-pre-sync* branch; a blank line or a line starting with `#` is skipped, and there is no inline reason. A held worktree or
 # branch is kept and reported `(held: listed in the hold file)`: a hold bypasses worktree removal, branch deletion AND
 # node_modules stripping, also under low-disk pressure. The caller builds the file from whatever knows about live
 # dependents (scheduled tasks, watches); this script does not guess.
@@ -29,7 +43,7 @@
 # So does a file with a NUL byte or a line that is not exactly a supported entry (a relative path, `$VAR`, `~`, a symlink
 # or any other spelling than the real path, a trailing blank or CR, an inline reason, an unknown branch): the message
 # names the line. A worktree whose path contains a newline cannot be written as an entry; hold it by branch name.
-# DRY_RUN=1 only prints. Idempotent; schedule it hourly with launchd or cron.
+# DRY_RUN=1 removes nothing (it may still fetch objects the backup check needs). Idempotent; schedule it hourly with launchd or cron.
 set -uo pipefail
 # No positional arguments: configuration is by environment variable. Anything else must stop before any cleanup runs
 # (a `--help` that fell through used to run a real cleanup).
@@ -63,6 +77,8 @@ ROOT="${ROOT_PHYS%x}"; ROOT="${ROOT%$'\n'}"
 DRY_RUN="${DRY_RUN:-0}"
 PRUNE_IDLE_HOURS="${PRUNE_IDLE_HOURS:-24}"
 STRIP_IDLE_DAYS="${STRIP_IDLE_DAYS:-3}"
+# a branch with no commits of its own keeps this age even when low disk shortens PRUNE_IDLE_HOURS
+FRESH_IDLE_HOURS="$PRUNE_IDLE_HOURS"
 LOW_DISK_GB="${LOW_DISK_GB:-30}"
 LOW_DISK_CLEANUP="${LOW_DISK_CLEANUP:-0}"
 REMOTE_TIMEOUT="${PRUNE_REMOTE_TIMEOUT:-30}"
@@ -125,32 +141,59 @@ submodule_entries() { # <repo>
          if (rest != "") print flag "\t" rest }' <<<"$status"
 }
 
-# Branches of the submodules the scan visits below <repo>: the same walk as scan_submodules (initialised, has a
+# <fn> on every submodule the scan visits below <repo>: the same walk as scan_submodules (initialised, has a
 # checkout, passes is_repo_root, main checkout only), so a hold cannot validate against one the scan rejects.
-known_submodule_branches() { # <repo>
+each_submodule() { # <repo> <fn>
   local repo="$1" flag sm entries
   entries="$(submodule_entries "$repo")" || return 0
   while IFS=$'\t' read -r flag sm; do
     [ -n "$sm" ] && [ "$flag" != "-" ] && [ -e "$repo/$sm/.git" ] || continue
     is_repo_root "$repo/$sm" || continue
     [ "$(git -C "$repo/$sm" rev-parse --git-dir 2>/dev/null)" = "$(git -C "$repo/$sm" rev-parse --git-common-dir 2>/dev/null)" ] || continue
-    git -C "$repo/$sm" for-each-ref --format='%(refname)' refs/heads 2>/dev/null
-    known_submodule_branches "$repo/$sm"
+    "$2" "$repo/$sm"
+    each_submodule "$repo/$sm" "$2"
   done <<<"$entries"
 }
 
-# Local branch names of every repo the scan below will visit (checkouts under ROOT and their submodules). A failing
-# git here lists nothing, so a branch entry then fails validation: the hold is rejected, never ignored.
-known_branches() {
+# <fn> on every repo the scan below will visit (checkouts under ROOT and their submodules).
+each_repo() { # <fn>
   local gitdir repo
   for gitdir in "$ROOT"/*/.git "$ROOT"/*/*/.git; do
     [ -e "$gitdir" ] || continue
     valid_candidate "$gitdir" || continue
     repo="${gitdir%/.git}"
-    git -C "$repo" for-each-ref --format='%(refname)' refs/heads 2>/dev/null
-    known_submodule_branches "$repo"
-  done | sed 's|^refs/heads/||'
+    "$1" "$repo"
+    each_submodule "$repo" "$1"
+  done
 }
+
+# Local branch names of those repos. A failing git here lists nothing, so a branch entry then fails validation: the
+# hold is rejected, never ignored.
+local_heads() { git -C "$1" for-each-ref --format='%(refname)' refs/heads 2>/dev/null; }
+known_branches() { each_repo local_heads | sed 's|^refs/heads/||'; }
+
+# run_bounded SECONDS cmd...: runs cmd in its own process group and kills the group after SECONDS (exit 124);
+# a remote that accepts a connection and never answers would otherwise block every later repo.
+# Same shape as run_with_timeout in cleanup-hung-processes.sh (the two scripts stay standalone). No perl: fails closed.
+run_bounded() {
+  perl -e 'my $s = shift; my $p = fork; die "fork: $!" unless defined $p;
+    if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
+    setpgrp($p, $p);
+    $SIG{ALRM} = sub { kill "-KILL", $p; waitpid $p, 0; exit 124 };
+    alarm $s; waitpid $p, 0; exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);' -- "$@"
+}
+
+remote_git() { # <repo> git-args...: bounded, never prompts
+  local repo="$1"; shift
+  GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git -C "$repo" "$@" </dev/null
+}
+
+# "<sha><TAB>refs/heads/backup/..." for origin's pre-sync backups; empty when there is no origin
+presync_heads() { # <repo>
+  git -C "$1" config --get remote.origin.url >/dev/null 2>&1 || return 0
+  remote_git "$1" ls-remote --heads origin 'refs/heads/backup/*-pre-sync*' 2>/dev/null
+}
+known_backups() { each_repo presync_heads | sed 's|^.*refs/heads/||'; }
 
 # Holds: one entry per line, validated byte for byte on the raw line. A hold that cannot be matched must not read as
 # "not held": the caller meant something to survive, so a hold file that cannot be read, holds a NUL byte (a shell would
@@ -186,6 +229,11 @@ if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
     else
       [ -n "${hold_known+x}" ] || hold_known="$(known_branches)"
       grep -qxF -- "$hold_line" <<<"$hold_known" && hold_ok=1
+      # a pre-sync backup usually exists only on origin
+      if [ "$hold_ok" = 0 ] && [[ "$hold_line" == backup/[0-9]*-pre-sync* ]]; then
+        [ -n "${hold_backups+x}" ] || hold_backups="$(known_backups)"
+        grep -qxF -- "$hold_line" <<<"$hold_backups" && hold_ok=1
+      fi
     fi
     if [ "$hold_ok" = 1 ]; then
       HOLD_ENTRIES="$HOLD_ENTRIES$hold_line"$'\n'
@@ -212,17 +260,6 @@ held_reason() {
 }
 
 
-# run_bounded SECONDS cmd...: runs cmd in its own process group and kills the group after SECONDS (exit 124);
-# a remote that accepts a connection and never answers would otherwise block every later repo.
-# Same shape as run_with_timeout in cleanup-hung-processes.sh (the two scripts stay standalone). No perl: fails closed.
-run_bounded() {
-  perl -e 'my $s = shift; my $p = fork; die "fork: $!" unless defined $p;
-    if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
-    setpgrp($p, $p);
-    $SIG{ALRM} = sub { kill "-KILL", $p; waitpid $p, 0; exit 124 };
-    alarm $s; waitpid $p, 0; exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);' -- "$@"
-}
-
 pr_heads() { # repo state -> "branch sha" lines; on failure prints why and returns 1
   local out
   out="$(cd "$1" && gh pr list --state "$2" --limit 1000 --json headRefName,headRefOid \
@@ -231,20 +268,175 @@ pr_heads() { # repo state -> "branch sha" lines; on failure prints why and retur
   printf '%s\n' "$out"
 }
 
+# merged_head <repo> <branch> <sha>: 0 when a merged PR with this head branch was merged at exactly <sha>. Reads
+# $merged; a list cut off at the 1000-row limit is completed by asking GitHub for the branch by name.
+merged_head() {
+  grep -qxF -- "$2 $3" <<<"$merged" && return 0
+  [ "$(wc -l <<<"$merged")" -ge 1000 ] || return 1
+  (cd "$1" && gh pr list --state merged --head "$2" --limit 1000 --json headRefOid -q '.[].headRefOid' 2>/dev/null) \
+    | grep -qxF -- "$3"
+}
+# $default_branch is scan_repo's local, the repo's default branch on GitHub
+long_lived() { case "$1" in main|master|staging|develop|production|"${default_branch:-main}") return 0 ;; esac; return 1; }
+# the head of some merged PR under any branch name, promotion PRs excluded (their head is where new work starts from).
+# A list cut off at the 1000-row limit is completed by searching GitHub for the commit.
+merged_under_any_name() { # <repo> <sha>
+  local rows="$merged"
+  if [ "$(wc -l <<<"$merged")" -ge 1000 ] && ! grep -q " $2\$" <<<"$merged"; then
+    rows="$(cd "$1" && gh pr list --state merged --search "$2" --limit 100 --json headRefName,headRefOid \
+          -q '.[] | "\(.headRefName) \(.headRefOid)"' 2>/dev/null)" || return 1
+  fi
+  local name sha
+  while read -r name sha; do
+    [ "$sha" = "$2" ] && ! long_lived "$name" && return 0
+  done <<<"$rows"
+  return 1
+}
+
+# A detached worktree's reflog is the only record of commits made there and then left. 1 when it names a commit that
+# neither HEAD nor any ref contains, or when that cannot be read.
+detached_history_held() { # <path>
+  local shas lost
+  shas="$(git -C "$1" log -g --format=%H HEAD -- 2>/dev/null)" || return 1
+  lost="$(git -C "$1" rev-list $shas --not --all HEAD -- 2>/dev/null)" || return 1
+  [ -z "$lost" ]
+}
+
+# The content of <tip> is in <base> or <head> (either may be empty): every commit is reachable from them, or every
+# file version the remaining commits made is in their history AND either the tip tree is a tree of that history or
+# every path those commits touched is identical in one of them. Patch-id
+# equality is deliberately not used: the same patch can sit in a different file state. Any git failure counts as unique.
+backup_contained() { # <repo> <tip> <base> <head>
+  local repo="$1" tip="$2" refs=() r mine have made tree trees list p paths=()
+  for r in "$3" "$4"; do
+    [ -n "$r" ] && git -C "$repo" cat-file -e "$r^{commit}" 2>/dev/null && refs+=("$r")
+  done
+  [ "${#refs[@]}" -gt 0 ] || return 1
+  mine="$(git -C "$repo" rev-list "$tip" --not "${refs[@]}" 2>/dev/null)" || return 1
+  [ -n "$mine" ] || return 0
+  # every file version the backup ever committed must exist in that history: a later delete or revert hides nothing
+  have="$(git -C "$repo" rev-list --objects "${refs[@]}" -- 2>/dev/null)" || return 1
+  made="$(git -C "$repo" diff-tree --stdin -r -m --root --no-renames --no-commit-id <<<"$mine" 2>/dev/null)" || return 1
+  awk 'NR==FNR{have[$1]=1; next} /^:/ && $2!="160000" && $4!~/^0+$/ && !($4 in have){exit 1}' \
+    <(printf '%s\n' "$have") <(printf '%s\n' "$made") || return 1
+  tree="$(git -C "$repo" rev-parse "$tip^{tree}" 2>/dev/null)" || return 1
+  trees="$(git -C "$repo" log --format=%T "${refs[@]}" -- 2>/dev/null)" || return 1
+  grep -qxF -- "$tree" <<<"$trees" && return 0
+  list="$(mktemp)" || return 1
+  git -C "$repo" diff-tree --stdin -r -m --root -z --no-renames --no-commit-id --name-only <<<"$mine" >"$list" 2>/dev/null \
+    || { rm -f "$list"; return 1; }
+  while IFS= read -r -d '' p; do paths+=("$p"); done <"$list"
+  rm -f "$list"
+  [ "${#paths[@]}" -gt 0 ] || return 1
+  for r in "${refs[@]}"; do
+    git -C "$repo" --literal-pathspecs diff-tree -r --quiet --ignore-submodules=none "$tip" "$r" -- "${paths[@]}" >/dev/null 2>&1 \
+      && return 0
+  done
+  return 1
+}
+
+prune_presync() { # <repo>
+  local repo="$1" heads tip ref branch n info state head base base_tip open sha
+  heads="$(presync_heads "$repo")" || { echo "keep    pre-sync backups of $repo: could not read origin"; return 0; }
+  [ -n "$heads" ] || return 0
+  open="$(pr_heads "$repo" open)" || { echo "$open"; return 0; }
+  while IFS=$'\t' read -r tip ref; do
+    branch="${ref#refs/heads/}"
+    [[ "$branch" =~ ^backup/([0-9]+)-pre-sync ]] || continue
+    n="${BASH_REMATCH[1]}"
+    if held_reason "" "$branch" >/dev/null; then echo "keep    remote branch $branch  (held: listed in the hold file)"; continue; fi
+    if awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$open"; then
+      echo "keep    remote branch $branch  (an open PR uses the branch name)"; continue
+    fi
+    info="$(cd "$repo" && gh pr view "$n" --json state,headRefOid,baseRefName -q '"\(.state) \(.headRefOid) \(.baseRefName)"' 2>/dev/null)" \
+      || { echo "keep    remote branch $branch  (could not read PR #$n)  ($repo)"; continue; }
+    read -r state head base <<<"$info"
+    [ "$state" = MERGED ] || { echo "keep    remote branch $branch  (PR #$n is $state)  ($repo)"; continue; }
+    base_tip="$(remote_git "$repo" ls-remote --heads origin "refs/heads/$base" 2>/dev/null | awk -v r="refs/heads/$base" '$2==r{print $1}')"
+    # objects only, one at a time so a missing one does not lose the others
+    for sha in "$tip" "$head" "$base_tip"; do
+      [ -z "$sha" ] || git -C "$repo" cat-file -e "$sha^{commit}" 2>/dev/null \
+        || remote_git "$repo" fetch -q --no-write-fetch-head origin "$sha" >/dev/null 2>&1
+    done
+    if ! backup_contained "$repo" "$tip" "$base_tip" "$head"; then
+      echo "keep    remote branch $branch  (unique work: not all of it is proven to be in $base or PR #$n's head)  ($repo)"; continue
+    fi
+    if [ "$DRY_RUN" = 1 ]; then echo "would   remote branch $branch  (PR #$n merged, $repo)"; continue; fi
+    # the lease makes the delete a compare-and-delete: a branch that moved since it was checked survives
+    if remote_git "$repo" push -q --force-with-lease="$ref:$tip" origin ":$ref" >/dev/null 2>&1; then
+      echo "removed remote branch $branch  (PR #$n merged, was $tip, $repo)"
+    else
+      echo "FAILED  remote branch $branch  (delete refused or branch changed, $repo)"
+    fi
+  done <<<"$heads"
+}
+
 # Every process cwd, once per run: a worktree with a shell, agent or dev server inside is in use.
 CAN_SEE_BUSY=1
+# One record per process cwd: pid<TAB>command<TAB>path. The path is last so a tab inside it survives;
+# lsof prints unusual bytes in a path as escapes (\t, \n, \\, \xHH, ^A), which are not decoded here: such a record is
+# flagged and, for a worktree whose own name is unusual, treated as "cannot tell" (see is_busy). An unknown command
+# is "-", and a process whose cwd cannot be read yields no record. A failed lsof (even with partial output) is a failed listing.
 if command -v lsof >/dev/null; then
-  BUSY_CWDS="$(lsof -a -d cwd -u "$(id -u)" -Fn 2>/dev/null | sed -n 's/^n//p' | sort -u)"
+  BUSY_RAW="$(lsof -a -d cwd -u "$(id -u)" -Fpcn 2>/dev/null)" \
+    && BUSY_RAW="$(awk '/^p/{if(pend)bad=1; pend=1; pid=substr($0,2); cmd="-"} /^c/{cmd=substr($0,2); gsub(/\t/,"",cmd); if(cmd=="")cmd="-"} /^n/{pend=0; if($0 ~ / \((readlink|stat): [^)]*\)$/)bad=1; print pid "\t" cmd "\t" substr($0,2)} END{if(pend||bad)print "!"}' <<<"$BUSY_RAW" | sort -u)" \
+    || BUSY_RAW=""
+  # a process with no cwd path (p without n) means the listing is incomplete: sentinel, same as the /proc branch
+  case "$BUSY_RAW" in '!'*) BUSY_RAW="" ;; esac  # "!" sorts first
 elif [ -d /proc/self ]; then
-  BUSY_CWDS="$(for c in /proc/[0-9]*/cwd; do readlink "$c"; done 2>/dev/null | sort -u)"
+  # a function, not an inline $( ): bash 3.2 mis-parses $'\t' inside a command substitution
+  proc_cwd_records() {
+    local c p d n
+    for c in /proc/[0-9]*/cwd; do
+      p="${c#/proc/}"; p="${p%/cwd}"
+      [ -O "/proc/$p" ] || continue  # same scope as lsof -u: only this user's processes
+      # a zombie has no cwd and is no work; any other unreadable-but-alive process: sentinel, listing failed
+      d="$(readlink "$c" 2>/dev/null)" || { grep -q '^State:[[:space:]]*Z' "/proc/$p/status" 2>/dev/null || { [ -e "/proc/$p" ] && echo '!'; }; continue; }
+      [ -n "$d" ] || continue
+      d="${d//$'\t'/\\t}"; d="${d//$'\n'/\\n}"  # spelled like lsof does, so the prefix survives and the record is flagged
+      n="$(tr -d '\t\n' <"/proc/$p/comm" 2>/dev/null)"; [ -n "$n" ] || n=-
+      printf '%s\t%s\t%s\n' "$p" "$n" "$d"
+    done
+  }
+  BUSY_RAW="$(proc_cwd_records | sort -u)"
+  case "$BUSY_RAW" in '!'*) BUSY_RAW="" ;; esac
 else
-  BUSY_CWDS=""
+  BUSY_RAW=""
 fi
 # this script's own process always has a cwd, so an empty list means collection failed
-if [ -z "$BUSY_CWDS" ]; then
+if [ -z "$BUSY_RAW" ]; then
   CAN_SEE_BUSY=0; echo "could not list process cwds (lsof or /proc): cannot tell which worktrees are in use, leaving all of them alone"
 fi
-is_busy() { [ "$CAN_SEE_BUSY" = 1 ] || return 0; awk -v p="$1" '$0==p || index($0, p"/")==1 {f=1; exit} END{exit !f}' <<<"$BUSY_CWDS"; }
+# A VM daemon keeps its cwd in whatever tree started it but runs no work there. Only a positively identified
+# one is ignored: the exact limactl or colima executable, qemu-system-*, or an ssh whose command line runs
+# against a Lima or Colima instance directory. Anything else, however named, keeps the worktree.
+BUSY_CWDS=""
+BUSY_ESCAPED=0
+while IFS=$'\t' read -r bpid bcmd bpath; do
+  [ -n "$bpath" ] || continue
+  case "$bcmd" in
+    limactl|colima|qemu-system-*) continue ;;
+    # an ssh is a VM daemon only when its process title is the multiplexing master of a Lima/Colima socket
+    # ("ssh: /abs/.colima/.../ssh.sock [mux]"); a path or text elsewhere on its command line is not enough
+    ssh) btitle="$(ps -o command= -p "$bpid" 2>/dev/null)" || btitle=""; btitle="${btitle%"${btitle##*[![:space:]]}"}"  # macOS ps pads the title
+         case "$btitle" in
+           "ssh: /"*/.lima/*ssh.sock" [mux]"|"ssh: /"*/.colima/*ssh.sock" [mux]") continue ;;
+         esac ;;
+  esac
+  case "$bpath" in *\\*|*^*) BUSY_ESCAPED=1 ;; esac
+  BUSY_CWDS+="$bpid"$'\t'"$bcmd"$'\t'"$bpath"$'\n'
+done <<<"$BUSY_RAW"
+# sets BUSY_BY to "cmd pid" of the first process inside $1; "unknown" when the process list could not be read
+BUSY_BY=""
+is_busy() {
+  BUSY_BY=""
+  [ "$CAN_SEE_BUSY" = 1 ] || { BUSY_BY="unknown"; return 0; }
+  BUSY_BY="$(WT_PATH="$1" awk -F'\t' 'BEGIN{p=ENVIRON["WT_PATH"]} {path=$0; sub(/^[^\t]*\t[^\t]*\t/,"",path)} path==p || index(path, p"/")==1 {print $2 " " $1; exit}' <<<"$BUSY_CWDS")"
+  [ -n "$BUSY_BY" ] && return 0
+  # an escaped cwd cannot be matched to a worktree whose own name has unusual characters: keep it rather than guess
+  case "$1" in *[!A-Za-z0-9\ ._/+@,:=-]*) [ "$BUSY_ESCAPED" = 1 ] && { BUSY_BY="unknown (a process cwd with escaped characters)"; return 0; } ;; esac
+  return 1
+}
 
 # Hours since git last touched the worktree (checkout, commit, add, status with a refresh).
 idle_hours() {
@@ -442,6 +634,19 @@ report_branch_delete() {
   esac
 }
 
+# True when the branch's reflog records work made on it, not just creation, pulls, resets or checkouts.
+own_commits() { # repo branch
+  grep -qE '^(commit|cherry-pick|revert|am)' <<<"$(git -C "$1" log -g --format=%gs "refs/heads/$2" -- 2>/dev/null)"
+}
+
+# Hours since the worktree was last used or its directory last changed, whichever is newer.
+fresh_age_hours() { # path idle
+  local m h
+  m="$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1")"
+  h=$(( ($(date +%s) - m) / 3600 ))
+  if [ "$h" -lt "$2" ]; then echo "$h"; else echo "$2"; fi
+}
+
 remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules]
   local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
   if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
@@ -506,6 +711,7 @@ scan_repo() { # main checkout of a repo or submodule
   # only the main checkout: a linked worktree has its own git-dir but shares the common dir
   [ "$(git -C "$repo" rev-parse --git-dir)" = "$(git -C "$repo" rev-parse --git-common-dir)" ] || return 0
   scan_submodules "$repo"
+  [ "$HAVE_GH" = 1 ] && prune_presync "$repo"
   # a repo with one checkout and one branch has nothing to prune; skip it without calling gh
   [ "$(git -C "$repo" worktree list | wc -l)" -gt 1 ] \
     || [ "$(git -C "$repo" for-each-ref --format=x refs/heads | wc -l)" -gt 1 ] || return 0
@@ -514,6 +720,13 @@ scan_repo() { # main checkout of a repo or submodule
   if [ "$HAVE_GH" = 1 ]; then
     merged="$(pr_heads "$repo" merged)" || can_remove=0
     open="$(pr_heads "$repo" open)" || can_remove=0
+  fi
+  # the default branch comes from GitHub, not from the optional local origin/HEAD (absent or stale in many clones);
+  # when it cannot be established nothing is removed from this repo
+  default_branch=""
+  if [ "$can_remove" = 1 ]; then
+    default_branch="$(cd "$repo" && gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null)"
+    [ -n "$default_branch" ] || { echo "skip    branches in $repo: could not determine the default branch"; can_remove=0; }
   fi
   # "pushed" is proven against what each remote advertises right now (`ls-remote`), never against local
   # refs/remotes/*: those go stale when a remote branch is deleted or force-pushed, and no fetch or
@@ -550,32 +763,45 @@ scan_repo() { # main checkout of a repo or submodule
         label="${branch:-detached}"
         # a hold outranks everything below: no removal, no branch deletion, no node_modules stripping
         if why="$(held_reason "$path" "$branch")"; then echo "keep    $path  (held: $why)"; continue; fi
-        if is_busy "$path"; then echo "keep    $path  ($label: a process is running inside it)"; continue; fi
+        if is_busy "$path"; then echo "keep    $path  ($label: a process is running inside it: $BUSY_BY)"; continue; fi
         idle="$(idle_hours "$path")"
         removed=0
         # every path below that leaves the worktree in place says why (keepwhy), so no worktree is skipped silently
         keepwhy=""
         if [ "$can_remove" != 1 ]; then
-          keepwhy="no PR state (gh missing or gh pr list failed for this repo)"
+          keepwhy="no PR state (gh missing, or gh could not list PRs or name the default branch)"
         elif ! tree_clean "$path"; then
           keepwhy="uncommitted changes or untracked files (or git status failed)"
         else
           head="$(git -C "$path" rev-parse HEAD)"
-          sha=""; [ -n "$branch" ] && sha="$(awk -v b="$branch" '$1==b{print $2; exit}' <<<"$merged")"
           has_open=0; [ -n "$branch" ] && awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$open" && has_open=1
           reason=""
           if [ "$has_open" = 1 ]; then
             keepwhy="an open PR uses the branch name"
-          elif [ -n "$sha" ] && [ "$head" = "$sha" ]; then
+          elif long_lived "$branch"; then
+            keepwhy="long-lived branch"
+          elif [ -n "$branch" ] && merged_head "$repo" "$branch" "$head"; then
             reason="merged"
+          elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && merged_under_any_name "$repo" "$head" \
+              && ! awk -v s="$head" '$2==s{f=1} END{exit !f}' <<<"$open"; then
+            reason="merged PR head, idle ${idle}h"
           elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && grep -qxF -- "$head" <<<"$live_heads"; then
             reason="pushed, idle ${idle}h"
-          elif [ -n "$sha" ]; then
+          elif [ -n "$branch" ] && awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$merged"; then
             keepwhy="HEAD is not the commit GitHub merged (may hold unpushed commits)"
           elif grep -qxF -- "$head" <<<"$live_heads"; then
             keepwhy="pushed but idle only ${idle}h (threshold ${PRUNE_IDLE_HOURS}h)"
           else
             keepwhy="no merged PR and HEAD is not the tip of a live remote branch"
+          fi
+          if [ -n "$reason" ] && [ -n "$branch" ] && ! own_commits "$repo" "$branch"; then
+            age="$(fresh_age_hours "$path" "$idle")"
+            if [ "$age" -lt "$FRESH_IDLE_HOURS" ]; then
+              keepwhy="no commits of its own and only ${age}h old (threshold ${FRESH_IDLE_HOURS}h)"; reason=""
+            fi
+          fi
+          if [ -n "$reason" ] && [ -z "$branch" ] && ! detached_history_held "$path"; then
+            keepwhy="its HEAD reflog holds a commit that no ref contains (or could not be read)"; reason=""
           fi
           if [ -n "$reason" ]; then
             if why="$(env_data_reason "$path" "$repo")"; then
@@ -600,25 +826,19 @@ scan_repo() { # main checkout of a repo or submodule
   # worktree-less pass: a branch whose worktree is already gone is deleted on the same proof as above
   # (merged PR, tip == merged head, no open PR with the name). A branch still checked out anywhere is
   # skipped: the loop above kept it for a reason, and git refuses to delete it anyway.
-  # the default branch comes from GitHub, not from the optional local origin/HEAD (absent or stale in many clones);
-  # when it cannot be established this pass fails closed and deletes nothing
-  default_branch="$(cd "$repo" && gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null)"
-  if [ -z "$default_branch" ]; then
-    echo "skip    branches in $repo: could not determine the default branch"; return 0
-  fi
   checked_out="$(git -C "$repo" worktree list --porcelain | sed -n 's|^branch refs/heads/||p')"
   git -C "$repo" for-each-ref --format='%(refname:short) %(objectname)' refs/heads \
     | while read -r branch tip; do
         grep -qxF -- "$branch" <<<"$checked_out" && continue
         # promotion PRs (staging -> main) are merged PRs whose head is a long-lived branch: never delete those
-        case "$branch" in main|master|staging|develop|"$default_branch") continue ;; esac
+        long_lived "$branch" && continue
         if why="$(held_reason "" "$branch")"; then echo "keep    branch $branch  (held: $why)"; continue; fi
-        sha="$(awk -v b="$branch" '$1==b{print $2; exit}' <<<"$merged")"
-        [ -n "$sha" ] || continue
+        known=0; merged_head "$repo" "$branch" "$tip" && known=1
+        [ "$known" = 1 ] || awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$merged" || continue
         if awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$open"; then
           echo "keep    branch $branch  (name reused by an open PR)"; continue
         fi
-        if [ "$tip" != "$sha" ]; then
+        if [ "$known" != 1 ]; then
           echo "keep    branch $branch  (tip is not the merged commit, may hold unpushed commits)"; continue
         fi
         if [ "$DRY_RUN" = 1 ]; then echo "would   branch $branch  ($repo)"; continue; fi

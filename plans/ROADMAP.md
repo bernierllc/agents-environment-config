@@ -17,6 +17,11 @@ unit of impact lives — not a contract.
 
 ## Review follow-ups awaiting prioritization
 
+- [Scratch directory sweep](2026-12-26-scratch-dir-sweep.md): reviewer and test scratch directories created in
+  the home directory are never swept (the sweep covers only `/tmp/claude*` and `$TMPDIR/claude-*`). Fix: one
+  AEC-owned scratch root with ownership markers, a report-only sweep for scratch-shaped directories under
+  `$HOME` (old strays stay listed until dispositioned), and removal only after a no-unique-work proof. First
+  slice (report-only plus reproducer test) due 2026-12-28 12:00Z. Owner: AEC.
 - [Catalog-link ownership](2026-12-06-catalog-link-ownership.md): setup, migration, rollback, doctor and the
   ownership record decide which `agents-environment-config` links are AEC's by substring or by a marker file, so
   they can adopt, overwrite or delete a user's link or files under `~/.agent-tools/`. Fix: one per-slot table of
@@ -290,3 +295,38 @@ Legacy `plans/` files marked shipped or superseded in-place:
   should keep (assume-unchanged edits, a branch-delete race, a remote pointing at the repo itself). Found by the PR 252 review. Not started.
 
 - [Org precedence: unversioned entry vs version cap](2026-12-11-org-precedence-version-cap.md): an unversioned `required` entry in one org is dropped from the version comparison, so it does not conflict with another org's cap. Failing test (xfail strict) in the PR. Not started.
+
+- [prune: a leftover submodule repo always keeps the worktree](2026-12-24-prune-leftover-module-refs.md): a deinited
+  submodule's module repo is kept with no ancestry proof, so merged worktrees are never cleaned up. Not started.
+
+- [prune: hardening requirements from five review rounds](2026-12-26-prune-quarantine-leftover-module-repos.md):
+  known unpushed-submodule-commit loss paths on `staging` (the worktree prune after a moved checkout; the reachability check fooled by grafts; a submodule worktree listing that is not fail-closed; the list is not exhaustive) plus requirements from PR #285. Not started.
+
+- [prune: delete a branch its owner declared done and superseded](2026-12-24-prune-owner-declaration.md): the script
+  proves deletion only through a merged PR for the branch's own tip, so superseded or abandoned branches stay forever
+  and agents cannot hand-delete them. Adds an opt-in `PRUNE_DECLARATIONS_FILE` proof (tip sha match, superseding PR
+  merged in the same repo, 30-day archive pin). Not started.
+
+- [Authors merge their own PRs, through a merge queue](2026-12-25-author-merge-and-merge-queue.md): the repo's traffic cop is
+  the only merger today. Close four gaps (registry fence, clobber check and merge order, live review recheck at merge,
+  promotions into the long-lived branch), add a `/trunk merge` guard, then let authors merge feature PRs themselves and
+  enqueue where a merge queue is installed. No cutover until each gap is closed or waived in words. Not started.
+
+- [Guard false positives: classify by the command actually run](2026-12-26-guard-false-positive-classification.md): the
+  gh-api-write-guard and destructive-guard block commands on words in the text rather than the command run (about 100
+  blocks a day measured), the railway-backup-guard fails on a null credential with a raw TypeError, and no guard logs its blocks. Requirements
+  R1 to R7 with a must-allow / must-block fixture replay. Not started.
+
+- [Vendored workflows: bump action pins upstream](2026-12-25-vendored-workflow-action-pins.md): consumers' Dependabot
+  edits generated `main-via-staging.yml` and `review-gate` refresh workflows (`actions/create-github-app-token`
+  v2.1.4, now v3.5.0), turning their doctor check red. Bump once upstream after a live proof, then re-vendor, and
+  ship the `exclude-paths:` entry in the dependabot template and the review-gate docs. Not started.
+
+- [pr-merge-flow skill follow-ups](2026-12-26-pr-merge-flow-skill-followups.md): five findings from the 1.11.6 skill review (waiver and admin scopes, Review Gate dependency, fork lookup failure, no manager thread, self-check directory), the deferred adversarial-review title edit and the merge-method read. Not started.
+
+- [Role switchover: project manager and program manager](2026-12-27-pm-pgm-role-switchover.md): thread titles, registry roles and hooks still use the old role names after the 2026-12-25 rename. Four steps; step 1b (this repo's hooks and rule files accept both names, behaviour test) due 2026-12-28 12:00Z; step 1a (the registry itself) is owned outside this repo and gates every later date. Not started.
+
+- [Railway backup guard redesign](2026-12-27-railway-backup-guard-redesign.md): stop parsing Bash for Railway deletes; allow-list the CLI and verify backups by a record the backup script writes. Guard 1.2.1 merged (claude-skills 93c8ac2). Text-only commands naming the CLI are still blocked; the follow-up fixes that without weakening the shipped policy.
+
+- [Org update flag](2026-12-28-org-update-flag.md): flag a repo whose applied org config is behind, and ask "Just this repo or all repos this aec org is installed to?" on apply. Builds on `aec org check`. Plan written; build PR open 2026-12-29 18:00Z, merged 2026-12-30 12:00Z. Build in review (re-dated: PR open by 2027-01-01 12:00Z, merged by 2027-01-03 12:00Z).
+- [Org apply: one snapshot, owned markers, recorded plugin failures](2026-12-28-org-apply-concurrency-and-plugin-errors.md): four pre-existing apply/enroll gaps found while reviewing `aec org check` (older apply overwriting a newer one, mixed enrollment snapshots, enroll erasing a concurrent failure, a missing required plugin recorded as success). `aec org check` reports recorded state only until this ships.

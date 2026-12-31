@@ -30,7 +30,8 @@ items:
 """
 
 
-def test_install_org_config_enrolls_and_applies(tmp_path):
+def test_install_org_config_enrolls_and_applies(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # install records a marker in the current repo
     src = tmp_path / "acme.yaml"
     src.write_text(CONFIG, encoding="utf-8")
 
