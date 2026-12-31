@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -237,18 +238,67 @@ def test_shipped_hook_list_matches_the_catalog():
     skills_dir = get_source_dirs()["skills"]
     listed = shipped_guards(skills_dir)
     assert len(listed) == sum(map(len, user_drift._SHIPPED_HOOKS.values()))
-    # A new guard script has to be listed, or named here as not a hook.
-    found = {p.name for p in skills_dir.glob("*/scripts/*guard*.py")}
-    assert found - set(listed) == {"check-guard-freshness.py"}
+    # A new guard script has to be listed.
+    assert {p.name for p in skills_dir.glob("*/scripts/*guard*.py")} <= set(listed)
 
 
-def test_pr_guard_alone_is_ok(home):
+def test_every_file_a_shipped_hook_names_is_listed():
+    # Named in the source but not loaded when the hook runs.
+    not_loaded = {"lint-review-body.py", "doctor-review-gate.py", "install-workflow.py",
+                  "refresh-review-gate.py", "reply-close.py", "railway-backup.py"}
+    listed = shipped_guards(get_source_dirs()["skills"])
+    for name, source in listed.items():
+        named = set(re.findall(r"""["']([\w-]+\.py)["']""", source.read_text(encoding="utf-8")))
+        siblings = {n for n in named if (source.parent / n).is_file()}
+        assert siblings - set(listed) - not_loaded == set(), name
+
+
+def _install(home: Path, skill: str, *names: str) -> None:
+    listed = shipped_guards(get_source_dirs()["skills"])
+    for name in names:
+        _write(home / ".claude/hooks" / name, listed[name].read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("skill", ["pr-merge-flow", "review-gate"])
+def test_lone_guard_reports_each_missing_companion(home, skill):
+    guard, *companions = user_drift._SHIPPED_HOOKS[skill]
+    _install(home, skill, guard)
+    _wire(home, f"python3 ~/.claude/hooks/{guard}")
+
+    assert _statuses(home, get_source_dirs()["skills"]) == {
+        guard: Drift.OK, **{name: Drift.MISSING for name in companions},
+    }
+
+
+@pytest.mark.parametrize("guard,expected", [("merge-guard.py", Drift.OK),
+                                            ("pr-guard.py", Drift.MISSING)])
+def test_symlinked_guard_looks_where_it_loads_from(home, guard, expected):
     skills_dir = get_source_dirs()["skills"]
-    source = shipped_guards(skills_dir)["pr-guard.py"]
-    _write(home / ".claude/hooks/pr-guard.py", source.read_text(encoding="utf-8"))
-    _wire(home, "python3 ~/.claude/hooks/pr-guard.py")
+    link = home / ".claude/hooks" / guard
+    link.parent.mkdir(parents=True)
+    link.symlink_to(shipped_guards(skills_dir)[guard])
+    _wire(home, f"python3 ~/.claude/hooks/{guard}")
 
-    assert [h.status for h in verify_user_hooks(home, skills_dir)] == [Drift.OK]
+    statuses = [h.status for h in verify_user_hooks(home, skills_dir)]
+
+    assert statuses[0] is Drift.OK and set(statuses[1:]) == {expected}
+
+
+def test_listed_file_missing_from_catalog_is_an_error(home, skills):
+    (skills / "pair/scripts/pair_helper_guard.py").unlink()
+    _write(home / ".claude/settings.json", "{}")
+
+    [hook] = verify_user_hooks(home, skills)
+
+    assert hook.status is Drift.ERROR and hook.path.name == "pair_helper_guard.py"
+
+
+@pytest.mark.parametrize("value", ["true", "false", None, 1])
+def test_non_boolean_disable_all_hooks_is_an_error(home, skills, value):
+    hooks = {"PreToolUse": [{"hooks": [{"command": "echo hi"}]}]}
+    _write(home / ".claude/settings.json",
+           json.dumps({"hooks": hooks, "disableAllHooks": value}))
+    _assert_error(home, skills)
 
 
 def test_cli_reports_drift_without_writing_or_printing_commands(home):

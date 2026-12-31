@@ -30,10 +30,14 @@ _USER_CONFIGS = {
 _SHIPPED_HOOKS = {
     "destructive-guard": ("destructive-guard.py", "vendored_pr_guard.py"),
     "gh-api-write-guard": ("gh-api-write-guard.py",),
-    "pr-merge-flow": ("pr-guard.py",),
+    "pr-merge-flow": ("pr-guard.py", "check-guard-freshness.py"),
     "railway-backup-guard": ("railway-backup-guard.py",),
-    "review-gate": ("merge-guard.py", "check-review-gate.py"),
+    "review-gate": ("merge-guard.py", "check-review-gate.py", "check-forged-review-gate.py",
+                    "check-forged-gate-names.py", "check-security-scan.py",
+                    "check-vendored-skill.py"),
 }
+# These load their companions from the resolved file, so a symlinked install finds them there.
+_RESOLVES_SYMLINK = {"merge-guard.py"}
 _SCRIPT_SUFFIXES = {".py", ".sh", ".js", ".mjs", ".cjs", ".ts", ".ps1", ".rb"}
 _VERSION_RE = re.compile(r"""^(?:HOOK_VERSION|__version__)\s*=\s*["']([^"']+)["']""", re.M)
 _SKILL_VERSION_RE = re.compile(r"^version:\s*[\"']?([\w.+-]+)", re.M)
@@ -196,7 +200,7 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
         # Cursor runs user hooks from ~/.cursor; Claude and Gemini run theirs in the project.
         base = home / ".cursor" if agent == "cursor" else None
         wired = False
-        disabled: List[Path] = []
+        disabled = []
         for settings_rel in settings_rels:
             settings = home / settings_rel
             problem = _problem(settings)
@@ -213,8 +217,11 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
                 hooks.append(UserHook(Drift.ERROR, agent, path=settings,
                                       detail=f"cannot read settings: {exc}"))
                 continue
-            if agent == "claude" and data.get("disableAllHooks") is True:
-                disabled.append(settings)
+            flag = data.get("disableAllHooks", False)
+            if agent == "claude" and flag is not False:
+                disabled.append((settings, "disableAllHooks is true: Claude Code skips these hooks"
+                                 if flag is True else
+                                 "disableAllHooks is not a boolean: Claude Code rejects it"))
             note = ("wired in settings.local.json, which Claude Code reads only in sessions "
                     "started in the home directory") if settings.name == "settings.local.json" else ""
             for event, command in _commands(data.get("hooks", {})):
@@ -239,19 +246,25 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
                         hook.detail = "; ".join(filter(None, (hook.detail, note)))
                         hooks.append(hook)
         if wired:
-            hooks.extend(UserHook(Drift.ERROR, agent, path=path,
-                                  detail="disableAllHooks is true: Claude Code skips these hooks")
-                         for path in disabled)
+            hooks.extend(UserHook(Drift.ERROR, agent, path=path, detail=detail)
+                         for path, detail in disabled)
 
     referenced = {h.path for h in hooks if h.path}
 
     # Guards that ship together (same skill) have to be installed together.
     for hook in [h for h in hooks if h.source and h.status is not Drift.MISSING]:
+        directory = hook.path.parent
+        resolves = hook.path.name in _RESOLVES_SYMLINK
         for name, source in shipped.items():
-            sibling = hook.path.parent / name
-            if source.parent == hook.source.parent and sibling not in referenced:
+            if source.parent != hook.source.parent:
+                continue
+            sibling = (hook.path.resolve().parent if resolves else directory) / name
+            if sibling not in referenced:
                 referenced.add(sibling)
                 hooks.append(_inspect(sibling, source, hook.agent, hook.event))
+            if name != hook.path.name:
+                # A copy left beside a symlink is unused, not an unwired extra.
+                referenced.add(directory / name)
 
     # A shipped guard sitting in a hooks directory that no settings run.
     for agent, (_, hooks_rel) in _USER_CONFIGS.items():
@@ -277,7 +290,9 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
                     extra.status, extra.detail = Drift.EXTRA, "installed but not wired in settings"
                 hooks.append(extra)
 
-    if configured and not shipped:
-        hooks.append(UserHook(Drift.ERROR, "aec", path=skills_dir,
-                              detail="no shipped guards found, nothing to compare against"))
+    if configured:
+        hooks.extend(
+            UserHook(Drift.ERROR, "aec", path=skills_dir / skill / "scripts" / name,
+                     detail="shipped hook file is missing from the AEC catalog")
+            for skill, names in _SHIPPED_HOOKS.items() for name in names if name not in shipped)
     return hooks
