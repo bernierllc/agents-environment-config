@@ -1,6 +1,6 @@
 # Prune script: deletion guards that Codex high found on PR 252
 
-Status: planned, not started. Owner: Traffic Cop (agents-environment-config). Priority: follows PR 252.
+Status: planned, not started. Owner: Project Manager (agents-environment-config; formerly Traffic Cop). Priority: follows PR 252.
 
 Found by the Codex high review of PR 252 (head 3e172231). Each item predates that PR. The dry-run registration prune and the
 `show-ref --exists` / argument / repository-count items were fixed in PR 252 itself; the three below are not.
