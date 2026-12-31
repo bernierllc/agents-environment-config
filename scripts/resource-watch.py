@@ -2,23 +2,23 @@
 """Hourly memory/disk watch for a Mac dev machine (run it from a LaunchAgent with StartInterval 3600).
 
 Each run:
-1. Samples per-process memory footprint (top's MEM, which includes compressed pages; ps RSS
+1. Samples every process's memory footprint (top's MEM, which includes compressed pages; ps RSS
    does not, so a leaker that has been compressed looks small there), swap, memory-pressure free %
-   and disk free %, and appends the sample to samples.jsonl (kept 7 days).
+   and disk free % (a trend only: cleanup-hung-processes.sh owns low-disk alerts), and appends the
+   sample to samples.jsonl (kept 7 days).
 2. Restarts any of your own launchd services (label prefixes in RESOURCE_WATCH_RESTART_PREFIXES,
    comma-separated; unset means none) whose process tree is over RESTART_CEILING_MB.
    `launchctl kickstart -k` is the service's own restart path: reversible, no state lost beyond the
    process. Motivating incident: a local MCP server grew to ~6 GB in 12 days and exhausted swap.
-3. Under memory pressure, notifies with the top consumers. With RESOURCE_WATCH_STOP_TEST_CONTAINERS=1
-   it also stops (never removes) Docker containers named like test databases that have been up 24h+
-   (`docker start <name>` brings one back). Other processes are reported, never killed.
+3. Under memory pressure, notifies with the top consumers (the Colima/Docker VM included). It
+   reports; it never kills or stops anything else.
 4. Records every action in events.jsonl. When one event key recurs ESCALATE_AFTER times within
    7 days, the cleanup is treating a symptom: it reports the key with its evidence, once per key per
    7 days, so someone fixes the root cause. The report goes to RESOURCE_WATCH_ESCALATE_CMD (run with
    bash, report on stdin, key in $RESOURCE_WATCH_KEY; e.g. a script that files an issue), else to a
    notification and recurring.log in the log dir.
 
-Env: RESOURCE_WATCH_DRY_RUN=1 prints actions without taking them and writes no logs.
+Env: RESOURCE_WATCH_DRY_RUN=1 prints actions without taking them and writes nothing to disk.
 Exit 0 ok, 1 an action failed.
 """
 
@@ -41,15 +41,6 @@ RESTART_PREFIXES = tuple(p.strip() for p in os.environ.get("RESOURCE_WATCH_RESTA
 RESTART_CEILING_MB = int(os.environ.get("RESOURCE_WATCH_RESTART_CEILING_MB", "2048"))
 SWAP_PRESSURE_PCT = 80
 FREE_PRESSURE_PCT = 20
-DISK_LOW_PCT = int(os.environ.get("CLEANUP_MIN_FREE_PERCENT", "15"))
-# "test"/"vitest" as a whole name segment (my-api-test-db, setup-postgres-test-1), never a substring:
-# payments-latest and contest-api are not test containers. Override with RESOURCE_WATCH_TEST_CONTAINER_RE.
-TEST_CONTAINER = re.compile(
-    os.environ.get("RESOURCE_WATCH_TEST_CONTAINER_RE", r"(^|[-_.])(test|vitest)([-_.0-9]|$)"), re.I)
-STOP_TEST_CONTAINERS = os.environ.get("RESOURCE_WATCH_STOP_TEST_CONTAINERS") == "1"
-# shortcut: only the top 200 processes by footprint are sampled; a leak smaller than the 200th process is
-# not counted, which is fine for a watch that acts at RESTART_CEILING_MB.
-TOP_N = 200
 ESCALATE_AFTER = 3
 WINDOW_S = 7 * 86400
 ESCALATE_CMD = os.environ.get("RESOURCE_WATCH_ESCALATE_CMD", "")
@@ -68,7 +59,7 @@ def mem_to_mb(text: str) -> float:
 
 
 def parse_top(text: str) -> Dict[int, Tuple[float, str]]:
-    """`top -l 1 -o mem -n N -stats pid,mem,command` -> {pid: (mb, command)}."""
+    """`top -l 1 -o mem -stats pid,mem,command` (every process) -> {pid: (mb, command)}."""
     out: Dict[int, Tuple[float, str]] = {}
     rows = text.splitlines()
     try:
@@ -138,26 +129,6 @@ def parse_free_pct(text: str) -> int:
     return int(m.group(1))
 
 
-def parse_up_hours(status: str) -> float:
-    """docker ps Status 'Up 2 days (healthy)' / 'Up 7 hours' / 'Up About an hour' -> hours."""
-    m = re.match(r"Up (\d+|About an?) (second|minute|hour|day|week|month)", status)
-    if not m:
-        return 0.0
-    n = 1.0 if m.group(1).startswith("About") else float(m.group(1))
-    per = {"second": 1 / 3600, "minute": 1 / 60, "hour": 1, "day": 24, "week": 168, "month": 720}
-    return n * per[m.group(2)]
-
-
-def stale_test_containers(ps_text: str, min_hours: float = 24) -> List[str]:
-    """`docker ps --format '{{.Names}}\\t{{.Status}}'` -> names of test DB containers up >= min_hours."""
-    names = []
-    for row in ps_text.splitlines():
-        name, _, status = row.partition("\t")
-        if TEST_CONTAINER.search(name) and parse_up_hours(status) >= min_hours:
-            names.append(name)
-    return names
-
-
 def due_escalations(events: List[dict], now: float) -> List[Tuple[str, int]]:
     """Keys that recurred ESCALATE_AFTER+ times in the window and were not escalated in it."""
     recent = [e for e in events if now - e["ts"] <= WINDOW_S]
@@ -188,13 +159,7 @@ def read_jsonl(path: Path) -> List[dict]:
     return out
 
 
-def append_jsonl(path: Path, row: dict) -> None:
-    with path.open("a") as f:
-        f.write(json.dumps(row) + "\n")
-
-
-def trim_jsonl(path: Path, now: float) -> None:
-    rows = [r for r in read_jsonl(path) if now - r.get("ts", 0) <= WINDOW_S]
+def write_jsonl(path: Path, rows: List[dict]) -> None:
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
 
 
@@ -227,7 +192,7 @@ def evidence(key: str, events: List[dict], samples: List[dict]) -> str:
         label = key.split(":", 1)[1]
         peak = max((s["labels"].get(label, 0) for s in samples), default=0)
         lines.append(f"- peak footprint in 7d of samples: {peak:.0f} MB")
-    if key in ("pressure", "disk-low") and samples:
+    if key == "pressure" and samples:
         last = samples[-1]
         lines.append(f"- latest: swap {last['swap_used_mb']:.0f}/{last['swap_total_mb']:.0f} MB, "
                      f"mem free {last['mem_free_pct']}%, disk free {last['disk_free_pct']}%")
@@ -239,10 +204,6 @@ BETTER = {
                "version, or give the job a launchd memory limit, so restarts stop being the fix",
     "pressure": "memory keeps running out; cut what runs by default (idle Supabase stacks, Colima VM size, "
                 "parallel sessions) instead of relying on cleanup",
-    "stop-test-containers": "test DB containers are left running for days; the test harness that starts "
-                            "them should stop them (or use --rm / a per-run teardown)",
-    "disk-low": "disk stays under the floor after nightly cleanup; add the missing reclaim step or move "
-                "the growing data off the internal disk",
 }
 
 
@@ -255,6 +216,7 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> b
     if DRY_RUN:
         return True
     if not ESCALATE_CMD:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
         with (LOG_DIR / "recurring.log").open("a") as f:
             f.write(f"== {time.strftime('%F %T')}\n{body}\n")
         notify("resource-watch", f"'{key}' recurred {count}x in 7d; see {LOG_DIR}/recurring.log")
@@ -269,32 +231,31 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> b
 
 
 def main() -> int:
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
     now = time.time()
     ok = True
     print(f"== {time.strftime('%F %T')} resource-watch{' (dry run)' if DRY_RUN else ''}")
 
-    top = parse_top(run(["top", "-l", "1", "-o", "mem", "-n", str(TOP_N), "-stats", "pid,mem,command"]))
+    top = parse_top(run(["top", "-l", "1", "-o", "mem", "-stats", "pid,mem,command"]))
     labels = parse_launchctl(run(["launchctl", "list"]))
     ppids = parse_ppids(run(["ps", "-axo", "pid=,ppid="]))
     swap_used, swap_total = parse_swap(run(["sysctl", "vm.swapusage"]))
     free_pct = parse_free_pct(run(["memory_pressure"]))
     df = run(["df", "-Pk", str(Path.home())]).splitlines()[1].split()
     disk_free_pct = int(int(df[3]) * 100 / (int(df[2]) + int(df[3])))
-    by_label = label_footprints(top, ppids, labels)
+    by_label = label_footprints(top, ppids, labels)  # over every process; only the display is capped
 
     sample = {"ts": now, "swap_used_mb": swap_used, "swap_total_mb": swap_total, "mem_free_pct": free_pct,
               "disk_free_pct": disk_free_pct, "labels": {k: round(v) for k, v in by_label.items()},
               "top": [[cmd, round(mb)] for _pid, (mb, cmd) in sorted(top.items(), key=lambda x: -x[1][0])[:10]]}
-    if not DRY_RUN:
-        append_jsonl(SAMPLES, sample)
     print(f"swap {swap_used:.0f}/{swap_total:.0f} MB · mem free {free_pct}% · disk free {disk_free_pct}%")
     print("top: " + ", ".join(f"{c} {m}MB" for c, m in sample["top"][:6]))
 
+    # This run's events stay in memory and are written at the end, so a dry run evaluates exactly
+    # what a real run would (stored history plus this run) without touching disk.
+    new_events: List[dict] = []
+
     def event(key: str, detail: str) -> None:
-        if DRY_RUN:  # a dry run must not count toward recurrence or mark keys escalated
-            return
-        append_jsonl(EVENTS, {"ts": now, "key": key, "detail": detail})
+        new_events.append({"ts": now, "key": key, "detail": detail})
 
     # 2. our own launchd services over the ceiling
     uid = os.getuid()
@@ -306,39 +267,27 @@ def main() -> int:
             else:
                 ok = False
 
-    # 3. memory pressure
+    # 3. memory pressure: report, never kill
     swap_pct = swap_used * 100 / swap_total if swap_total else 0
     if swap_pct >= SWAP_PRESSURE_PCT or free_pct < FREE_PRESSURE_PCT:
         event("pressure", f"swap {swap_pct:.0f}%, free {free_pct}%")
-        if STOP_TEST_CONTAINERS:  # opt-in: stopping someone's containers is never a default
-            try:
-                stale = stale_test_containers(run(["docker", "ps", "--format", "{{.Names}}\t{{.Status}}"], 30))
-            except (subprocess.SubprocessError, OSError) as e:
-                stale = []
-                ok = False
-                print(f"docker ps failed, test containers not checked: {e}", file=sys.stderr)
-            if stale:
-                if act(f"stop test containers up 24h+: {' '.join(stale)}", ["docker", "stop", *stale]):
-                    event("stop-test-containers", " ".join(stale))
-                else:
-                    ok = False
         tops = ", ".join(f"{c} {m / 1024:.1f}G" for c, m in sample["top"][:4])
         notify("Memory pressure", f"swap {swap_pct:.0f}%, free {free_pct}%. Biggest: {tops}")
 
-    if disk_free_pct < DISK_LOW_PCT and not any(
-            e["key"] == "disk-low" and now - e["ts"] < 86400 for e in read_jsonl(EVENTS)):
-        event("disk-low", f"{disk_free_pct}% free")  # once a day: a trend signal, not an alert
-
     # 4. recurrence -> route the root cause to its owner
-    if not DRY_RUN:
-        trim_jsonl(SAMPLES, now)
-        trim_jsonl(EVENTS, now)
-    events, samples = read_jsonl(EVENTS), read_jsonl(SAMPLES)
+    history = [e for e in read_jsonl(EVENTS) if now - e.get("ts", 0) <= WINDOW_S]
+    samples = [r for r in read_jsonl(SAMPLES) if now - r.get("ts", 0) <= WINDOW_S] + [sample]
+    events = history + new_events
     for key, count in due_escalations(events, now):
         if escalate(key, count, events, samples):
             event(f"escalated:{key}", f"{count}x in 7d")
         else:
             ok = False
+
+    if not DRY_RUN:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        write_jsonl(SAMPLES, samples)
+        write_jsonl(EVENTS, history + new_events)
     return 0 if ok else 1
 
 
