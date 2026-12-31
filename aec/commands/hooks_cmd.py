@@ -100,7 +100,11 @@ def _verify_user() -> None:
     from ..lib.hooks.user_drift import verify_user_hooks
     from ..lib.sources import get_source_dirs
 
-    hooks = verify_user_hooks(Path.home(), get_source_dirs()["skills"])
+    skills_dir = get_source_dirs().get("skills")
+    if skills_dir is None:
+        _console.print("[red]AEC repository not found[/red]: user-global hooks were not checked")
+        raise typer.Exit(1)
+    hooks = verify_user_hooks(Path.home(), skills_dir)
     if not hooks:
         _console.print("[green]ok[/green] no user-global hooks configured")
         return

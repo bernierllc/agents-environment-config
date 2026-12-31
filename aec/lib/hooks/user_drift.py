@@ -172,6 +172,9 @@ def _script_paths(command: str, home: Path, shipped: Dict[str, Path],
     for i, token in enumerate(tokens):
         if i == skill_script:
             continue
+        # The quoted string of `sh -c` is a command line, not a path.
+        if i and re.fullmatch(r"-[a-z]*c", tokens[i - 1]) and re.search(r"\s", token):
+            continue
         if token.startswith("skill:") and i + 1 < len(tokens) and i and tokens[i - 1] == "run-script":
             found.append(home / ".claude" / "skills" / token[len("skill:"):] / "scripts" / tokens[i + 1])
             skill_script = i + 1
@@ -194,6 +197,7 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
     shipped = shipped_guards(skills_dir)
     hooks: List[UserHook] = []
     seen = set()
+    named = set()  # (agent, shipped file name) appearing anywhere in a hook command
 
     for agent, (settings_rels, _) in _USER_CONFIGS.items():
         # Cursor runs user hooks from ~/.cursor; Claude and Gemini run theirs in the project.
@@ -229,6 +233,7 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
                                           detail="malformed hooks entry"))
                     continue
                 wired = True
+                named.update((agent, name) for name in shipped if name in command)
                 try:
                     paths = _script_paths(command, home, shipped, base)
                 except ValueError as exc:
@@ -286,7 +291,11 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
             if name in installed and path not in referenced:
                 extra = _inspect(path, source, agent, "")
                 if extra.status is not Drift.ERROR:
-                    extra.status, extra.detail = Drift.EXTRA, "installed but not wired in settings"
+                    extra.status = Drift.EXTRA
+                    extra.detail = (
+                        "could not tell whether it is wired: a hook command names it in a form "
+                        "this check does not read" if (agent, name) in named
+                        else "installed but not wired in settings")
                 hooks.append(extra)
 
     hooks.extend(

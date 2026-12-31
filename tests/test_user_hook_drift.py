@@ -3,6 +3,9 @@
 import json
 import os
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -338,6 +341,42 @@ def test_relative_claude_path_is_unmanaged_and_extra(home, skills):
     _wire(home, "python3 .claude/hooks/alpha-guard.py")
 
     assert [h.status for h in verify_user_hooks(home, skills)] == [Drift.UNMANAGED, Drift.EXTRA]
+
+
+@pytest.mark.parametrize("settings", [".claude/settings.json", ".cursor/hooks.json"])
+def test_sh_c_wiring_is_extra_but_not_called_unwired(home, skills, settings):
+    agent_dir = settings.split("/")[0]
+    _write(home / agent_dir / "hooks/alpha-guard.py", "HOOK_VERSION = '2.0.0'\n")
+    command = f"sh -c 'python3 ~/{agent_dir}/hooks/alpha-guard.py'"
+    if agent_dir == ".cursor":
+        _cursor(home, command)
+    else:
+        _wire(home, command)
+
+    hooks = verify_user_hooks(home, skills)
+
+    assert [h.status for h in hooks] == [Drift.UNMANAGED, Drift.EXTRA]
+    assert hooks[1].detail.startswith("could not tell")
+
+
+@pytest.mark.parametrize("args", [["doctor"], ["hooks", "verify", "--user"]])
+def test_package_without_the_repo_reports_and_continues(home, tmp_path, args):
+    package = tmp_path / "only-package"
+    shutil.copytree(Path(user_drift.__file__).parents[2], package / "aec",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+
+    result = subprocess.run(
+        [sys.executable, "-m", "aec", *args], cwd=tmp_path, capture_output=True, text=True,
+        env={**os.environ, "PYTHONPATH": str(package), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdin=subprocess.DEVNULL, timeout=120)
+
+    output = result.stdout + result.stderr
+    assert "Traceback" not in output, output
+    assert "AEC repository not found" in output
+    if args == ["doctor"]:
+        assert output.index("Summary") > output.index("User-Global Hooks")
+    else:
+        assert result.returncode == 1
 
 
 def test_cli_reports_drift_without_writing_or_printing_commands(home):

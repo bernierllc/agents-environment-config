@@ -46,7 +46,7 @@ AEC does not repair a hook installed this way. It can report drift from the guar
 | `MISSING` | Settings run a script that is not there, or a guard lacks the second file it ships with | yes |
 | `OUTDATED` | Differs, and its version is lower than the shipped one | yes |
 | `MODIFIED` | Differs any other way, including a copy with no version marker | yes |
-| `EXTRA` | A shipped guard is in an agent's hooks directory but no settings run it | yes |
+| `EXTRA` | A shipped guard is in an agent's hooks directory but no settings run it, or a command names it in a form the check cannot read (the finding says which) | yes |
 | `ERROR` | A settings file, command or script could not be read, `disableAllHooks` turns wired Claude hooks off or is not a boolean (wired or not), or a shipped file is missing from AEC's own catalog | yes |
 
 It exits 1 on any drift and changes nothing; there is no repair option. To fix a finding, compare your file with the shipped source it prints, then copy it over yourself. `aec doctor` reports the same drift. Command text is never printed.
