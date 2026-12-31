@@ -70,9 +70,9 @@ It never touches:
 - Compose projects and plain containers that mount an anonymous volume (the prune of stopped containers would take the volume's data with it). Supabase stacks use named volumes for their data and are still stopped;
 - anything when the Docker CLI points at a non-local endpoint. Every call is pinned to the local unix socket it resolved.
 
-Idle time is tracked across runs in `STOP_IDLE_STATE` (default `~/.local/state/aec/stop-idle-containers.json`); a group seen for the first time starts its clock then.
+Idle time is tracked across runs in `STOP_IDLE_STATE` (default `~/.local/state/aec/stop-idle-containers.json`), keyed by the group and its container ids: a group seen for the first time, or recreated under the same name, starts its clock then.
 
-It only reports what it would stop unless `STOP_IDLE_CONTAINERS=1` is set. Schedule it every 10 minutes (launchd `StartInterval 600` or cron `*/10`) with a `PATH` that includes `docker`, `lsof` and, for Supabase stacks, `supabase`; without the Supabase CLI those stacks are skipped. Exit code 0 means fine (including Docker not running); 1 means a stop failed, `STOP_IDLE_HOURS` is invalid, or the container list or connections could not be read, in which case nothing is stopped.
+It only reports what it would stop unless `STOP_IDLE_CONTAINERS=1` is set. Schedule it every 10 minutes (launchd `StartInterval 600` or cron `*/10`) with a `PATH` that includes `docker`, `lsof` and, for Supabase stacks, `supabase`; without the Supabase CLI those stacks are skipped. Exit code 0 means fine (including Docker not running); 1 means a stop failed, `STOP_IDLE_HOURS` is invalid, Docker is up but did not answer `docker ps`, or the container list or connections could not be read, in which case nothing is stopped.
 
 ### Disk reclaim
 

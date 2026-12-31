@@ -30,6 +30,7 @@ def container(name, labels=None, ports=(), udp=(), auto_remove=False, mounts=())
     port_map.update({f"{p}/udp": [{"HostIp": "0.0.0.0", "HostPort": str(p)}] for p in udp})
     port_map["9999/tcp"] = None  # exposed, not published
     return {
+        "Id": "id-" + name,
         "Name": "/" + name,
         "Config": {"Labels": labels},
         "HostConfig": {"AutoRemove": auto_remove},
@@ -69,7 +70,7 @@ def test_group_containers():
     assert g["container:sidecar"]["ports"] == set()
 
 
-@pytest.mark.parametrize("bad", [{}, "x", [1], [{"Name": 7}]])
+@pytest.mark.parametrize("bad", [{}, "x", [1], [{"Name": 7, "Id": "a"}], [{"Name": "/x"}]])
 def test_group_containers_rejects_a_non_inspect_shape(bad):
     with pytest.raises(ValueError):
         sic.group_containers(bad)
@@ -78,17 +79,30 @@ def test_group_containers_rejects_a_non_inspect_shape(bad):
 def test_decide():
     now = 100 * H
     groups = sic.group_containers(INSPECT)
-    state = {k: now - 3 * H for k in groups}
+    sk = {k: g["state_key"] for k, g in groups.items()}
+    state = {sk[k]: now - 3 * H for k in groups}
     stop, new_state, notes = sic.decide(groups, {54322, 7000}, state, now, 2 * H)
     assert stop == ["compose:app", "container:loose-db"]
-    assert new_state["supabase:shop"] == now           # in use: clock reset (its anon volume is fine)
-    assert new_state["container:lan-db"] == now        # in use by a LAN client
+    assert new_state[sk["supabase:shop"]] == now           # in use: clock reset (its anon volume is fine)
+    assert new_state[sk["container:lan-db"]] == now        # in use by a LAN client
     for skipped in ["container:vitest-boot", "container:dns", "container:scratch-pg", "container:sidecar"]:
-        assert skipped not in new_state
+        assert sk[skipped] not in new_state
     joined = "\n".join(notes)
     assert "--rm" in joined and "UDP" in joined and "anonymous volume" in joined and "no published TCP" in joined
     _, fresh, _ = sic.decide(groups, set(), {}, now, 2 * H)
-    assert fresh["compose:app"] == now                 # first sighting starts the clock
+    assert fresh[sk["compose:app"]] == now                 # first sighting starts the clock
+
+
+def test_a_recreated_group_starts_a_fresh_clock():
+    now = 100 * H
+    old = sic.group_containers(INSPECT)
+    state = {g["state_key"]: now - 3 * H for g in old.values()}
+    recreated = [dict(c, Id=c["Id"] + "-new") if c["Name"] == "/app-db-1" else c for c in INSPECT]
+    groups = sic.group_containers(recreated)
+    assert groups["compose:app"]["state_key"] != old["compose:app"]["state_key"]
+    stop, new_state, _ = sic.decide(groups, set(), state, now, 2 * H)
+    assert "compose:app" not in stop and new_state[groups["compose:app"]["state_key"]] == now
+    assert "container:loose-db" in stop  # unchanged ids keep their idle time
 
 
 @pytest.mark.parametrize("raw", ["-1", "0.5", "abc", "nan", "inf"])
@@ -119,16 +133,17 @@ def test_stop_command(monkeypatch):
 def docker(monkeypatch, tmp_path):
     """Fake machine: every group idle for 3h per the state file; records the commands run."""
     calls = []
-    fake = {"host": "unix:///tmp/docker.sock", "inspect": json.dumps(INSPECT),
+    sock = tmp_path / "docker.sock"
+    sock.write_text("")
+    fake = {"host": f"unix://{sock}", "ps": "id1\nid2\n", "inspect": json.dumps(INSPECT),
             "lsof": subprocess.CalledProcessError(1, ["lsof"], output=LSOF)}  # lsof's partial-permission exit
 
     def fake_run(cmd, env=None, timeout=120):
         calls.append((cmd, env))
         if cmd[:2] == ["docker", "context"]:
             return fake["host"] + "\n"
-        if cmd[:2] == ["docker", "ps"]:
-            return "id1\nid2\n"
-        key = "inspect" if cmd[:2] == ["docker", "inspect"] else "lsof" if cmd[0] == "lsof" else None
+        key = ("inspect" if cmd[:2] == ["docker", "inspect"] else "ps" if cmd[:2] == ["docker", "ps"]
+               else "lsof" if cmd[0] == "lsof" else None)
         if key:
             if isinstance(fake[key], BaseException):
                 raise fake[key]
@@ -142,9 +157,9 @@ def docker(monkeypatch, tmp_path):
     monkeypatch.setenv("STOP_IDLE_HOURS", "2")
     state = tmp_path / "state.json"
     old = sic.time.time() - 3 * H
-    state.write_text(json.dumps({k: old for k in sic.group_containers(INSPECT)}))
+    state.write_text(json.dumps({g["state_key"]: old for g in sic.group_containers(INSPECT).values()}))
     monkeypatch.setattr(sic, "STATE", state)
-    return {"calls": calls, "fake": fake, "state": state}
+    return {"calls": calls, "fake": fake, "state": state, "sock": sock}
 
 
 def stops(calls):
@@ -166,8 +181,10 @@ def test_enabled_stops_idle_groups_on_the_pinned_socket(docker, monkeypatch):
     assert stops(docker["calls"]) == [["docker", "compose", "-p", "app", "stop"], ["docker", "stop", "loose-db"]]
     for cmd, env in docker["calls"]:
         if cmd[0] == "docker" and cmd[1] != "context":
-            assert env["DOCKER_HOST"] == "unix:///tmp/docker.sock" and "DOCKER_CONTEXT" not in env
-    assert set(json.loads(docker["state"].read_text())) == {"supabase:shop", "container:lan-db"}
+            assert env["DOCKER_HOST"] == docker["fake"]["host"] and "DOCKER_CONTEXT" not in env
+    groups = sic.group_containers(INSPECT)
+    assert set(json.loads(docker["state"].read_text())) == {groups[k]["state_key"]
+                                                            for k in ("supabase:shop", "container:lan-db")}
 
 
 def test_remote_endpoint_is_left_alone(docker, monkeypatch):
@@ -203,7 +220,9 @@ def test_unreadable_inputs_stop_nothing(docker, monkeypatch, capsys, which, valu
 
 def test_bad_state_entries_never_read_as_idle(docker, monkeypatch, capsys):
     monkeypatch.setattr(sic, "ENABLED", True)
-    docker["state"].write_text('{"compose:app": true, "container:loose-db": null}')
+    groups = sic.group_containers(INSPECT)
+    docker["state"].write_text(json.dumps({groups["compose:app"]["state_key"]: True,
+                                           groups["container:loose-db"]["state_key"]: None}))
     assert sic.main() == 0
     assert stops(docker["calls"]) == []  # clocks restart now instead of reading as idle since 1970
     assert capsys.readouterr().out.count("dropping bad state entry") == 2
@@ -221,9 +240,32 @@ def test_failed_stop_exits_1_and_keeps_state(docker, monkeypatch, capsys):
     monkeypatch.setattr(sic, "run", failing)
     assert sic.main() == 1
     assert "no such container" in capsys.readouterr().err
-    assert "container:loose-db" in json.loads(docker["state"].read_text())
+    assert sic.group_containers(INSPECT)["container:loose-db"]["state_key"] in json.loads(docker["state"].read_text())
 
 
 def test_failure_log_names_the_command_not_its_argv():
     e = subprocess.TimeoutExpired(["docker", "compose", "-p", "app", "stop"], 300, stderr=b"still stopping\n")
     assert sic.why(e) == "docker timed out after 300s: still stopping"
+
+
+@pytest.mark.parametrize("how", ["no socket", "refused"])
+def test_docker_not_running_exits_0(docker, monkeypatch, how):
+    monkeypatch.setattr(sic, "ENABLED", True)
+    if how == "no socket":
+        docker["sock"].unlink()
+    else:
+        docker["fake"]["ps"] = subprocess.CalledProcessError(
+            1, ["docker", "ps"], stderr="failed to connect to the docker API at unix:///x.sock; check if the path "
+                                        "is correct and if the daemon is running: connect: connection refused")
+    assert sic.main() == 0
+    assert stops(docker["calls"]) == []
+
+
+@pytest.mark.parametrize("err", [subprocess.TimeoutExpired(["docker", "ps"], 30),
+                                 subprocess.CalledProcessError(1, ["docker", "ps"], stderr="permission denied")])
+def test_docker_not_answering_exits_1(docker, monkeypatch, capsys, err):
+    monkeypatch.setattr(sic, "ENABLED", True)
+    docker["fake"]["ps"] = err
+    assert sic.main() == 1
+    assert stops(docker["calls"]) == []
+    assert "stopping nothing" in capsys.readouterr().err

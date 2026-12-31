@@ -18,7 +18,8 @@ Containers are judged and stopped as groups:
 - any other container -> `docker stop <name>`.
 
 A group is stopped once no sample has seen a connection for STOP_IDLE_HOURS (default 2, at least 1),
-measured across runs in a small state file. Never touched: groups with no published TCP ports (no
+measured across runs in a small state file keyed by the group and its container ids, so a
+project recreated under the same name starts a fresh clock. Never touched: groups with no published TCP ports (no
 signal), with a published UDP port (lsof cannot show UDP use), with an --rm container (stopping
 deletes it), Compose or plain containers that mount an anonymous volume (a docker prune of stopped
 containers would take the volume's data with it), and anything when the Docker CLI points at a
@@ -26,12 +27,13 @@ non-local endpoint (unix socket only, pinned for every call).
 
 It only reports what it would stop unless STOP_IDLE_CONTAINERS=1. Env: STOP_IDLE_HOURS,
 STOP_IDLE_STATE (state file, default ~/.local/state/aec/stop-idle-containers.json).
-Exit 0 ok (including Docker not running), 1 a stop failed or the inputs could not be read (then
-nothing is stopped).
+Exit 0 ok (including Docker not running), 1 a stop failed, Docker did not answer, or the inputs
+could not be read (then nothing is stopped).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -47,6 +49,7 @@ ENABLED = os.environ.get("STOP_IDLE_CONTAINERS") == "1"
 STATE = Path(os.environ.get("STOP_IDLE_STATE",
                             str(Path.home() / ".local/state/aec/stop-idle-containers.json")))
 ANON_VOLUME = re.compile(r"[0-9a-f]{64}")
+NOT_RUNNING = re.compile(r"Cannot connect to the Docker daemon|failed to connect to the docker API")
 
 
 # ---------- pure (covered by tests/test_stop_idle_containers.py) ----------
@@ -71,12 +74,13 @@ def active_ports(lsof_text: str) -> Set[int]:
 
 
 def group_containers(inspect: list) -> Dict[str, dict]:
-    """`docker inspect <running ids>` -> {group key: {kind, target, names, ports, udp, auto_remove, anon}}.
+    """`docker inspect <running ids>` -> {group key: {kind, target, names, ports, udp, auto_remove, anon,
+    state_key}}. state_key is the group key plus a hash of its container ids.
 
     Raises ValueError when the JSON does not have docker inspect's shape.
     """
     if not isinstance(inspect, list) or not all(isinstance(c, dict) and isinstance(c.get("Name"), str)
-                                                for c in inspect):
+                                                and isinstance(c.get("Id"), str) for c in inspect):
         raise ValueError("docker inspect did not return a list of containers")
     groups: Dict[str, dict] = {}
     for c in inspect:
@@ -88,9 +92,11 @@ def group_containers(inspect: list) -> Dict[str, dict]:
             kind, target = "compose", labels["com.docker.compose.project"]
         else:
             kind, target = "container", name
-        g = groups.setdefault(f"{kind}:{target}", {"kind": kind, "target": target, "names": [], "ports": set(),
-                                                   "udp": False, "auto_remove": False, "anon": False})
+        g = groups.setdefault(f"{kind}:{target}", {"kind": kind, "target": target, "names": [], "ids": [],
+                                                   "ports": set(), "udp": False, "auto_remove": False,
+                                                   "anon": False})
         g["names"].append(name)
+        g["ids"].append(c["Id"])
         g["auto_remove"] |= bool((c.get("HostConfig") or {}).get("AutoRemove"))
         g["anon"] |= any(m.get("Type") == "volume" and bool(ANON_VOLUME.fullmatch(str(m.get("Name", ""))))
                          for m in c.get("Mounts") or [])
@@ -100,11 +106,13 @@ def group_containers(inspect: list) -> Dict[str, dict]:
                 g["udp"] = True
             elif spec.endswith("/tcp"):
                 g["ports"].update(int(b["HostPort"]) for b in published)
+    for key, g in groups.items():
+        g["state_key"] = f"{key}#{hashlib.sha256(' '.join(sorted(g['ids'])).encode()).hexdigest()[:12]}"
     return groups
 
 
 def load_state(text: str) -> Tuple[Dict[str, float], List[str]]:
-    """State file -> ({group key: last time seen in use}, notes about entries dropped)."""
+    """State file -> ({state key: last time seen in use}, notes about entries dropped)."""
     try:
         raw = json.loads(text)
     except json.JSONDecodeError:
@@ -122,7 +130,9 @@ def load_state(text: str) -> Tuple[Dict[str, float], List[str]]:
 
 def decide(groups: Dict[str, dict], active: Set[int], state: Dict[str, float], now: float,
            idle_s: float) -> Tuple[List[str], Dict[str, float], List[str]]:
-    """-> (keys to stop, new state {key: last time in use}, skip notes). Unknown groups start now."""
+    """-> (group keys to stop, new state {state key: last time in use}, skip notes).
+
+    A group not in the state (new, or recreated with new container ids) starts its clock now."""
     stop, notes, new_state = [], [], {}
     for key, g in sorted(groups.items()):
         if g["auto_remove"]:
@@ -137,8 +147,8 @@ def decide(groups: Dict[str, dict], active: Set[int], state: Dict[str, float], n
         if not g["ports"]:
             notes.append(f"skip {key}: no published TCP ports, so no way to tell it is idle")
             continue
-        last = now if g["ports"] & active else state.get(key, now)
-        new_state[key] = last
+        last = now if g["ports"] & active else state.get(g["state_key"], now)
+        new_state[g["state_key"]] = last
         if now - last >= idle_s:
             stop.append(key)
     return stop, new_state, notes
@@ -218,11 +228,20 @@ def main() -> int:
         return 0
     env = {**os.environ, "DOCKER_HOST": endpoint}  # every later call, supabase included, hits this socket
     env.pop("DOCKER_CONTEXT", None)
+    if not os.path.exists(endpoint[len("unix://"):]):
+        print("stop-idle-containers: Docker not running (no socket), nothing to do")
+        return 0
     try:
         ids = run(["docker", "ps", "-q", "--no-trunc"], env, 30).split()
-    except (subprocess.SubprocessError, OSError) as e:
-        print(f"stop-idle-containers: Docker not running ({why(e)}), nothing to do")
-        return 0
+    except subprocess.CalledProcessError as e:
+        if NOT_RUNNING.search(e.stderr or ""):  # a stale socket left by a stopped VM
+            print("stop-idle-containers: Docker not running, nothing to do")
+            return 0
+        print(f"stop-idle-containers: docker ps failed, stopping nothing: {why(e)}", file=sys.stderr)
+        return 1
+    except (subprocess.SubprocessError, OSError) as e:  # a timeout means Docker is up but not answering
+        print(f"stop-idle-containers: docker ps failed, stopping nothing: {why(e)}", file=sys.stderr)
+        return 1
     try:
         groups = group_containers(json.loads(run(["docker", "inspect", *ids], env, 60))) if ids else {}
         active = read_lsof()
@@ -239,7 +258,7 @@ def main() -> int:
     ok = True
     for key in stop:
         g = groups[key]
-        idle_h = (now - new_state[key]) / 3600
+        idle_h = (now - new_state[g["state_key"]]) / 3600
         cmd = stop_command(g)
         if cmd is None:
             print(f"skip {key}: idle {idle_h:.1f}h but the supabase CLI is not on PATH")
@@ -250,7 +269,7 @@ def main() -> int:
         try:
             run(cmd, env, 300)
             print(f"stopped {key} (idle {idle_h:.1f}h; {len(g['names'])} containers)")
-            del new_state[key]
+            del new_state[g["state_key"]]
         except (subprocess.SubprocessError, OSError) as e:
             print(f"FAILED to stop {key}: {why(e)}", file=sys.stderr)
             ok = False
