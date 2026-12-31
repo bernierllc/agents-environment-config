@@ -64,6 +64,11 @@ description: An example rule
 """
 
 
+@pytest.fixture(autouse=True)
+def _outside_this_repo(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # apply records a marker in the current repo
+
+
 def _config(*, pin, version="1.0.0", trust_mode="unsigned", trust_extra="", url=SOURCE_URL):
     return CONFIG.format(
         version=version, trust_mode=trust_mode, trust_extra=trust_extra, url=url, pin=pin

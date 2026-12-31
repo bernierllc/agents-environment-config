@@ -130,8 +130,8 @@ Use a second scratch repo holding `.agent-rules/team/example-rule.md` (`name: ex
 ### Repos behind their org
 1. Run `aec org apply --yes` inside two scratch repos. Each gets `.aec/org-applied.json`, and `git status` does not show it.
 2. Push a new `config_version` and run `aec update`. `aec org status` lists both repos, and `aec org check --session-start` inside one says it is behind.
-3. `aec org apply --yes --org my-org --repo-only` in the first repo: only the second is still behind. `--all-repos` clears both.
-4. Enroll with `--delivery managed`: no marker is written and no repo is flagged. Re-enrolling an already applied org this way also removes its markers.
+3. `aec org apply --yes --org my-org --repo-only` in the first repo: only the second is still behind. `aec org apply --yes --all-repos` clears both.
+4. Enroll with `--delivery managed`: no marker is written and no repo is flagged. Re-enrolling an already applied org this way also removes its markers from the repos on this machine's list, tracked repos and the current repo. `aec install --org-config <source> --allow-unsigned --yes` inside a repo writes the marker too.
 
 ## Hook resource setup
 

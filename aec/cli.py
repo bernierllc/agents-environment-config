@@ -1,6 +1,7 @@
 """Main CLI dispatcher for aec."""
 
 import sys
+from pathlib import Path
 from typing import List, Optional
 
 import typer
@@ -213,8 +214,8 @@ def install_cmd(
     """Run full setup (no arguments), install a skill, rule, agent, or MCP server,
     or apply an org config with --org-config."""
     if org_config:
-        from .commands.org import exit_for_outcome, perform_enroll
-        from .lib.org_config import OrgPaths
+        from .commands.org import EXIT_VALIDATION, exit_for_outcome, perform_enroll, record_checkouts
+        from .lib.org_config import OrgPaths, checkouts
         from .lib.org_config.apply import apply_org_policy
 
         from .commands.org import OrgBusyError, org_operation
@@ -225,10 +226,15 @@ def install_cmd(
             with org_operation(org_paths):  # enroll and apply under one lock
                 perform_enroll(org_config, allow_unsigned=allow_unsigned, yes=yes)
                 outcome = apply_org_policy(org_paths, confirm=confirm)
+                recorded = outcome.skipped_reason is not None or record_checkouts(
+                    org_paths, set(), checkouts.repo_root(Path.cwd()), None
+                )
         except OrgBusyError as exc:
             Console.error(str(exc))
             raise typer.Exit(code=1) from exc
         exit_for_outcome(outcome)
+        if not recorded:
+            raise typer.Exit(code=EXIT_VALIDATION)
         return
     if not item_type and not name:
         from .commands.install import install

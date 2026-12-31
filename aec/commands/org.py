@@ -15,6 +15,7 @@ from typing import Annotated, Optional
 
 import typer
 
+from ..lib.scope import get_all_tracked_repos
 from ..lib.org_config import (
     OrgConfigCryptoUnavailable,
     OrgConfigError,
@@ -436,7 +437,10 @@ def _enroll_from(
         # A managed org is never flagged, so markers from an earlier self delivery are removed.
         try:
             with org_operation(paths):
-                for root in checkouts.forget(paths, config.org_id):
+                # The list of applied repos can be lost, so tracked repos and this one are searched too.
+                current = checkouts.repo_root(Path.cwd())
+                others = [*get_all_tracked_repos(), *([current] if current else [])]
+                for root in checkouts.forget(paths, config.org_id, others):
                     typer.echo(f"warning: could not remove the org marker in {root}", err=True)
         except (OrgBusyError, OrgConfigError, OSError) as exc:  # the enrollment stands
             typer.echo(f"warning: could not remove this org's repo markers: {exc}", err=True)
@@ -1410,7 +1414,7 @@ def _apply_cmd_locked(paths: OrgPaths, decline, managed, dry_run, yes, only, cur
     finally:
         for snapshot in backups.values():  # empty once committed
             snapshot.restore()
-    recorded = outcome.skipped_reason is not None or _record_checkouts(paths, only, current, scope)
+    recorded = outcome.skipped_reason is not None or record_checkouts(paths, only, current, scope)
     exit_for_outcome(outcome)
     if not recorded:
         raise typer.Exit(code=EXIT_VALIDATION)
@@ -1436,7 +1440,7 @@ def _ask_scope(org_id: str, behind: int) -> str:
     ).strip()
 
 
-def _record_checkouts(paths: OrgPaths, only: set, current: Optional[Path], scope: Optional[str]) -> bool:
+def record_checkouts(paths: OrgPaths, only: set, current: Optional[Path], scope: Optional[str]) -> bool:
     """Mark the checkouts that now have each applied org's revision. False if any failed."""
     ok, wrote = True, False
     for enrolled in discover_enrolled_orgs(paths):

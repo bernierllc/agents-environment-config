@@ -66,10 +66,12 @@ def drop(paths: OrgPaths, org_id: str, root: Path) -> None:
     atomic_write_json(_index_path(paths), index)
 
 
-def forget(paths: OrgPaths, org_id: str) -> list[Path]:
-    """Remove the org from every recorded checkout's marker. Returns those that failed; they stay listed."""
+def forget(paths: OrgPaths, org_id: str, others: Iterable[Path] = ()) -> list[Path]:
+    """Remove the org from the marker of every recorded checkout and of ``others``.
+
+    Returns those that failed; they stay listed."""
     failed: list[Path] = []
-    for root in recorded(paths, org_id):
+    for root in dict.fromkeys([*recorded(paths, org_id), *others]):
         try:
             marker = read_marker(root)
             if marker.pop(org_id, None) is None:

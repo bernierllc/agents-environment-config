@@ -416,3 +416,27 @@ def test_yes_on_a_terminal_still_asks_the_repo_scope(remote, paths, two, home, m
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Just this repo or all repos" in result.stdout
     assert [_state(paths, repo) for repo in two] == ["current", "current"]
+
+
+def test_managed_switch_removes_the_marker_when_the_list_is_lost(remote, paths, two, monkeypatch):
+    (paths.orgs_dir / "org-checkouts.json").unlink()
+    monkeypatch.chdir(two[0])
+
+    result = runner.invoke(
+        app, ["org", "enroll", SOURCE, "--allow-unsigned", "--yes", "--delivery", "managed"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert not (two[0] / checkouts.MARKER).exists()
+
+
+def test_install_with_org_config_records_the_repo(remote, paths, tmp_path, monkeypatch):
+    commit_file(remote, "org/my-org.yaml", UNSIGNED.format(version="1.0.0"))
+    repo = _repo(tmp_path / "my-project")
+    monkeypatch.chdir(repo)
+
+    result = runner.invoke(app, ["install", "--org-config", SOURCE, "--allow-unsigned", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert _state(paths, repo) == "current"
+    assert checkouts.recorded(paths, "my-org") == [repo]

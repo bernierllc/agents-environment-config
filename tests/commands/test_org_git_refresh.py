@@ -70,6 +70,11 @@ except ImportError:  # signed-mode tests need the crypto extra
 needs_nacl = pytest.mark.skipif(nacl_signing is None, reason="PyNaCl not installed")
 
 
+@pytest.fixture(autouse=True)
+def _outside_this_repo(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)  # apply records a marker in the current repo
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     h = tmp_path / "home"

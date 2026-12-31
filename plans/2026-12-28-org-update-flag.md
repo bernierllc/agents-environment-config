@@ -69,7 +69,8 @@ and in `aec org check`; the missing piece is evidence of which org revision each
    aec org is installed to?" `--repo-only` / `--all-repos` answer it unattended; with neither and no tty, apply the
    current repo only and say so. The question and the approval are per org: with several orgs pending, apply asks
    about each in turn, and `--org <id>` (repeatable) limits the run to the named orgs. Unattended, an org with a
-   staged review is applied only when named with `--org`; the others are listed as pending and left untouched.
+   staged review is applied only when named with `--org`. A run that names no org while one is staged lists the
+   pending orgs, applies nothing and exits 14.
    "All repos" means recorded checkouts only. The durable list is a per-machine index, `org-checkouts.json` in the
    org state directory, mapping `org_id` to checkout paths; apply adds a path there in the same step that writes
    the checkout's marker, so a clone outside any discovery root is found from any other clone on that machine.
