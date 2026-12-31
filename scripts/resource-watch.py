@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""Hourly memory/disk watch for a Mac dev machine (run it from a LaunchAgent with StartInterval 3600).
+
+Each run:
+1. Samples every process's memory footprint (top's MEM, which includes compressed pages; ps RSS
+   does not, so a leaker that has been compressed looks small there), swap, memory-pressure free %
+   and disk free % (a trend only: cleanup-hung-processes.sh owns low-disk alerts), and appends the
+   sample to samples.jsonl (kept 7 days).
+2. Restarts any of your own launchd services (label prefixes in RESOURCE_WATCH_RESTART_PREFIXES,
+   comma-separated; unset means none) whose process tree is over RESTART_CEILING_MB.
+   `launchctl kickstart -k` is the service's own restart path: reversible, no state lost beyond the
+   process. Motivating incident: a local MCP server grew to ~6 GB in 12 days and exhausted swap.
+3. Under memory pressure, notifies with the top consumers (the Colima/Docker VM included). It
+   reports; it never kills or stops anything else.
+4. Records every action in events.jsonl. When one event key recurs ESCALATE_AFTER times within
+   7 days, the cleanup is treating a symptom: it reports the key with its evidence, once per key per
+   7 days, so someone fixes the root cause. The report goes to RESOURCE_WATCH_ESCALATE_CMD (run with
+   bash, report on stdin, key in $RESOURCE_WATCH_KEY; e.g. a script that files an issue), else to a
+   notification and recurring.log in the log dir.
+
+A run holds a lock on the log dir and touches the lock file, so a second run started while one is
+going skips (exit 0), or exits 1 when the holder has run for over 3 hours (wedged).
+Env: RESOURCE_WATCH_DRY_RUN=1 prints actions without taking them and writes nothing to disk;
+RESOURCE_WATCH_DIR sets the log dir (default ~/Library/Logs/resource-watch).
+Exit 0 ok (including a skip); 1 an action, notification or report failed, the machine could not be
+sampled, a setting is invalid, or the lock holder looks wedged.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+LOG_DIR = Path(os.environ.get("RESOURCE_WATCH_DIR") or str(Path.home() / "Library/Logs/resource-watch"))
+SAMPLES = LOG_DIR / "samples.jsonl"
+EVENTS = LOG_DIR / "events.jsonl"
+RESTART_PREFIXES = tuple(p.strip() for p in os.environ.get("RESOURCE_WATCH_RESTART_PREFIXES", "").split(",")
+                         if p.strip())
+CEILING_RAW = os.environ.get("RESOURCE_WATCH_RESTART_CEILING_MB", "2048")
+_c = CEILING_RAW.strip()
+# isdecimal on ASCII only: "²".isdigit() is True but int() rejects it; 0 would restart every service
+RESTART_CEILING_MB = int(_c) if _c.isascii() and _c.isdecimal() and int(_c) > 0 else None  # None: exit 1
+SWAP_PRESSURE_PCT = 80
+FREE_PRESSURE_PCT = 20
+ESCALATE_AFTER = 3
+WINDOW_S = 7 * 86400
+ESCALATE_CMD = os.environ.get("RESOURCE_WATCH_ESCALATE_CMD", "")
+RECURRING_MAX_BYTES = 1048576  # recurring.log rotates to a single recurring.log.1 past this
+WEDGED_S = 3 * 3600  # three hourly runs
+DRY_RUN = os.environ.get("RESOURCE_WATCH_DRY_RUN") == "1"
+
+
+# ---------- parsers (pure; covered by tests/test_resource_watch.py) ----------
+
+def mem_to_mb(text: str) -> float:
+    """top MEM column: '8213M', '959K', '1.2G', '2053M+', '0B' -> MB."""
+    m = re.match(r"^([\d.]+)([BKMG])", text.strip())
+    if not m:
+        raise ValueError(f"unparsable top MEM value: {text!r}")
+    n, unit = float(m.group(1)), m.group(2)
+    return {"B": n / 1048576, "K": n / 1024, "M": n, "G": n * 1024}[unit]
+
+
+def parse_top(text: str) -> Dict[int, Tuple[float, str]]:
+    """`top -l 1 -o mem -stats pid,mem,command` (every process) -> {pid: (mb, command)}."""
+    out: Dict[int, Tuple[float, str]] = {}
+    rows = text.splitlines()
+    try:
+        start = next(i for i, r in enumerate(rows) if re.match(r"^PID\s+MEM\s+COMMAND", r)) + 1
+    except StopIteration:
+        raise ValueError("top output has no 'PID MEM COMMAND' header")
+    for row in rows[start:]:
+        parts = row.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit():
+            out[int(parts[0])] = (mem_to_mb(parts[1]), parts[2].strip())
+    return out
+
+
+def parse_launchctl(text: str) -> Dict[int, str]:
+    """`launchctl list` -> {pid: label} for loaded jobs that have a running pid."""
+    out = {}
+    for row in text.splitlines()[1:]:
+        parts = row.split("\t")
+        if len(parts) == 3 and parts[0].isdigit():
+            out[int(parts[0])] = parts[2]
+    return out
+
+
+def parse_ps(text: str) -> Tuple[Dict[int, int], Dict[int, str]]:
+    """`ps -axo pid=,ppid=,comm=` -> ({pid: ppid}, {pid: executable name}).
+
+    top truncates COMMAND to 16 chars ('Google Chrome He'); comm is the full executable path."""
+    ppids: Dict[int, int] = {}
+    names: Dict[int, str] = {}
+    for row in text.splitlines():
+        parts = row.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            ppids[int(parts[0])] = int(parts[1])
+            if len(parts) == 3:
+                names[int(parts[0])] = parts[2].strip().rsplit("/", 1)[-1]
+    return ppids, names
+
+
+def label_footprints(top: Dict[int, Tuple[float, str]], ppids: Dict[int, int],
+                     labels: Dict[int, str]) -> Dict[str, float]:
+    """Sum each launchd job's footprint over its whole process tree (e.g. a job that runs npm -> node)."""
+    out: Dict[str, float] = {}
+    for pid, (mb, _cmd) in top.items():
+        cur, seen = pid, set()
+        while cur and cur not in labels and cur not in seen and cur != 1:
+            seen.add(cur)
+            cur = ppids.get(cur, 0)
+        if cur in labels:
+            out[labels[cur]] = out.get(labels[cur], 0.0) + mb
+    return out
+
+
+def restart_eligible(label: str, prefixes: Tuple[str, ...]) -> bool:
+    """Prefix match on whole label segments: 'com.example' matches com.example.x, never com.exampleevil."""
+    return any(label == p.rstrip(".") or label.startswith(p if p.endswith(".") else p + ".") for p in prefixes)
+
+
+def parse_swap(text: str) -> Tuple[float, float]:
+    """`sysctl vm.swapusage` -> (used_mb, total_mb)."""
+    total = re.search(r"total = ([\d.]+)M", text)
+    used = re.search(r"used = ([\d.]+)M", text)
+    if not (total and used):
+        raise ValueError(f"unparsable vm.swapusage: {text!r}")
+    return float(used.group(1)), float(total.group(1))
+
+
+def parse_free_pct(text: str) -> int:
+    """`memory_pressure` last line 'System-wide memory free percentage: 58%' -> 58."""
+    m = re.search(r"free percentage:\s*(\d+)%", text)
+    if not m:
+        raise ValueError("memory_pressure output has no free percentage")
+    return int(m.group(1))
+
+
+def due_escalations(events: List[dict], now: float) -> List[Tuple[str, int]]:
+    """Keys that recurred ESCALATE_AFTER+ times in the window and were not escalated in it."""
+    recent = [e for e in events if now - e["ts"] <= WINDOW_S]
+    escalated = {e["key"][len("escalated:"):] for e in recent if e["key"].startswith("escalated:")}
+    counts: Dict[str, int] = {}
+    for e in recent:
+        if not e["key"].startswith("escalated:"):
+            counts[e["key"]] = counts.get(e["key"], 0) + 1
+    return sorted((k, n) for k, n in counts.items() if n >= ESCALATE_AFTER and k not in escalated)
+
+
+# ---------- side effects ----------
+
+def run(cmd: List[str], timeout: int = 60, stdin: Optional[str] = None, env: Optional[dict] = None) -> str:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True,
+                          input=stdin, env=env).stdout
+
+
+def why(e: Exception) -> str:
+    """Why a command failed: its name (never its argv, which may carry a token), exit status, stderr tail."""
+    cmd = getattr(e, "cmd", None)
+    if cmd:
+        name = os.path.basename(cmd[0] if isinstance(cmd, (list, tuple)) else str(cmd).split()[0])
+        what = (f"{name} timed out after {e.timeout}s" if isinstance(e, subprocess.TimeoutExpired)
+                else f"{name} exited {getattr(e, 'returncode', '?')}")
+    else:
+        what = str(e)
+    err = getattr(e, "stderr", None) or ""
+    if isinstance(err, bytes):  # TimeoutExpired carries bytes even with text=True
+        err = err.decode(errors="replace")
+    err = err.strip()
+    return f"{what}: {err[-300:]}" if err else what
+
+
+def is_num(v) -> bool:
+    """A finite number; bool is not one here even though Python says it is."""
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:  # an int too big for a float (JSON allows any number of digits)
+        return False
+
+
+CLOCK_SKEW_S = 300
+
+
+def is_ts(v) -> bool:
+    """A time not in the future (beyond clock skew): a future row would count as recent for years.
+
+    That also keeps it well inside what time.gmtime() can format."""
+    return is_num(v) and 0 <= v <= time.time() + CLOCK_SKEW_S
+
+
+EVENT_SHAPE: Dict[str, Callable[[object], bool]] = {"ts": is_ts, "key": lambda v: isinstance(v, str)}
+SAMPLE_SHAPE: Dict[str, Callable[[object], bool]] = {
+    "ts": is_ts,
+    "labels": lambda v: isinstance(v, dict) and all(isinstance(k, str) and is_num(n) and n >= 0
+                                                    for k, n in v.items()),
+    "swap_used_mb": lambda v: is_num(v) and v >= 0, "swap_total_mb": lambda v: is_num(v) and v >= 0,
+    "mem_free_pct": lambda v: is_num(v) and 0 <= v <= 100, "disk_free_pct": lambda v: is_num(v) and 0 <= v <= 100,
+}
+
+
+def has_shape(row, shape: Dict[str, Callable[[object], bool]]) -> bool:
+    """Every field present and passing its check, so the rules and evidence() can trust the row."""
+    return isinstance(row, dict) and all(check(row.get(k)) for k, check in shape.items())
+
+
+def read_jsonl(path: Path, shape: Dict[str, Callable[[object], bool]]) -> List[dict]:
+    """Rows of the given shape; anything else is logged, skipped, and dropped on the next write."""
+    if not path.exists():
+        return []
+    out = []
+    # undecodable bytes become U+FFFD instead of aborting the run; such a line then fails the checks below
+    for line in path.read_text(errors="replace").splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            print(f"skipping corrupt line in {path}: {line[:80]!r}", file=sys.stderr)
+            continue
+        if has_shape(row, shape):
+            out.append(row)
+        else:
+            print(f"skipping malformed row in {path}: {line[:80]!r}", file=sys.stderr)
+    return out
+
+
+def write_jsonl(path: Path, rows: List[dict]) -> None:
+    """Write beside the file, then rename over it, so a kill mid-write never loses the log.
+
+    A kill before the rename leaves <name>.tmp beside an intact log; the next run's write
+    overwrites and renames it, so nothing needs cleaning up. The run lock in main() keeps two
+    runs from sharing the .tmp."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    os.replace(tmp, path)
+
+
+# Text goes in as argv, never spliced into the script, so no quoting or non-ASCII text can break it.
+NOTIFY_SCRIPT = ["-e", "on run argv", "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+                 "-e", "end run", "--"]  # `--`: a message starting with "-" is not an osascript flag
+
+
+def notify(title: str, msg: str) -> bool:
+    print(f"NOTIFY {title}: {msg}")
+    if DRY_RUN:
+        return True
+    try:
+        run(["osascript", *NOTIFY_SCRIPT, msg, title], 15)
+        return True
+    except (subprocess.SubprocessError, OSError) as e:
+        print(f"notification failed: {why(e)}", file=sys.stderr)
+        return False
+
+
+def act(desc: str, cmd: List[str]) -> bool:
+    print(("DRY-RUN would: " if DRY_RUN else "ACTION: ") + desc)
+    if DRY_RUN:
+        return True
+    try:
+        run(cmd, 120)
+        return True
+    except (subprocess.SubprocessError, OSError) as e:
+        print(f"ACTION FAILED: {desc}: {why(e)}", file=sys.stderr)
+        return False
+
+
+def evidence(key: str, events: List[dict], samples: List[dict]) -> str:
+    hits = [e for e in events if e["key"] == key]
+    lines = [f"- {time.strftime('%m-%d %H:%MZ', time.gmtime(e['ts']))} {e.get('detail', '')}" for e in hits[-6:]]
+    if key.startswith("restart:"):
+        label = key.split(":", 1)[1]
+        peak = max((s["labels"].get(label, 0) for s in samples), default=0)
+        lines.append(f"- peak footprint in 7d of samples: {peak:.0f} MB")
+    if key == "pressure" and samples:
+        last = samples[-1]
+        lines.append(f"- latest: swap {last['swap_used_mb']:.0f}/{last['swap_total_mb']:.0f} MB, "
+                     f"mem free {last['mem_free_pct']}%, disk free {last['disk_free_pct']}%")
+    return "\n".join(lines)
+
+
+BETTER = {
+    "restart": "the service leaks memory and the watcher keeps restarting it; find the leak or pin a fixed "
+               "version, or give the job a launchd memory limit, so restarts stop being the fix",
+    "pressure": "memory keeps running out; cut what runs by default (idle Supabase stacks, Colima VM size, "
+                "parallel sessions) instead of relying on cleanup",
+}
+
+
+REPORT_HEADER = re.compile(r"^== .* key=(\S+) ts=(\d+)$", re.M)
+
+
+def reported_recently(key: str, now: float) -> bool:
+    """recurring.log (or its .1) already holds a report for key from the last 7 days."""
+    for path in (LOG_DIR / "recurring.log.1", LOG_DIR / "recurring.log"):
+        if path.exists() and any(k == key and now - int(ts) <= WINDOW_S
+                                 for k, ts in REPORT_HEADER.findall(path.read_text(errors="replace"))):
+            return True
+    return False
+
+
+def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> Tuple[bool, bool]:
+    """-> (recorded, ok). Recorded means the report reached its destination, so the key is marked
+    escalated and not reported again for 7 days; ok False fails the run."""
+    kind = key.split(":", 1)[0]
+    body = (f"BETTER PRACTICE: '{key}' recurred {count}x in 7 days on {os.uname().nodename} "
+            f"(resource-watch). {BETTER.get(kind, 'recurring cleanup means a root cause is unfixed')}.\n\n"
+            f"Evidence:\n{evidence(key, events, samples)}\n")
+    print(("DRY-RUN would escalate:\n" if DRY_RUN else "Escalating:\n") + body)
+    if DRY_RUN:
+        return True, True
+    # recurring.log is the durable sent record on both paths, so a crash that loses the escalated:
+    # marker in events.jsonl does not report again
+    if reported_recently(key, time.time()):
+        print(f"{key} already reported within 7 days (recurring.log); recording it without reporting again")
+        return True, True
+    log = LOG_DIR / "recurring.log"
+
+    def record(text: str) -> None:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        if log.exists() and log.stat().st_size > RECURRING_MAX_BYTES:
+            os.replace(log, log.with_name("recurring.log.1"))
+        with log.open("a") as f:
+            f.write(f"== {time.strftime('%F %T')} key={key} ts={int(time.time())}\n{text}\n")
+
+    if not ESCALATE_CMD:
+        try:
+            record(body)
+        except OSError as e:
+            print(f"could not write the report for {key} to {log}: {why(e)}", file=sys.stderr)
+            notify("resource-watch", f"'{key}' recurred {count}x in 7d; could not write {log}")
+            return False, False
+        # the report is in the log, so it is recorded even if the banner pointing at it fails
+        return True, notify("resource-watch", f"'{key}' recurred {count}x in 7d; see {log}")
+    try:
+        run(["/bin/bash", "-c", ESCALATE_CMD], 120, stdin=body, env={**os.environ, "RESOURCE_WATCH_KEY": key})
+    except (subprocess.SubprocessError, OSError) as e:
+        print(f"escalation command failed for {key}: {why(e)}", file=sys.stderr)
+        notify("resource-watch", f"'{key}' recurred {count}x in 7d; escalation failed, see {LOG_DIR}")
+        return False, False
+    # at-least-once: recorded only after the command succeeds, so a crash in between can send it
+    # twice; a duplicate report beats a lost one
+    try:
+        record("sent to RESOURCE_WATCH_ESCALATE_CMD\n" + body)
+    except OSError as e:  # sent, so still recorded (the escalated: marker stops a resend); the run fails
+        print(f"{key} was sent but could not be written to {log}: {why(e)}", file=sys.stderr)
+        return True, False
+    return True, True
+
+
+def main() -> int:
+    if RESTART_CEILING_MB is None:
+        print(f"resource-watch: RESOURCE_WATCH_RESTART_CEILING_MB must be a whole number of MB above 0, got {CEILING_RAW!r}",
+              file=sys.stderr)
+        return 1
+    if DRY_RUN:
+        return run_once()
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = LOG_DIR / ".lock"
+    with lock_path.open("a") as lock:  # "a": a skipper must not truncate the holder's start time
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # skippers only read the holder's start time (the lock file's mtime), so they cannot race
+            # each other; a stale mtime is checked again after a second, in case the holder has just
+            # taken the lock and not touched it yet
+            # shortcut: anything that touches .lock (or dates it ahead) hides a wedged holder; upgrade to a
+            # holder heartbeat if wedges are ever seen in practice
+            age = time.time() - lock_path.stat().st_mtime
+            if age > WEDGED_S:
+                time.sleep(1)
+                age = time.time() - lock_path.stat().st_mtime
+            if age > WEDGED_S:
+                print(f"resource-watch: the run holding the lock started {age / 3600:.1f}h ago and looks wedged",
+                      file=sys.stderr)
+                return 1
+            print("resource-watch: another run holds the lock; skipping this one")
+            return 0
+        os.utime(lock_path)  # the start time a skipper reads
+        return run_once()
+
+
+def run_once() -> int:
+    now = time.time()
+    ok = True
+    print(f"== {time.strftime('%F %T')} resource-watch{' (dry run)' if DRY_RUN else ''}")
+
+    try:
+        top = parse_top(run(["top", "-l", "1", "-o", "mem", "-stats", "pid,mem,command"]))
+        labels = parse_launchctl(run(["launchctl", "list"]))
+        ppids, names = parse_ps(run(["ps", "-axo", "pid=,ppid=,comm="]))
+        swap_used, swap_total = parse_swap(run(["sysctl", "vm.swapusage"]))
+        free_pct = parse_free_pct(run(["memory_pressure"]))
+        df = run(["df", "-Pk", str(Path.home())]).splitlines()[1].split()
+        disk_used, disk_avail = int(df[2]), int(df[3])
+    except (subprocess.SubprocessError, OSError, ValueError, IndexError) as e:
+        print(f"resource-watch: cannot sample the machine, nothing done: {why(e)}", file=sys.stderr)
+        return 1
+    if disk_used + disk_avail <= 0:
+        print(f"resource-watch: df reported no blocks for {Path.home()}; cannot sample disk", file=sys.stderr)
+        return 1
+    disk_free_pct = int(disk_avail * 100 / (disk_used + disk_avail))
+    by_label = label_footprints(top, ppids, labels)  # over every process; only the display is capped
+
+    sample = {"ts": now, "swap_used_mb": swap_used, "swap_total_mb": swap_total, "mem_free_pct": free_pct,
+              "disk_free_pct": disk_free_pct, "labels": {k: round(v) for k, v in by_label.items()},
+              "top": [[names.get(pid, cmd), round(mb)]
+                      for pid, (mb, cmd) in sorted(top.items(), key=lambda x: -x[1][0])[:10]]}
+    print(f"swap {swap_used:.0f}/{swap_total:.0f} MB · mem free {free_pct}% · disk free {disk_free_pct}%")
+    print("top: " + ", ".join(f"{c} {m}MB" for c, m in sample["top"][:6]))
+
+    # This run's events stay in memory and are written at the end, so a dry run evaluates exactly
+    # what a real run would (stored history plus this run) without touching disk.
+    new_events: List[dict] = []
+
+    def event(key: str, detail: str) -> None:
+        new_events.append({"ts": now, "key": key, "detail": detail})
+
+    # 2. our own launchd services over the ceiling
+    uid = os.getuid()
+    for label, mb in sorted(by_label.items()):
+        if restart_eligible(label, RESTART_PREFIXES) and mb >= RESTART_CEILING_MB:
+            if act(f"restart {label} ({mb:.0f} MB >= {RESTART_CEILING_MB} MB)",
+                   ["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"]):
+                event(f"restart:{label}", f"{mb:.0f} MB")
+            else:  # same key: a restart that keeps being needed escalates whether or not kickstart works
+                event(f"restart:{label}", f"{mb:.0f} MB, kickstart failed")
+                ok = False
+
+    # 3. memory pressure: report, never kill
+    swap_pct = swap_used * 100 / swap_total if swap_total else 0
+    if swap_pct >= SWAP_PRESSURE_PCT or free_pct < FREE_PRESSURE_PCT:
+        event("pressure", f"swap {swap_pct:.0f}%, free {free_pct}%")
+        tops = ", ".join(f"{c} {m / 1024:.1f}G" for c, m in sample["top"][:4])
+        ok &= notify("Memory pressure", f"swap {swap_pct:.0f}%, free {free_pct}%. Biggest: {tops}")
+
+    # 4. recurrence -> route the root cause to its owner
+    history = [e for e in read_jsonl(EVENTS, EVENT_SHAPE) if now - e.get("ts", 0) <= WINDOW_S]
+    samples = [r for r in read_jsonl(SAMPLES, SAMPLE_SHAPE) if now - r.get("ts", 0) <= WINDOW_S] + [sample]
+    events = history + new_events
+    for key, count in due_escalations(events, now):
+        recorded, delivered = escalate(key, count, events, samples)
+        if recorded:
+            event(f"escalated:{key}", f"{count}x in 7d")
+        ok &= delivered
+
+    if not DRY_RUN:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        # events first: a crash between the two writes drops one trend sample rather than this run's events
+        write_jsonl(EVENTS, history + new_events)
+        write_jsonl(SAMPLES, samples)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
