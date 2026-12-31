@@ -52,6 +52,24 @@ relevant subsystems before merging.
 1. Repeat the clobber from the section above in a tracked repo.
 2. Run `aec doctor`; verify it counts the drifted hook and points at `aec hooks verify --repair`.
 
+### User-global hook drift
+Use a throwaway `HOME` for every step.
+1. With no agent settings, run `aec hooks verify --user`; exit 0.
+2. Copy `gh-api-write-guard.py` (a single-file guard; other guards report their companions `MISSING` unless those are copied too) into `$HOME/.claude/hooks/` and wire it in `$HOME/.claude/settings.json`; the command reports it `OK`, exit 0.
+3. Append a line to the copy; it reports `MODIFIED`, exit 1, and the file is unchanged. `aec doctor` reports the same.
+4. Delete the copy; it reports `MISSING`.
+5. Restore the copy and remove the settings entry; it reports `EXTRA`.
+6. Add `--repair`; exit 2, nothing changes.
+7. Write `[]` to `$HOME/.claude/settings.json`; it reports `ERROR`, exit 1.
+8. Restore the settings entry, add `"disableAllHooks": true`; it reports `ERROR`, exit 1. Move the entry and flag to `$HOME/.claude/settings.local.json` (with `{}` in `settings.json`) and drop the flag; the guard reports `OK` and says it applies only to sessions started in the home directory.
+9. Copy the guard into `$HOME/.cursor/hooks/` and wire `./hooks/gh-api-write-guard.py` in `$HOME/.cursor/hooks.json` as `{"version": 1, "hooks": {"beforeShellExecution": [{"command": "..."}]}}`; it reports `OK`, not `EXTRA`.
+10. Copy only `pr-guard.py` or `merge-guard.py` and wire it; each missing companion reports `MISSING`. Symlink `merge-guard.py` to the shipped file instead; its companions report `OK`.
+11. With an empty `HOME` and a shipped hook file removed from a throwaway copy of the AEC repo, the command reports `ERROR`, exit 1.
+12. With no hooks wired, `"disableAllHooks": "true"` in `$HOME/.claude/settings.json` reports `ERROR`; `true` (a boolean) reports nothing.
+13. Wire the guard by a relative path (`python3 .claude/hooks/gh-api-write-guard.py`), or inside `sh -c '...'`; it reports `UNMANAGED`, plus `EXTRA` saying it could not tell whether the guard is wired.
+14. Copy `merge-guard.py` and its companions, then run with `HOME` set to a symlink to that directory; `merge-guard.py` is listed once.
+15. Run `aec doctor` and `aec hooks verify --user` from a copy of only the `aec/` package; both say the repository was not found, without a traceback.
+
 ### Required MCP servers
 1. In `~/.agents-environment-config/preferences.json` set `"settings": {"required_mcp_servers": ["my-server"]}`.
 2. With `my-server` registered in none of Claude Code (`~/.claude.json`), Cursor (`~/.cursor/mcp.json`) or Codex (`~/.codex/config.toml`) that is installed, run `aec doctor`; it prints one error per client and exits 1.
