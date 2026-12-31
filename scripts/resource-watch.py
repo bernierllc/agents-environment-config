@@ -18,10 +18,12 @@ Each run:
    bash, report on stdin, key in $RESOURCE_WATCH_KEY; e.g. a script that files an issue), else to a
    notification and recurring.log in the log dir.
 
-A run holds a lock on the log dir and writes its start time into it, so a second run started while
-one is going skips (exit 0), or exits 1 when the holder has run for over 3 hours (wedged).
-Env: RESOURCE_WATCH_DRY_RUN=1 prints actions without taking them and writes nothing to disk.
-Exit 0 ok, 1 an action failed.
+A run holds a lock on the log dir and touches the lock file, so a second run started while one is
+going skips (exit 0), or exits 1 when the holder has run for over 3 hours (wedged).
+Env: RESOURCE_WATCH_DRY_RUN=1 prints actions without taking them and writes nothing to disk;
+RESOURCE_WATCH_DIR sets the log dir (default ~/Library/Logs/resource-watch).
+Exit 0 ok (including a skip); 1 an action, notification or report failed, the machine could not be
+sampled, a setting is invalid, or the lock holder looks wedged.
 """
 
 from __future__ import annotations
@@ -367,18 +369,20 @@ def main() -> int:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            # skippers only read the holder's start time, so they cannot race each other
-            text = lock_path.read_text(errors="replace").strip()
-            started = int(text) if text.isascii() and text.isdecimal() else None  # mid-write: not wedged
-            if started is not None and time.time() - started > WEDGED_S:
-                print(f"resource-watch: the run holding the lock started {(time.time() - started) / 3600:.1f}h ago "
-                      f"and looks wedged", file=sys.stderr)
+            # skippers only read the holder's start time (the lock file's mtime), so they cannot race
+            # each other; a stale mtime is checked again after a second, in case the holder has just
+            # taken the lock and not touched it yet
+            age = time.time() - lock_path.stat().st_mtime
+            if age > WEDGED_S:
+                time.sleep(1)
+                age = time.time() - lock_path.stat().st_mtime
+            if age > WEDGED_S:
+                print(f"resource-watch: the run holding the lock started {age / 3600:.1f}h ago and looks wedged",
+                      file=sys.stderr)
                 return 1
             print("resource-watch: another run holds the lock; skipping this one")
             return 0
-        lock.truncate(0)
-        lock.write(str(int(time.time())))
-        lock.flush()
+        os.utime(lock_path)  # the start time a skipper reads
         return run_once()
 
 

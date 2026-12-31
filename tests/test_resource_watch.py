@@ -396,27 +396,41 @@ def test_crash_after_report_never_appends_it_twice(machine, monkeypatch):
     assert keys.count("escalated:pressure") == 1
 
 
-@pytest.mark.parametrize("holder,code", [("fresh", 0), ("4h", 1), ("garbage", 0), ("empty", 0)])
-def test_a_skip_fails_only_when_the_holder_looks_wedged(machine, holder, code):
+@pytest.mark.parametrize("age_h,code", [(0, 0), (2.9, 0), (4, 1)])
+def test_a_skip_fails_only_when_the_holder_looks_wedged(machine, monkeypatch, age_h, code):
     calls, logs = machine
     logs.mkdir()
-    now = int(rw.time.time())
-    text = {"fresh": str(now - 60), "4h": str(now - 4 * 3600), "garbage": "12x", "empty": ""}[holder]
-    with (logs / ".lock").open("a") as held:
+    monkeypatch.setattr(rw.time, "sleep", lambda s: None)
+    lock = logs / ".lock"
+    with lock.open("a") as held:
         rw.fcntl.flock(held, rw.fcntl.LOCK_EX | rw.fcntl.LOCK_NB)
-        held.write(text)
-        held.flush()
+        started = rw.time.time() - age_h * 3600
+        rw.os.utime(lock, (started, started))
         assert [rw.main() for _ in range(5)] == [code] * 5  # skippers never change the answer
-        assert (logs / ".lock").read_text() == text  # nor the holder's start time
+        assert abs(lock.stat().st_mtime - started) < 1  # nor the holder's start time
     assert calls == []
+
+
+def test_a_holder_that_just_took_the_lock_is_not_wedged(machine, monkeypatch):
+    _, logs = machine
+    logs.mkdir()
+    lock = logs / ".lock"
+    with lock.open("a") as held:
+        rw.fcntl.flock(held, rw.fcntl.LOCK_EX | rw.fcntl.LOCK_NB)
+        old = rw.time.time() - 4 * 3600
+        rw.os.utime(lock, (old, old))  # last run's time; the new holder has not touched it yet
+        monkeypatch.setattr(rw.time, "sleep", lambda s: rw.os.utime(lock))  # ...and does so meanwhile
+        assert rw.main() == 0
 
 
 def test_the_holder_records_its_start_time(machine):
     _, logs = machine
     logs.mkdir()
-    (logs / ".lock").write_text("999999999999")  # a stale value from an earlier run
+    lock = logs / ".lock"
+    lock.write_text("")
+    rw.os.utime(lock, (1, 1))  # a stale time from an earlier run
     assert rw.main() == 0
-    assert abs(int((logs / ".lock").read_text()) - rw.time.time()) < 60
+    assert abs(lock.stat().st_mtime - rw.time.time()) < 60
 
 
 def test_negative_or_out_of_range_sample_values_are_rejected(machine, capsys):
