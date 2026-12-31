@@ -379,6 +379,19 @@ def test_package_without_the_repo_reports_and_continues(home, tmp_path, args):
         assert result.returncode == 1
 
 
+@pytest.mark.parametrize("command", [
+    "python3 ~/.claude/hooks/not-alpha-guard.py",
+    "echo alpha-guard.py.bak",
+])
+def test_similar_name_leaves_the_guard_plainly_unwired(home, skills, command):
+    _write(home / ".claude/hooks/alpha-guard.py", "HOOK_VERSION = '2.0.0'\n")
+    _wire(home, command)
+
+    [extra] = [h for h in verify_user_hooks(home, skills) if h.status is Drift.EXTRA]
+
+    assert extra.detail == "installed but not wired in settings"
+
+
 def test_cli_reports_drift_without_writing_or_printing_commands(home):
     guard = _write(home / ".claude/hooks/gh-api-write-guard.py", "edited\n")
     _wire(home, "TOKEN=s3cret python3 ~/.claude/hooks/gh-api-write-guard.py")

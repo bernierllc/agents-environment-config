@@ -233,7 +233,9 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
                                           detail="malformed hooks entry"))
                     continue
                 wired = True
-                named.update((agent, name) for name in shipped if name in command)
+                # Whole basenames, so not-x.py and x.py.bak do not count as x.py.
+                words = re.split(r"""[\s'"`/\\;|&()<>=]+""", command)
+                named.update((agent, name) for name in shipped if name in words)
                 try:
                     paths = _script_paths(command, home, shipped, base)
                 except ValueError as exc:
