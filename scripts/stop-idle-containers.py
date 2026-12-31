@@ -109,8 +109,19 @@ def run(cmd: List[str], env: Optional[dict] = None, timeout: int = 120) -> str:
 
 
 def why(e: Exception) -> str:
-    err = (getattr(e, "stderr", None) or "").strip()
-    return f"{e}: {err[-300:]}" if err else str(e)
+    """Why a command failed: its name (never its argv), exit status or timeout, and stderr tail."""
+    cmd = getattr(e, "cmd", None)
+    if cmd:
+        name = os.path.basename(cmd[0] if isinstance(cmd, (list, tuple)) else str(cmd).split()[0])
+        what = (f"{name} timed out after {e.timeout}s" if isinstance(e, subprocess.TimeoutExpired)
+                else f"{name} exited {getattr(e, 'returncode', '?')}")
+    else:
+        what = str(e)
+    err = getattr(e, "stderr", None) or ""
+    if isinstance(err, bytes):  # TimeoutExpired carries bytes even with text=True
+        err = err.decode(errors="replace")
+    err = err.strip()
+    return f"{what}: {err[-300:]}" if err else what
 
 
 def local_endpoint() -> Optional[str]:

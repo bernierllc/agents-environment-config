@@ -159,3 +159,8 @@ def test_failed_stop_exits_1_and_keeps_state(docker, monkeypatch, capsys):
     assert sic.main() == 1
     assert "no such container" in capsys.readouterr().err
     assert "container:loose-db" in json.loads(docker["state"].read_text())
+
+
+def test_failure_log_names_the_command_not_its_argv():
+    e = subprocess.TimeoutExpired(["docker", "compose", "-p", "app", "stop"], 300, stderr=b"still stopping\n")
+    assert sic.why(e) == "docker timed out after 300s: still stopping"
