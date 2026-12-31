@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Hourly memory/disk watch for a Mac dev machine (LaunchAgent com.mattbernier.resource-watch).
+"""Hourly memory/disk watch for a Mac dev machine (run it from a LaunchAgent with StartInterval 3600).
 
 Each run:
 1. Samples per-process memory footprint (top's MEM, which includes compressed pages; ps RSS
    does not, so a leaker that has been compressed looks small there), swap, memory-pressure free %
    and disk free %, and appends the sample to samples.jsonl (kept 7 days).
-2. Restarts any of OUR launchd services (label prefix in RESTART_PREFIXES) whose process tree is
-   over RESTART_CEILING_MB. `launchctl kickstart -k` is the service's own restart path: reversible,
-   no state lost beyond the process. Incident 2026-12-31: notion-mcp grew to ~6 GB in 12 days and
-   pushed the Mini into swap exhaustion and the Force Quit dialog.
+2. Restarts any of your own launchd services (label prefixes in RESOURCE_WATCH_RESTART_PREFIXES,
+   comma-separated; unset means none) whose process tree is over RESTART_CEILING_MB.
+   `launchctl kickstart -k` is the service's own restart path: reversible, no state lost beyond the
+   process. Motivating incident: a local MCP server grew to ~6 GB in 12 days and exhausted swap.
 3. Under memory pressure, stops (never removes) Docker containers named like test databases that
    have been up 24h+ (`docker start <name>` brings one back), and notifies with the top consumers.
    Other processes (claude, codex, browsers, the Colima VM) are reported, never killed.
 4. Records every action in events.jsonl. When one kind of event recurs ESCALATE_AFTER times within
-   7 days, the cleanup is treating a symptom: it posts a BETTER PRACTICE FYI with the evidence to the
-   ACK log (bernierllc/nevar-platform-ops) so the owner fixes the root cause, once per key per 7 days.
+   7 days, the cleanup is treating a symptom: it reports the key with its evidence, once per key per
+   7 days, so someone fixes the root cause. The report goes to RESOURCE_WATCH_ESCALATE_CMD (run with
+   bash, report on stdin, key in $RESOURCE_WATCH_KEY; e.g. a script that files an issue), else to a
+   notification and recurring.log in the log dir.
 
 Env: RESOURCE_WATCH_DRY_RUN=1 prints actions without taking them. Exit 0 ok, 1 an action failed.
 """
@@ -33,10 +35,7 @@ from typing import Dict, List, Optional, Tuple
 LOG_DIR = Path(os.environ.get("RESOURCE_WATCH_DIR", str(Path.home() / "Library/Logs/resource-watch")))
 SAMPLES = LOG_DIR / "samples.jsonl"
 EVENTS = LOG_DIR / "events.jsonl"
-SELF_LABEL = "com.mattbernier.resource-watch"
-RESTART_PREFIXES = tuple(
-    os.environ.get("RESOURCE_WATCH_RESTART_PREFIXES", "com.bernierllc.,com.mattbernier.,io.nevar.").split(",")
-)
+RESTART_PREFIXES = tuple(p for p in os.environ.get("RESOURCE_WATCH_RESTART_PREFIXES", "").split(",") if p)
 RESTART_CEILING_MB = int(os.environ.get("RESOURCE_WATCH_RESTART_CEILING_MB", "2048"))
 SWAP_PRESSURE_PCT = 80
 FREE_PRESSURE_PCT = 20
@@ -44,8 +43,7 @@ DISK_LOW_PCT = int(os.environ.get("CLEANUP_MIN_FREE_PERCENT", "15"))
 TEST_CONTAINER = re.compile(r"test|vitest", re.I)
 ESCALATE_AFTER = 3
 WINDOW_S = 7 * 86400
-ACK_REPO = "bernierllc/nevar-platform-ops"
-ACK_ISSUE_CMD = str(Path.home() / ".claude/references/ack-log-issue.sh")
+ESCALATE_CMD = os.environ.get("RESOURCE_WATCH_ESCALATE_CMD", "")
 DRY_RUN = os.environ.get("RESOURCE_WATCH_DRY_RUN") == "1"
 
 
@@ -159,9 +157,9 @@ def due_escalations(events: List[dict], now: float) -> List[Tuple[str, int]]:
 
 # ---------- side effects ----------
 
-def run(cmd: List[str], timeout: int = 60, stdin: Optional[str] = None) -> str:
+def run(cmd: List[str], timeout: int = 60, stdin: Optional[str] = None, env: Optional[dict] = None) -> str:
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True,
-                          input=stdin).stdout
+                          input=stdin, env=env).stdout
 
 
 def read_jsonl(path: Path) -> List[dict]:
@@ -235,22 +233,24 @@ BETTER = {
 
 
 def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> bool:
-    host = os.environ.get("MACHINE_NAME") or "unknown"
     kind = key.split(":", 1)[0]
-    body = (f"FYI work:resource-watch-{re.sub(r'[^a-z0-9]+', '-', key.lower()).strip('-')} | "
-            f"from=resource-watch@{host} | to=AEC | BETTER PRACTICE: '{key}' recurred {count}x in 7 days · "
-            f"{host} (scripts/resource-watch.py) · {BETTER.get(kind, 'recurring cleanup means a root cause is unfixed')}"
-            f" · AEC | {time.strftime('%H:%MZ', time.gmtime())}\n\nEvidence:\n{evidence(key, events, samples)}\n")
-    print(("DRY-RUN would post to ACK log:\n" if DRY_RUN else "Posting to ACK log:\n") + body)
+    body = (f"BETTER PRACTICE: '{key}' recurred {count}x in 7 days on {os.uname().nodename} "
+            f"(resource-watch). {BETTER.get(kind, 'recurring cleanup means a root cause is unfixed')}.\n\n"
+            f"Evidence:\n{evidence(key, events, samples)}\n")
+    print(("DRY-RUN would escalate:\n" if DRY_RUN else "Escalating:\n") + body)
     if DRY_RUN:
         return True
+    if not ESCALATE_CMD:
+        with (LOG_DIR / "recurring.log").open("a") as f:
+            f.write(f"== {time.strftime('%F %T')}\n{body}\n")
+        notify("resource-watch", f"'{key}' recurred {count}x in 7d; see {LOG_DIR}/recurring.log")
+        return True
     try:
-        issue = run([ACK_ISSUE_CMD], 60).strip()
-        run(["gh", "issue", "comment", issue, "-R", ACK_REPO, "--body-file", "-"], 60, stdin=body)
+        run(["/bin/bash", "-c", ESCALATE_CMD], 120, stdin=body, env={**os.environ, "RESOURCE_WATCH_KEY": key})
         return True
     except (subprocess.SubprocessError, OSError) as e:
-        print(f"ACK log post failed for {key}: {e}", file=sys.stderr)
-        notify("resource-watch", f"'{key}' recurred {count}x in 7d; ACK log post failed, see {LOG_DIR}")
+        print(f"escalation command failed for {key}: {e}", file=sys.stderr)
+        notify("resource-watch", f"'{key}' recurred {count}x in 7d; escalation failed, see {LOG_DIR}")
         return False
 
 
@@ -284,7 +284,7 @@ def main() -> int:
     # 2. our own launchd services over the ceiling
     uid = os.getuid()
     for label, mb in sorted(by_label.items()):
-        if label.startswith(RESTART_PREFIXES) and label != SELF_LABEL and mb >= RESTART_CEILING_MB:
+        if RESTART_PREFIXES and label.startswith(RESTART_PREFIXES) and mb >= RESTART_CEILING_MB:
             if act(f"restart {label} ({mb:.0f} MB >= {RESTART_CEILING_MB} MB)",
                    ["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"]):
                 event(f"restart:{label}", f"{mb:.0f} MB")
