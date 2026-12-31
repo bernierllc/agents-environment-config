@@ -423,6 +423,20 @@ def test_a_holder_that_just_took_the_lock_is_not_wedged(machine, monkeypatch):
         assert rw.main() == 0
 
 
+def test_known_limit_touching_the_lock_hides_a_wedged_holder(machine, monkeypatch):
+    _, logs = machine
+    logs.mkdir()
+    monkeypatch.setattr(rw.time, "sleep", lambda s: None)
+    lock = logs / ".lock"
+    with lock.open("a") as held:
+        rw.fcntl.flock(held, rw.fcntl.LOCK_EX | rw.fcntl.LOCK_NB)
+        old = rw.time.time() - 4 * 3600
+        rw.os.utime(lock, (old, old))
+        assert rw.main() == 1
+        rw.os.utime(lock)  # `touch .lock`: documented shortcut, the wedge is no longer reported
+        assert rw.main() == 0
+
+
 def test_the_holder_records_its_start_time(machine):
     _, logs = machine
     logs.mkdir()

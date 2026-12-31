@@ -372,6 +372,8 @@ def main() -> int:
             # skippers only read the holder's start time (the lock file's mtime), so they cannot race
             # each other; a stale mtime is checked again after a second, in case the holder has just
             # taken the lock and not touched it yet
+            # shortcut: anything that touches .lock (or dates it ahead) hides a wedged holder; upgrade to a
+            # holder heartbeat if wedges are ever seen in practice
             age = time.time() - lock_path.stat().st_mtime
             if age > WEDGED_S:
                 time.sleep(1)
