@@ -37,7 +37,7 @@ AEC does not repair a hook installed this way. It can report drift from the guar
 
 ## Check for drift
 
-`aec hooks verify --user` reads `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.gemini/settings.json` and `~/.cursor/hooks.json`, lists the script files their hooks run with SHA-256 and version, and compares the hook scripts AEC ships in its skills (`destructive-guard.py`, `gh-api-write-guard.py`, `merge-guard.py`, `pr-guard.py`, `railway-backup-guard.py`, and the files they cannot work without) by file name. Copy those companion files too: a guard installed alone reports each one `MISSING`. They are looked for beside the guard, or beside the link target for a symlinked `merge-guard.py`. A relative path in `~/.cursor/hooks.json` is resolved against `~/.cursor/`, where Cursor runs user hooks; a relative path in Claude or Gemini settings depends on the project and is not followed. Claude Code reads `~/.claude/settings.local.json` only in sessions started in the home directory, and hooks found there say so. A guard installed under another name is listed as `UNMANAGED` and not compared.
+`aec hooks verify --user` reads `~/.claude/settings.json`, `~/.claude/settings.local.json`, `~/.gemini/settings.json` and `~/.cursor/hooks.json`, lists the script files their hooks run with SHA-256 and version, and compares the hook scripts AEC ships in its skills (`destructive-guard.py`, `gh-api-write-guard.py`, `merge-guard.py`, `pr-guard.py`, `railway-backup-guard.py`, and the files they cannot work without) by file name. Copy those companion files too: a guard installed alone reports each one `MISSING`. They are looked for beside the guard, or beside the link target for a symlinked `merge-guard.py`. A relative path in `~/.cursor/hooks.json` is resolved against `~/.cursor/`, where Cursor runs user hooks; a relative path in Claude or Gemini settings depends on the project and is not followed: it is listed as `UNMANAGED`, and a shipped guard it may point at in the agent's hooks directory also shows as `EXTRA`. Wire it with `~/` to have it compared. Claude Code reads `~/.claude/settings.local.json` only in sessions started in the home directory, and hooks found there say so. A guard installed under another name is listed as `UNMANAGED` and not compared.
 
 | Status | Meaning | Drift |
 |---|---|---|
@@ -47,7 +47,7 @@ AEC does not repair a hook installed this way. It can report drift from the guar
 | `OUTDATED` | Differs, and its version is lower than the shipped one | yes |
 | `MODIFIED` | Differs any other way, including a copy with no version marker | yes |
 | `EXTRA` | A shipped guard is in an agent's hooks directory but no settings run it | yes |
-| `ERROR` | A settings file, command or script could not be read, `disableAllHooks` turns wired Claude hooks off or is not a boolean, or a shipped file is missing from AEC's own catalog | yes |
+| `ERROR` | A settings file, command or script could not be read, `disableAllHooks` turns wired Claude hooks off or is not a boolean (wired or not), or a shipped file is missing from AEC's own catalog | yes |
 
 It exits 1 on any drift and changes nothing; there is no repair option. To fix a finding, compare your file with the shipped source it prints, then copy it over yourself. `aec doctor` reports the same drift. Command text is never printed.
 

@@ -301,6 +301,45 @@ def test_non_boolean_disable_all_hooks_is_an_error(home, skills, value):
     _assert_error(home, skills)
 
 
+@pytest.mark.parametrize("file_link", [False, True])
+def test_merge_guard_under_a_linked_home_is_listed_once(home, tmp_path, file_link):
+    skills_dir = get_source_dirs()["skills"]
+    names = user_drift._SHIPPED_HOOKS["review-gate"]
+    _install(home, "review-gate", *names)
+    if file_link:
+        guard = home / ".claude/hooks/merge-guard.py"
+        guard.unlink()
+        guard.symlink_to(shipped_guards(skills_dir)["merge-guard.py"])
+    alias = tmp_path / "alias"
+    alias.symlink_to(home, target_is_directory=True)
+    _wire(home, "python3 ~/.claude/hooks/merge-guard.py")
+
+    hooks = verify_user_hooks(alias, skills_dir)
+
+    assert sorted(h.path.name for h in hooks) == sorted(names)
+    assert {h.status for h in hooks} == {Drift.OK}
+
+
+def test_catalog_gap_is_reported_for_an_empty_home(home, skills):
+    (skills / "pair/scripts/pair_helper_guard.py").unlink()
+
+    [hook] = verify_user_hooks(home, skills)
+
+    assert hook.status is Drift.ERROR and hook.path.name == "pair_helper_guard.py"
+
+
+def test_non_boolean_disable_all_hooks_without_hooks_is_an_error(home, skills):
+    _write(home / ".claude/settings.json", json.dumps({"disableAllHooks": "true"}))
+    _assert_error(home, skills)
+
+
+def test_relative_claude_path_is_unmanaged_and_extra(home, skills):
+    _write(home / ".claude/hooks/alpha-guard.py", "HOOK_VERSION = '2.0.0'\n")
+    _wire(home, "python3 .claude/hooks/alpha-guard.py")
+
+    assert [h.status for h in verify_user_hooks(home, skills)] == [Drift.UNMANAGED, Drift.EXTRA]
+
+
 def test_cli_reports_drift_without_writing_or_printing_commands(home):
     guard = _write(home / ".claude/hooks/gh-api-write-guard.py", "edited\n")
     _wire(home, "TOKEN=s3cret python3 ~/.claude/hooks/gh-api-write-guard.py")

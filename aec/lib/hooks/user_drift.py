@@ -194,7 +194,6 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
     shipped = shipped_guards(skills_dir)
     hooks: List[UserHook] = []
     seen = set()
-    configured = False
 
     for agent, (settings_rels, _) in _USER_CONFIGS.items():
         # Cursor runs user hooks from ~/.cursor; Claude and Gemini run theirs in the project.
@@ -206,7 +205,6 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
             problem = _problem(settings)
             if problem == "absent":
                 continue
-            configured = True
             try:
                 if problem:
                     raise OSError(problem)
@@ -218,10 +216,11 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
                                       detail=f"cannot read settings: {exc}"))
                 continue
             flag = data.get("disableAllHooks", False)
-            if agent == "claude" and flag is not False:
-                disabled.append((settings, "disableAllHooks is true: Claude Code skips these hooks"
-                                 if flag is True else
-                                 "disableAllHooks is not a boolean: Claude Code rejects it"))
+            if agent == "claude" and flag is True:
+                disabled.append((settings, "disableAllHooks is true: Claude Code skips these hooks"))
+            elif agent == "claude" and flag is not False:
+                hooks.append(UserHook(Drift.ERROR, agent, path=settings,
+                                      detail="disableAllHooks is not a boolean: Claude Code rejects it"))
             note = ("wired in settings.local.json, which Claude Code reads only in sessions "
                     "started in the home directory") if settings.name == "settings.local.json" else ""
             for event, command in _commands(data.get("hooks", {})):
@@ -256,15 +255,16 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
         directory = hook.path.parent
         resolves = hook.path.name in _RESOLVES_SYMLINK
         for name, source in shipped.items():
-            if source.parent != hook.source.parent:
+            if source.parent != hook.source.parent or name == hook.path.name:
                 continue
-            sibling = (hook.path.resolve().parent if resolves else directory) / name
+            # Only a linked file moves: resolving /var to /private/var would list it twice.
+            linked = resolves and hook.path.is_symlink()
+            sibling = (Path(os.path.realpath(hook.path)).parent if linked else directory) / name
             if sibling not in referenced:
                 referenced.add(sibling)
                 hooks.append(_inspect(sibling, source, hook.agent, hook.event))
-            if name != hook.path.name:
-                # A copy left beside a symlink is unused, not an unwired extra.
-                referenced.add(directory / name)
+            # A copy left beside a symlink is unused, not an unwired extra.
+            referenced.add(directory / name)
 
     # A shipped guard sitting in a hooks directory that no settings run.
     for agent, (_, hooks_rel) in _USER_CONFIGS.items():
@@ -277,7 +277,6 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
             installed = None
         except OSError:
             installed = None
-        configured = True
         if installed is None:
             hooks.append(UserHook(Drift.ERROR, agent, path=hooks_dir,
                                   detail="cannot list hooks directory"))
@@ -290,9 +289,8 @@ def verify_user_hooks(home: Path, skills_dir: Path) -> List[UserHook]:
                     extra.status, extra.detail = Drift.EXTRA, "installed but not wired in settings"
                 hooks.append(extra)
 
-    if configured:
-        hooks.extend(
-            UserHook(Drift.ERROR, "aec", path=skills_dir / skill / "scripts" / name,
-                     detail="shipped hook file is missing from the AEC catalog")
-            for skill, names in _SHIPPED_HOOKS.items() for name in names if name not in shipped)
+    hooks.extend(
+        UserHook(Drift.ERROR, "aec", path=skills_dir / skill / "scripts" / name,
+                 detail="shipped hook file is missing from the AEC catalog")
+        for skill, names in _SHIPPED_HOOKS.items() for name in names if name not in shipped)
     return hooks
