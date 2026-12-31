@@ -211,3 +211,4 @@ Use a throwaway `HOME` (for example `HOME=$(mktemp -d)`) so your real links are 
 1. Squash-merge a PR and delete its branch. Keep one clean worktree detached at the PR head and idle past `PRUNE_IDLE_HOURS`. `DRY_RUN=1` lists it as `would` with `merged PR head`; with an uncommitted file it is kept.
 2. With `backup/<n>-pre-sync` on origin and PR `<n>` merged, `DRY_RUN=1` lists `would   remote branch`. Add a commit to the backup that is in neither the base nor the PR head: it is kept as `unique work`.
 3. Put the backup branch name in `PRUNE_HOLD_FILE`: it is kept as `held`.
+4. Add a worktree with a new branch (no commits of its own) on a commit that a merged PR reports as its head. `DRY_RUN=1` keeps it with `no commits of its own` until it is `PRUNE_IDLE_HOURS` old, also when `LOW_DISK_GB` is high enough to shorten the idle rules.

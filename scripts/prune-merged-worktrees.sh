@@ -22,6 +22,8 @@
 # no open PR; never main, master, staging, develop or the default branch).
 # The merged proof is also met by a detached or differently named branch whose HEAD is the head of a merged PR (not a
 # promotion PR), once idle for PRUNE_IDLE_HOURS. A branch name the 1000-row merged list misses is asked for by name.
+# A worktree on a branch whose reflog shows no commit of its own (just cut from a merged or pushed tip) is removed for
+# any reason only once it is also PRUNE_IDLE_HOURS old; low disk does not shorten that.
 # Remote pass: origin's backup/<n>-pre-sync* is deleted when PR #<n> is MERGED and every commit on it is reachable from
 # the PR's base or merged head, or has the same verbatim patch there; otherwise it is kept and reported.
 # Submodules of a scanned checkout are scanned like any repo (their worktrees live under the submodule, e.g.
@@ -69,6 +71,8 @@ ROOT="${ROOT_PHYS%x}"; ROOT="${ROOT%$'\n'}"
 DRY_RUN="${DRY_RUN:-0}"
 PRUNE_IDLE_HOURS="${PRUNE_IDLE_HOURS:-24}"
 STRIP_IDLE_DAYS="${STRIP_IDLE_DAYS:-3}"
+# a branch with no commits of its own keeps this age even when low disk shortens PRUNE_IDLE_HOURS
+FRESH_IDLE_HOURS="$PRUNE_IDLE_HOURS"
 LOW_DISK_GB="${LOW_DISK_GB:-30}"
 LOW_DISK_CLEANUP="${LOW_DISK_CLEANUP:-0}"
 REMOTE_TIMEOUT="${PRUNE_REMOTE_TIMEOUT:-30}"
@@ -591,6 +595,19 @@ report_branch_delete() {
   esac
 }
 
+# True when the branch's reflog records work made on it, not just creation, pulls, resets or checkouts.
+own_commits() { # repo branch
+  grep -qE '^(commit|cherry-pick|revert|am)' <<<"$(git -C "$1" log -g --format=%gs "refs/heads/$2" -- 2>/dev/null)"
+}
+
+# Hours since the worktree was last used or its directory last changed, whichever is newer.
+fresh_age_hours() { # path idle
+  local m h
+  m="$(stat -c %Y "$1" 2>/dev/null || stat -f %m "$1")"
+  h=$(( ($(date +%s) - m) / 3600 ))
+  if [ "$h" -lt "$2" ]; then echo "$h"; else echo "$2"; fi
+}
+
 remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules]
   local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
   if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
@@ -728,6 +745,12 @@ scan_repo() { # main checkout of a repo or submodule
             keepwhy="pushed but idle only ${idle}h (threshold ${PRUNE_IDLE_HOURS}h)"
           else
             keepwhy="no merged PR and HEAD is not the tip of a live remote branch"
+          fi
+          if [ -n "$reason" ] && [ -n "$branch" ] && ! own_commits "$repo" "$branch"; then
+            age="$(fresh_age_hours "$path" "$idle")"
+            if [ "$age" -lt "$FRESH_IDLE_HOURS" ]; then
+              keepwhy="no commits of its own and only ${age}h old (threshold ${FRESH_IDLE_HOURS}h)"; reason=""
+            fi
           fi
           if [ -n "$reason" ]; then
             if why="$(env_data_reason "$path" "$repo")"; then

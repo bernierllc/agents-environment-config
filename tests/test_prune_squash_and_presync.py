@@ -7,6 +7,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from tests.test_prune_branch_pass import GIT_ENV, SCRIPT, git, make_branch, setup_repo
 
 FAKE_GH = """#!/bin/bash
@@ -24,7 +26,7 @@ true
 """
 
 
-def run(root, tmp_path, dry_run="0", hold=None, **files):
+def run(root, tmp_path, dry_run="0", hold=None, low_disk_gb="0", **files):
     bin_dir, data = tmp_path / "bin", tmp_path / "ghdata"
     bin_dir.mkdir(exist_ok=True)
     data.mkdir(exist_ok=True)
@@ -35,7 +37,7 @@ def run(root, tmp_path, dry_run="0", hold=None, **files):
     for name, text in files.items():
         (data / name).write_text(text)
     env = {**os.environ, **GIT_ENV, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PROJECTS_ROOT": str(root),
-           "DRY_RUN": dry_run, "FAKE_GH_DIR": str(data), "LOW_DISK_GB": "0"}
+           "DRY_RUN": dry_run, "FAKE_GH_DIR": str(data), "LOW_DISK_GB": low_disk_gb}
     env.pop("PRUNE_HOLD_FILE", None)
     if hold is not None:
         (tmp_path / "hold").write_text(hold)
@@ -48,7 +50,7 @@ def add_worktree(repo, tmp_path, name, *args, idle=True):
     git(repo, "worktree", "add", "-q", str(wt), *args)
     if idle:
         gitdir = Path(git(wt, "rev-parse", "--absolute-git-dir"))
-        for f in (gitdir / "index", gitdir / "HEAD", gitdir / "logs" / "HEAD"):
+        for f in (wt, gitdir / "index", gitdir / "HEAD", gitdir / "logs" / "HEAD"):
             if f.exists():
                 os.utime(f, (1_000_000, 1_000_000))
     return wt
@@ -61,6 +63,22 @@ def test_detached_and_renamed_worktrees_at_a_merged_head_are_removed(tmp_path):
     renamed = add_worktree(repo, tmp_path, "renamed", "-b", "local/name", tip)
     out = run(root, tmp_path, merged=f"feat/x {tip}\n")
     assert not detached.exists() and not renamed.exists(), out
+
+
+@pytest.mark.parametrize("low_disk_gb", ["0", "1000000"])
+def test_branch_without_own_commits_waits_the_idle_age(tmp_path, low_disk_gb):
+    root, repo = setup_repo(tmp_path)
+    tip = git(repo, "rev-parse", "main")
+    # both proofs match: a reused name whose merged head is this tip, and a tip that is live on origin
+    wt = add_worktree(repo, tmp_path, "fresh", "-b", "feat/next", tip, idle=False)
+    out = run(root, tmp_path, low_disk_gb=low_disk_gb, merged=f"feat/next {tip}\n")
+    assert wt.exists() and "no commits of its own" in out, out
+
+    gitdir = Path(git(wt, "rev-parse", "--absolute-git-dir"))
+    for f in (wt, gitdir / "index", gitdir / "HEAD", gitdir / "logs" / "HEAD"):
+        os.utime(f, (1_000_000, 1_000_000))
+    out = run(root, tmp_path, low_disk_gb=low_disk_gb, merged=f"feat/next {tip}\n")
+    assert not wt.exists(), out
 
 
 def test_recent_dirty_open_or_promotion_heads_are_kept(tmp_path):
