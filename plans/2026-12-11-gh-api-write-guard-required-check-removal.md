@@ -92,7 +92,7 @@ Add to `platform-ops/repos-rulesets.md`, next to the URL-only rule: a required s
 
 ## Date and owner
 
-- Owner: agents-environment-config maintainers (Project Manager · agents-environment-config (formerly Traffic Cop) authors and merges through its own cop path; review by Codex high).
+- Owner: agents-environment-config maintainers (the Project Manager · agents-environment-config, formerly Traffic Cop, authors and merges through its own cop path; review by Codex high).
 - This plan: PR opened 2026-12-11, before 16:35Z.
 - Code PR (guard change, tests, move under version control): opens by 2026-12-13 18:00Z; it is done per machine only when item 7's rollout gate passes (the 2026-12-12 12:00Z date was missed because the plan wording waited on Platform Ops, whose answer landed 2026-12-11 14:19Z, and the plan review rounds that followed).
 - Until item 7's rollout gate passes on every machine (not merely until the PR merges), ask#309 option A stays closed, as the Program Cop ruled. Nothing in this plan changes `ruleset-apply` authority.
