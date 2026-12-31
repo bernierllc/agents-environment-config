@@ -15,6 +15,7 @@ from typer.testing import CliRunner
 import aec.commands.org as org_cmd
 from aec.cli import app
 from aec.lib.org_config import checkouts
+from aec.lib.preferences import get_pending_prompts, set_preference
 from aec.lib.org_config.state import read_state
 from tests.lib.org_config.test_git_source import commit_file
 from tests.commands.test_org_git_refresh import (  # noqa: F401
@@ -351,3 +352,67 @@ def test_one_unreadable_state_does_not_hide_the_other_orgs(remote, paths, two, m
 
     assert result.exit_code == 0
     assert "org my-org is behind here" in result.output
+
+
+def test_a_mistyped_org_leaves_the_enroll_uncommitted(paths):
+    result = runner.invoke(
+        app,
+        ["org", "apply", "--enroll", str(FIXTURE), "--allow-unsigned", "--yes", "--org", "my-api"],
+    )
+
+    assert result.exit_code == org_cmd.EXIT_VALIDATION, result.output
+    assert read_state(paths, "minimal") is None
+    assert not paths.config_for("minimal").exists()
+
+
+def test_switching_to_managed_delivery_removes_the_markers(remote, paths, two):
+    result = runner.invoke(
+        app, ["org", "enroll", SOURCE, "--allow-unsigned", "--yes", "--delivery", "managed"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert [(repo / checkouts.MARKER).exists() for repo in two] == [False, False]
+    assert checkouts.recorded(paths, "my-org") == []
+
+
+def test_a_refused_apply_claims_nothing_and_stamps_nothing(remote, paths, two):
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+    before = read_state(paths, "my-org").last_applied_at
+
+    result = runner.invoke(app, ["org", "apply", "--yes", "--repo", str(two[0])])
+
+    assert result.exit_code == org_cmd.EXIT_PENDING, result.output
+    assert "Nothing was applied" in result.output
+    assert "Org policy applied" not in result.output
+    assert read_state(paths, "my-org").last_applied_at == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a pseudo-terminal")
+def test_yes_on_a_terminal_still_asks_the_repo_scope(remote, paths, two, home, monkeypatch):
+    import pty
+
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+    # A terminal is asked about optional features first; answer them in the child's home.
+    aec_home = home / ".agents-environment-config"
+    monkeypatch.setattr("aec.lib.preferences.AEC_HOME", aec_home)
+    monkeypatch.setattr("aec.lib.preferences.AEC_PREFERENCES", aec_home / "preferences.json")
+    for name in get_pending_prompts():
+        set_preference(name["key"], False)
+    controller, terminal = pty.openpty()
+    try:
+        os.write(controller, b"all\n")
+        result = subprocess.run(
+            [sys.executable, "-c", "from aec.cli import app; app()",
+             "org", "apply", "--yes", "--org", "my-org"],
+            stdin=terminal, capture_output=True, text=True, timeout=60, cwd=two[0],
+            env={**os.environ, "HOME": str(home), "PYTHONPATH": str(Path(__file__).parents[2])},
+        )
+    finally:
+        os.close(controller)
+        os.close(terminal)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Just this repo or all repos" in result.stdout
+    assert [_state(paths, repo) for repo in two] == ["current", "current"]

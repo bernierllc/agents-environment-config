@@ -66,6 +66,27 @@ def drop(paths: OrgPaths, org_id: str, root: Path) -> None:
     atomic_write_json(_index_path(paths), index)
 
 
+def forget(paths: OrgPaths, org_id: str) -> list[Path]:
+    """Remove the org from every recorded checkout's marker. Returns those that failed; they stay listed."""
+    failed: list[Path] = []
+    for root in recorded(paths, org_id):
+        try:
+            marker = read_marker(root)
+            if marker.pop(org_id, None) is None:
+                continue
+            if marker:
+                atomic_write_json(root / MARKER, marker)
+            else:
+                (root / MARKER).unlink()
+        except (OSError, OrgConfigError):
+            failed.append(root)
+    index = _read_json_object(_index_path(paths))
+    if org_id in index:
+        index[org_id] = [str(root) for root in failed]
+        atomic_write_json(_index_path(paths), index)
+    return failed
+
+
 def record(paths: OrgPaths, root: Path, st: OrgState, now: str) -> None:
     """Write the checkout's marker, then list it in the index. Callers hold the org operation lock."""
     marker = read_marker(root)

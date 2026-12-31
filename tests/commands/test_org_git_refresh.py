@@ -480,6 +480,24 @@ def test_unknown_state_key_is_ignored(remote, paths):
     assert read_state(paths, "my-org").org_id == "my-org"
 
 
+def test_unserved_pin_after_update_is_refused_then_named_apply_fails(remote, paths):
+    _enroll_unsigned(remote)
+    unserved = (
+        f'custom:\n    - id: "team-rules"\n      url: "{REMOTE_URL}"\n'
+        f'      commit: "{"0" * 40}"\n      contributes: ["rules"]'
+    )
+    commit_file(remote, "org/my-org.yaml", UNSIGNED.format(version="2.0.0").replace("custom: []", unserved))
+    assert org_cmd.refresh_remote_orgs(paths) == [("my-org", "pending review")]
+
+    unnamed = runner.invoke(app, ["org", "apply", "--yes"])
+    named = runner.invoke(app, ["org", "apply", "--yes", "--org", "my-org"])
+
+    assert unnamed.exit_code == org_cmd.EXIT_PENDING, unnamed.output
+    assert named.exit_code == org_cmd.EXIT_VALIDATION, named.output
+    assert "Nothing was applied" in named.output
+    assert read_state(paths, "my-org").pending["kind"] == "review"
+
+
 @needs_nacl
 def test_signed_managed_change_whose_source_fails_is_apply_failed(remote, paths):
     key = nacl_signing.SigningKey.generate()

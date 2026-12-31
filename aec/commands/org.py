@@ -283,6 +283,7 @@ def perform_enroll(
     yes: bool = False,
     replace: Optional[str] = None,
     delivery: str = "self",
+    named_orgs: frozenset = frozenset(),
 ) -> str:
     """Read, verify, and persist an org config. Returns the org_id.
 
@@ -305,14 +306,16 @@ def perform_enroll(
     tmp_dir = Path(tempfile.mkdtemp(prefix=".tmp-enroll-", dir=paths.orgs_dir))
     try:
         return _enroll_from(
-            paths, source, tmp_dir, allow_unsigned, signature, trust_fingerprint, yes, replace, delivery
+            paths, source, tmp_dir, allow_unsigned, signature, trust_fingerprint, yes, replace, delivery,
+            named_orgs,
         )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _enroll_from(
-    paths, source, tmp_dir, allow_unsigned, signature, trust_fingerprint, yes, replace, delivery
+    paths, source, tmp_dir, allow_unsigned, signature, trust_fingerprint, yes, replace, delivery,
+    named_orgs,
 ) -> str:
     raw_bytes, sig_loader, source_fields, clone = _read_source(source, signature, tmp_dir)
 
@@ -328,6 +331,8 @@ def _enroll_from(
             err=True,
         )
         raise typer.Exit(code=EXIT_VALIDATION)
+    # Before anything is written: a mistyped `apply --org` must not leave a new enrollment behind.
+    _require_enrolled(paths, named_orgs - {config.org_id})
 
     prior = migrate_state(paths, config.org_id)
     pubkey_b64 = None
@@ -427,8 +432,25 @@ def _enroll_from(
         **source_fields,
     ))
 
+    if delivery == "managed":
+        # A managed org is never flagged, so markers from an earlier self delivery are removed.
+        try:
+            with org_operation(paths):
+                for root in checkouts.forget(paths, config.org_id):
+                    typer.echo(f"warning: could not remove the org marker in {root}", err=True)
+        except (OrgBusyError, OrgConfigError, OSError) as exc:  # the enrollment stands
+            typer.echo(f"warning: could not remove this org's repo markers: {exc}", err=True)
     typer.echo(f"enrolled org '{config.org_id}'")
     return config.org_id
+
+
+def _require_enrolled(paths: OrgPaths, names) -> None:
+    if not names:
+        return
+    unknown = set(names) - {e.config.org_id for e in discover_enrolled_orgs(paths)}
+    if unknown:
+        typer.echo(f"error: not enrolled: {', '.join(sorted(unknown))}", err=True)
+        raise typer.Exit(code=EXIT_VALIDATION)
 
 
 # --------------------------------------------------------------------------- #
@@ -1299,7 +1321,11 @@ def apply_cmd(
     allow_unsigned: bool = typer.Option(False, "--allow-unsigned", help="Allow an unsigned --enroll source"),
     managed: bool = typer.Option(False, "--managed", help="Force silent (managed) apply"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show the plan without applying"),
-    yes: bool = typer.Option(False, "--yes", "-y", help="Apply without confirmation (guided mode)"),
+    yes: bool = typer.Option(
+        False, "--yes", "-y",
+        help="Apply without confirmation (guided mode). Does not answer the repo scope question: "
+        "use --repo-only or --all-repos",
+    ),
     decline: Optional[str] = typer.Option(
         None, "--decline", metavar="COMMIT",
         help="Discard a pending upstream change (commit prefix, 7+ chars) instead of applying it",
@@ -1318,7 +1344,8 @@ def apply_cmd(
     A change ``aec update`` staged for review is part of what this applies;
     ``--decline <commit>`` discards it instead. Without a terminal (or with
     ``--non-interactive``) a staged change is approved only for orgs named with
-    ``--org``; one left unapproved exits 14.
+    ``--org``; if one is left unapproved and no org was named, nothing is applied
+    and the exit code is 14.
     """
     paths = _paths()
     if repo_only and all_repos:
@@ -1334,12 +1361,11 @@ def apply_cmd(
     try:
         with org_operation(paths):
             if decline is None and enroll:
-                perform_enroll(enroll, allow_unsigned=allow_unsigned, yes=yes)
+                perform_enroll(
+                    enroll, allow_unsigned=allow_unsigned, yes=yes, named_orgs=frozenset(org or ())
+                )
             # After --enroll, so the org it just added can be named.
-            unknown = set(org or ()) - {e.config.org_id for e in discover_enrolled_orgs(paths)}
-            if unknown:
-                typer.echo(f"error: not enrolled: {', '.join(sorted(unknown))}", err=True)
-                raise typer.Exit(code=EXIT_VALIDATION)
+            _require_enrolled(paths, org or ())
             _apply_cmd_locked(paths, decline, managed, dry_run, yes, set(org or ()), current, scope)
     except OrgBusyError as exc:
         typer.echo(f"error: {exc}", err=True)
@@ -1367,7 +1393,10 @@ def _apply_cmd_locked(paths: OrgPaths, decline, managed, dry_run, yes, only, cur
             _staged_path(paths, org_id).unlink(missing_ok=True)
 
     try:
-        unapproved = _promote_staged_reviews(paths, backups, only, dry_run)
+        if _promote_staged_reviews(paths, backups, only, dry_run):
+            # A script must not read "left untouched" as success, so nothing is applied or stamped.
+            typer.echo("Nothing was applied: name each pending org with --org, or run this at a terminal.")
+            raise typer.Exit(code=EXIT_PENDING)
         outcome = apply_org_policy(
             paths,
             mode_override="managed" if managed else None,
@@ -1385,8 +1414,6 @@ def _apply_cmd_locked(paths: OrgPaths, decline, managed, dry_run, yes, only, cur
     exit_for_outcome(outcome)
     if not recorded:
         raise typer.Exit(code=EXIT_VALIDATION)
-    if unapproved:  # a script must not read "left untouched" as success
-        raise typer.Exit(code=EXIT_PENDING)
 
 
 def _attended() -> bool:

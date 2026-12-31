@@ -226,7 +226,7 @@ For a git source, commit the signature next to the config as `<path>.sig` (signe
 AEC records the source and re-fetches + re-verifies it on `aec update`. What a user's machine does with your change depends on how you ship it:
 
 - **Signed + `install.mode: managed`:** applied on the user's next `aec update`.
-- **Unsigned, or signed and guided/unset:** staged for the user to review with `aec org apply`.
+- **Unsigned, or signed and guided/unset:** staged for the user to review with `aec org apply`. At a terminal that approves it; without one (scripts, CI) or with `--non-interactive`, it is approved only by `aec org apply --org <org_id>`, and an apply that names no org applies nothing and exits 14.
 - **A trust-anchor change** (trust mode, pinned key, key URL, DNS domain): never applied automatically. Each user must re-enroll interactively with `aec org enroll --replace <org_id> <source>`. Plan a key or mode change as a coordinated rollout. To also auto-refetch on ordinary invocations once the local copy ages out, set a TTL:
 
 ```yaml
