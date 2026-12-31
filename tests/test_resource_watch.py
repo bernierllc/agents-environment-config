@@ -354,6 +354,7 @@ def test_recurring_log_rotates(machine, monkeypatch):
     monkeypatch.setattr(rw, "RECURRING_MAX_BYTES", 50)
     assert rw.escalate("pressure", 3, [], []) == (True, True)
     assert (logs / "recurring.log.1").read_text().startswith("old report")
+    assert not (logs / "recurring.log.2").exists()  # one backup only, as documented
     assert "old report" not in (logs / "recurring.log").read_text()
 
 
@@ -371,3 +372,71 @@ def test_osascript_double_dash_keeps_dash_text_as_argv():
     out = rw.subprocess.run(["osascript", "-e", "on run argv", "-e", "return item 1 of argv", "-e", "end run",
                              "--", "-e"], capture_output=True, text=True, check=True).stdout
     assert out.strip() == "-e"
+
+
+def test_crash_after_report_never_appends_it_twice(machine, monkeypatch):
+    _, logs = machine
+    logs.mkdir()
+    now = rw.time.time()
+    (logs / "events.jsonl").write_text("".join(f'{{"ts": {now - 3600 * i}, "key": "pressure"}}\n' for i in (1, 2)))
+    inner = rw.write_jsonl
+
+    def crash_on_events(path, rows):
+        if path.name == "events.jsonl":
+            raise KeyboardInterrupt  # killed after the report was appended, before the marker was saved
+        inner(path, rows)
+
+    monkeypatch.setattr(rw, "write_jsonl", crash_on_events)
+    with pytest.raises(KeyboardInterrupt):
+        rw.main()
+    monkeypatch.setattr(rw, "write_jsonl", inner)
+    assert rw.main() == 0
+    assert (logs / "recurring.log").read_text().count("recurred") == 1
+    keys = [e["key"] for e in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
+    assert keys.count("escalated:pressure") == 1
+
+
+def test_a_wedged_lock_fails_the_third_skip(machine):
+    calls, logs = machine
+    logs.mkdir()
+    with (logs / ".lock").open("w") as held:
+        rw.fcntl.flock(held, rw.fcntl.LOCK_EX | rw.fcntl.LOCK_NB)
+        assert [rw.main() for _ in range(3)] == [0, 0, 1]
+    assert rw.main() == 0 and not (logs / ".skips").exists()  # a completed run clears the count
+
+
+def test_negative_or_out_of_range_sample_values_are_rejected(machine, capsys):
+    _, logs = machine
+    logs.mkdir()
+    now = rw.time.time()
+    base = {"ts": now, "labels": {}, "swap_used_mb": 1, "swap_total_mb": 2, "mem_free_pct": 3, "disk_free_pct": 4}
+    bad = [dict(base, swap_used_mb=-1), dict(base, swap_total_mb=-1), dict(base, mem_free_pct=-1),
+           dict(base, disk_free_pct=101)]
+    (logs / "samples.jsonl").write_text("".join(rw.json.dumps(r) + "\n" for r in bad))
+    assert rw.main() == 0
+    assert capsys.readouterr().err.count("skipping malformed row") == 4
+
+
+def test_bad_ceiling_setting_exits_1_with_a_clear_error(machine, monkeypatch, capsys):
+    monkeypatch.setattr(rw, "RESTART_CEILING_MB", None)
+    monkeypatch.setattr(rw, "CEILING_RAW", "nope")
+    assert rw.main() == 1
+    assert "must be a whole number" in capsys.readouterr().err
+
+
+def test_df_with_no_blocks_exits_1_with_a_clear_error(machine, monkeypatch, capsys):
+    inner = rw.run
+    monkeypatch.setattr(rw, "run", lambda cmd, *a, **k: "F 1024-blocks Used Available\n/dev/x 0 0 0 0% /\n"
+                        if cmd[0] == "df" else inner(cmd, *a, **k))
+    assert rw.main() == 1
+    assert "df reported no blocks" in capsys.readouterr().err
+
+
+def test_empty_log_dir_setting_uses_the_default(monkeypatch):
+    monkeypatch.setenv("RESOURCE_WATCH_DIR", "")
+    monkeypatch.setenv("RESOURCE_WATCH_RESTART_CEILING_MB", "nope")
+    fresh_spec = importlib.util.spec_from_file_location("resource_watch_env", SCRIPT)
+    fresh = importlib.util.module_from_spec(fresh_spec)
+    fresh_spec.loader.exec_module(fresh)  # a bad ceiling no longer crashes at import
+    assert fresh.LOG_DIR == Path.home() / "Library/Logs/resource-watch"
+    assert fresh.RESTART_CEILING_MB is None

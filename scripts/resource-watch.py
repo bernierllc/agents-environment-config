@@ -18,7 +18,8 @@ Each run:
    bash, report on stdin, key in $RESOURCE_WATCH_KEY; e.g. a script that files an issue), else to a
    notification and recurring.log in the log dir.
 
-A run holds a lock on the log dir, so a second run started while one is going skips (exit 0).
+A run holds a lock on the log dir, so a second run started while one is going skips (exit 0);
+the third consecutive skip exits 1, so a wedged run is visible.
 Env: RESOURCE_WATCH_DRY_RUN=1 prints actions without taking them and writes nothing to disk.
 Exit 0 ok, 1 an action failed.
 """
@@ -36,18 +37,20 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-LOG_DIR = Path(os.environ.get("RESOURCE_WATCH_DIR", str(Path.home() / "Library/Logs/resource-watch")))
+LOG_DIR = Path(os.environ.get("RESOURCE_WATCH_DIR") or str(Path.home() / "Library/Logs/resource-watch"))
 SAMPLES = LOG_DIR / "samples.jsonl"
 EVENTS = LOG_DIR / "events.jsonl"
 RESTART_PREFIXES = tuple(p.strip() for p in os.environ.get("RESOURCE_WATCH_RESTART_PREFIXES", "").split(",")
                          if p.strip())
-RESTART_CEILING_MB = int(os.environ.get("RESOURCE_WATCH_RESTART_CEILING_MB", "2048"))
+CEILING_RAW = os.environ.get("RESOURCE_WATCH_RESTART_CEILING_MB", "2048")
+RESTART_CEILING_MB = int(CEILING_RAW) if CEILING_RAW.strip().isdigit() else None  # None: main() exits 1
 SWAP_PRESSURE_PCT = 80
 FREE_PRESSURE_PCT = 20
 ESCALATE_AFTER = 3
 WINDOW_S = 7 * 86400
 ESCALATE_CMD = os.environ.get("RESOURCE_WATCH_ESCALATE_CMD", "")
-RECURRING_MAX_BYTES = 1048576  # recurring.log rotates to recurring.log.1 past this
+RECURRING_MAX_BYTES = 1048576  # recurring.log rotates to a single recurring.log.1 past this
+MAX_LOCK_SKIPS = 3
 DRY_RUN = os.environ.get("RESOURCE_WATCH_DRY_RUN") == "1"
 
 
@@ -197,7 +200,8 @@ SAMPLE_SHAPE: Dict[str, Callable[[object], bool]] = {
     "ts": is_ts,
     "labels": lambda v: isinstance(v, dict) and all(isinstance(k, str) and is_num(n) and n >= 0
                                                     for k, n in v.items()),
-    "swap_used_mb": is_num, "swap_total_mb": is_num, "mem_free_pct": is_num, "disk_free_pct": is_num,
+    "swap_used_mb": lambda v: is_num(v) and v >= 0, "swap_total_mb": lambda v: is_num(v) and v >= 0,
+    "mem_free_pct": lambda v: is_num(v) and 0 <= v <= 100, "disk_free_pct": lambda v: is_num(v) and 0 <= v <= 100,
 }
 
 
@@ -287,6 +291,18 @@ BETTER = {
 }
 
 
+REPORT_HEADER = re.compile(r"^== .* key=(\S+) ts=(\d+)$", re.M)
+
+
+def reported_recently(key: str, now: float) -> bool:
+    """recurring.log (or its .1) already holds a report for key from the last 7 days."""
+    for path in (LOG_DIR / "recurring.log.1", LOG_DIR / "recurring.log"):
+        if path.exists() and any(k == key and now - int(ts) <= WINDOW_S
+                                 for k, ts in REPORT_HEADER.findall(path.read_text(errors="replace"))):
+            return True
+    return False
+
+
 def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> Tuple[bool, bool]:
     """-> (recorded, ok). Recorded means the report reached its destination, so the key is marked
     escalated and not reported again for 7 days; ok False fails the run."""
@@ -300,10 +316,13 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> T
     if not ESCALATE_CMD:
         log = LOG_DIR / "recurring.log"
         LOG_DIR.mkdir(parents=True, exist_ok=True)
+        if reported_recently(key, time.time()):  # a crash lost the escalated: marker, not the report
+            print(f"{key} already in recurring.log within 7 days; recording it without a second copy")
+            return True, True
         if log.exists() and log.stat().st_size > RECURRING_MAX_BYTES:
             os.replace(log, log.with_name("recurring.log.1"))
         with log.open("a") as f:
-            f.write(f"== {time.strftime('%F %T')}\n{body}\n")
+            f.write(f"== {time.strftime('%F %T')} key={key} ts={int(time.time())}\n{body}\n")
         # the report is in the log, so it is recorded even if the banner pointing at it fails
         return True, notify("resource-watch", f"'{key}' recurred {count}x in 7d; see {log}")
     try:
@@ -316,15 +335,27 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> T
 
 
 def main() -> int:
+    if RESTART_CEILING_MB is None:
+        print(f"resource-watch: RESOURCE_WATCH_RESTART_CEILING_MB must be a whole number of MB, got {CEILING_RAW!r}",
+              file=sys.stderr)
+        return 1
     if DRY_RUN:
         return run_once()
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+    skips = LOG_DIR / ".skips"
     with (LOG_DIR / ".lock").open("w") as lock:  # released when the file closes, even on a crash
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            n = (int(skips.read_text()) if skips.exists() and skips.read_text().isdigit() else 0) + 1
+            skips.write_text(str(n))
+            if n >= MAX_LOCK_SKIPS:
+                print(f"resource-watch: lock held for {n} runs in a row; the holding run looks wedged",
+                      file=sys.stderr)
+                return 1
             print("resource-watch: another run holds the lock; skipping this one")
             return 0
+        skips.unlink(missing_ok=True)
         return run_once()
 
 
@@ -339,6 +370,9 @@ def run_once() -> int:
     swap_used, swap_total = parse_swap(run(["sysctl", "vm.swapusage"]))
     free_pct = parse_free_pct(run(["memory_pressure"]))
     df = run(["df", "-Pk", str(Path.home())]).splitlines()[1].split()
+    if int(df[2]) + int(df[3]) <= 0:
+        print(f"resource-watch: df reported no blocks for {Path.home()}; cannot sample disk", file=sys.stderr)
+        return 1
     disk_free_pct = int(int(df[3]) * 100 / (int(df[2]) + int(df[3])))
     by_label = label_footprints(top, ppids, labels)  # over every process; only the display is capped
 
