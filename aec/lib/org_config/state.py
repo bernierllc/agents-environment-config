@@ -67,6 +67,8 @@ class OrgState:
     # enroll and refresh; this moves only at apply, so the two differing means the
     # enrolled config has not been applied. None on state written by an older AEC.
     last_applied_config_hash: Optional[str] = None
+    # Who delivered the enrollment: "managed" (IT/MDM) is never flagged as behind.
+    delivery: str = "self"
 
 
 class OrgStateCorruptError(OrgConfigError):

@@ -241,7 +241,7 @@ def test_apply_installs_from_custom_source_with_provenance(repos, home, paths, t
     _push_rule(repos, "2.0.0")  # the ref moved past the pin
     _enroll_local(tmp_path, _config(pin=f'      commit: "{a}"\n'))
 
-    result = runner.invoke(app, ["org", "apply", "--yes"])
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert result.exit_code == 0, result.output
 
     record = _manifest(home)["global"]["rules"]["example-rule"]
@@ -259,7 +259,7 @@ def test_unserved_pin_applies_nothing(repos, home, paths, tmp_path):
     _push_rule(repos, "1.0.0")
     _enroll_local(tmp_path, _config(pin=f'      commit: "{"0" * 40}"\n'))
 
-    result = runner.invoke(app, ["org", "apply", "--yes"])
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert result.exit_code != 0
     assert "team-rules" in result.output and "pinned commit" in result.output
     manifest_file = home / ".agents-environment-config" / "installed-manifest.json"
@@ -272,7 +272,7 @@ def test_unserved_pin_applies_nothing(repos, home, paths, tmp_path):
 def test_outdated_and_upgrade_resolve_against_the_items_source(repos, home, paths, tmp_path):
     a = _push_rule(repos, "1.0.0")
     _enroll_local(tmp_path, _config(pin=f'      commit: "{a}"\n'))
-    assert runner.invoke(app, ["org", "apply", "--yes"]).exit_code == 0
+    assert runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"]).exit_code == 0
 
     # The source clone moves to a newer version (as a later apply/refresh would).
     b = _push_rule(repos, "1.1.0")
@@ -303,7 +303,7 @@ def test_moved_ref_only_source_goes_to_pending_review(repos, home, paths):
         ["org", "enroll", f"git+{CONFIG_URL}#main:org/example-org.yaml", "--allow-unsigned", "--yes"],
     )
     assert result.exit_code == 0, result.output
-    assert runner.invoke(app, ["org", "apply", "--yes"]).exit_code == 0
+    assert runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"]).exit_code == 0
     assert read_state(paths, "example-org").source_commits == {"team-rules": a}
 
     # Unchanged YAML and unchanged source: nothing to review.
@@ -316,7 +316,7 @@ def test_moved_ref_only_source_goes_to_pending_review(repos, home, paths):
     # Not installed until reviewed.
     assert _manifest(home)["global"]["rules"]["example-rule"]["version"] == "1.0.0"
 
-    result = runner.invoke(app, ["org", "apply", "--yes"])
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert result.exit_code == 0, result.output
     st = read_state(paths, "example-org")
     assert st.pending is None and st.source_commits == {"team-rules": b}
@@ -352,7 +352,7 @@ def _enroll_ref_only_and_apply(repos, paths):
         app,
         ["org", "enroll", f"git+{CONFIG_URL}#main:org/example-org.yaml", "--allow-unsigned", "--yes"],
     ).exit_code == 0
-    assert runner.invoke(app, ["org", "apply", "--yes"]).exit_code == 0
+    assert runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"]).exit_code == 0
     return a
 
 
@@ -372,7 +372,7 @@ def test_symlinked_item_is_refused_and_review_kept(repos, home, paths, tmp_path)
     _git("push", "-q", "origin", "HEAD:main", cwd=repos["source"])
     assert org_cmd.refresh_remote_orgs(paths) == [("example-org", "pending review")]
 
-    result = runner.invoke(app, ["org", "apply", "--yes"])
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert result.exit_code == org_cmd.EXIT_VALIDATION, result.output
     assert "symlink" in result.output
     st = read_state(paths, "example-org")
@@ -394,7 +394,7 @@ def test_install_error_after_the_stamp_is_recorded_and_retried(repos, home, path
     for p in locked:
         p.chmod(0o500 if p.is_dir() else 0o400)
     try:
-        result = runner.invoke(app, ["org", "apply", "--yes"])
+        result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     finally:
         for p in locked:
             p.chmod(0o700 if p.is_dir() else 0o600)
@@ -404,7 +404,7 @@ def test_install_error_after_the_stamp_is_recorded_and_retried(repos, home, path
     assert _live_head(paths) == b
     assert not (paths.org_dir_for("example-org") / "sources.next" / "team-rules").exists()
 
-    retry = runner.invoke(app, ["org", "apply", "--yes"])
+    retry = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert retry.exit_code == 0, retry.output
     assert read_state(paths, "example-org").pending is None
     assert "1.1.0" in installed.read_text()
@@ -430,7 +430,7 @@ def test_preferences_write_failure_after_the_stamp_is_recorded_and_retried(repos
         raise OSError("disk full")
 
     monkeypatch.setattr(prefs, "save_preferences", boom)
-    result = runner.invoke(app, ["org", "apply", "--yes"])
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert result.exit_code == org_cmd.EXIT_VALIDATION, result.output
     assert "preferences" in result.output and "disk full" in result.output
     st = read_state(paths, "example-org")
@@ -438,7 +438,7 @@ def test_preferences_write_failure_after_the_stamp_is_recorded_and_retried(repos
     assert _live_head(paths) == b
 
     monkeypatch.setattr(prefs, "save_preferences", real_save)
-    retry = runner.invoke(app, ["org", "apply", "--yes"])
+    retry = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert retry.exit_code == 0, retry.output
     assert read_state(paths, "example-org").pending is None
 
@@ -472,7 +472,7 @@ def test_failing_failure_recording_after_the_stamp_never_restores(repos, home, p
     real_save, real_settle = prefs.save_preferences, org_apply._settle_apply_marker
     monkeypatch.setattr(prefs, "save_preferences", disk_full)
     monkeypatch.setattr(org_apply, "_settle_apply_marker", disk_full)
-    result = runner.invoke(app, ["org", "apply", "--yes"])
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert result.exit_code == org_cmd.EXIT_VALIDATION, result.output
     assert "committed" in result.output and "disk full" in result.output
     st = read_state(paths, "example-org")
@@ -483,7 +483,7 @@ def test_failing_failure_recording_after_the_stamp_never_restores(repos, home, p
 
     monkeypatch.setattr(prefs, "save_preferences", real_save)
     monkeypatch.setattr(org_apply, "_settle_apply_marker", real_settle)
-    retry = runner.invoke(app, ["org", "apply", "--yes"])
+    retry = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert retry.exit_code == 0, retry.output
     assert read_state(paths, "example-org").pending is None
     assert new_hash
@@ -511,7 +511,7 @@ def test_a_kill_after_the_stamp_leaves_a_marker_and_the_next_update_converges(re
         "ac.execute_apply = lambda *a, **k: os._exit(137)\n"  # the kill: right after the stamp
         "from typer.testing import CliRunner\n"
         "from aec.cli import app\n"
-        "CliRunner().invoke(app, ['org', 'apply', '--yes'])\n"
+        "CliRunner().invoke(app, ['org', 'apply', '--yes', '--org', 'example-org'])\n"
         "os._exit(0)\n"
     )
     killed = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[2], env=os.environ.copy())
@@ -525,7 +525,7 @@ def test_a_kill_after_the_stamp_leaves_a_marker_and_the_next_update_converges(re
     pending = org_cmd.pending_orgs(paths)
     assert [org_cmd.pending_fix(p) for p in pending] and "aec org apply" in org_cmd.pending_fix(pending[0])
 
-    retry = runner.invoke(app, ["org", "apply", "--yes"])
+    retry = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert retry.exit_code == 0, retry.output
     assert read_state(paths, "example-org").pending is None
     assert "1.1.0" in installed.read_text()
@@ -582,7 +582,7 @@ def test_required_item_missing_from_the_source_publishes_and_stamps_nothing(repo
     _git("push", "-q", "--force", "origin", "HEAD:main", cwd=repos["source"])
     assert org_cmd.refresh_remote_orgs(paths) == [("example-org", "pending review")]
 
-    result = runner.invoke(app, ["org", "apply", "--yes"])
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert result.exit_code == org_cmd.EXIT_VALIDATION, result.output
     assert "example-rule" in result.output
     assert read_state(paths, "example-org").source_commits == before.source_commits
@@ -624,7 +624,7 @@ def test_a_source_publishing_a_traversal_name_is_refused_before_anything_is_writ
     _commit(repos["source"], ".agent-rules/team/evil.md", RULE.replace("example-rule", "../../victim").format(version="1.0.0"))
     assert org_cmd.refresh_remote_orgs(paths) == [("example-org", "pending review")]
 
-    result = runner.invoke(app, ["org", "apply", "--yes"])
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert result.exit_code != 0, result.output
     assert "'..'" in result.output
     assert victim.read_text() == "keep"
@@ -703,7 +703,7 @@ def test_failed_state_write_installs_nothing_and_a_retry_recovers(repos, home, p
 
     with monkeypatch.context() as m:
         m.setattr(org_apply, "_stamp_applied", boom)
-        result = runner.invoke(app, ["org", "apply", "--yes"])
+        result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert result.exit_code == org_cmd.EXIT_VALIDATION, result.output
     assert "disk full" in result.output
     st = read_state(paths, "example-org")
@@ -714,7 +714,7 @@ def test_failed_state_write_installs_nothing_and_a_retry_recovers(repos, home, p
     assert not (org_dir / "sources.prev" / "team-rules").exists()
     assert _installed_snapshot(home) == before
 
-    retry = runner.invoke(app, ["org", "apply", "--yes"])
+    retry = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert retry.exit_code == 0, retry.output
     assert read_state(paths, "example-org").source_commits == {"team-rules": b}
     assert _live_head(paths) == b
@@ -733,7 +733,7 @@ def test_decline_after_a_failed_stamp_leaves_installed_state_untouched(repos, ho
 
     with monkeypatch.context() as m:
         m.setattr(org_apply, "_stamp_applied", boom)
-        assert runner.invoke(app, ["org", "apply", "--yes"]).exit_code == org_cmd.EXIT_VALIDATION
+        assert runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"]).exit_code == org_cmd.EXIT_VALIDATION
 
     pending_commit = read_state(paths, "example-org").pending["commit"]
     declined = runner.invoke(app, ["org", "apply", "--decline", pending_commit[:12]])
@@ -771,7 +771,7 @@ def test_failed_blocked_uninstall_runs_after_commit_and_retries(repos, home, pat
         raise RuntimeError("uninstall refused")
 
     monkeypatch.setattr(org_apply, "_uninstall_blocked", boom)
-    result = runner.invoke(app, ["org", "apply", "--yes"])
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert result.exit_code == org_cmd.EXIT_VALIDATION, result.output
     assert "rules/gone-rule" in result.output and "uninstall refused" in result.output
     # Committed, not rolled back: the approved commit is live and the rule is installed.
@@ -784,7 +784,7 @@ def test_failed_blocked_uninstall_runs_after_commit_and_retries(repos, home, pat
     assert "gone-rule" in _manifest(home)["global"]["rules"]
 
     monkeypatch.setattr(org_apply, "_uninstall_blocked", remove)
-    result = runner.invoke(app, ["org", "apply", "--yes"])
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert result.exit_code == 0, result.output
     assert read_state(paths, "example-org").pending is None
     assert "gone-rule" not in _manifest(home)["global"]["rules"]
@@ -866,7 +866,7 @@ def test_failed_second_org_state_write_restores_the_first(repos, home, paths, tm
         real_write(p, st)
 
     monkeypatch.setattr(state_mod, "write_state", write_second_fails)
-    result = runner.invoke(app, ["org", "apply", "--yes"])
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
     assert result.exit_code == org_cmd.EXIT_VALIDATION, result.output
     # apply_cmd restores the reviewed org's promotion; _stamp_applied undoes another-org's stamp.
     assert {o: read_state(paths, o) for o in before} == before
@@ -923,7 +923,7 @@ def test_the_same_item_from_two_orgs_sources_is_held_and_nothing_is_overwritten(
     assert "Example rule 1.0.0" in _installed_rule_text(home)
 
     _second_org_with_a_different_rule_body(repos, tmp_path)
-    result = runner.invoke(app, ["org", "apply", "--yes"])
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"])
 
     assert result.exit_code == 0, result.output
     assert "held pending decision" in result.output
@@ -944,7 +944,7 @@ def test_honoring_one_org_after_a_source_conflict_installs_that_orgs_rule(
 
     resolved = runner.invoke(app, ["org", "resolve", conflict_id], input="1\n")
     assert resolved.exit_code == 0, resolved.output
-    assert runner.invoke(app, ["org", "apply", "--yes"]).exit_code == 0
+    assert runner.invoke(app, ["org", "apply", "--yes", "--org", "example-org"]).exit_code == 0
 
     assert "OTHER org's rule" in _installed_rule_text(home)
     assert _manifest(home)["global"]["rules"]["example-rule"]["source"] == "aaa-org/other-rules"

@@ -1,0 +1,263 @@
+"""Per-checkout "behind its org" tracking: marker, status, check, apply scope, session start.
+
+Real git remote, real ``~/.aec`` and real checkouts under ``tmp_path``. Nothing AEC owns is mocked.
+"""
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+import aec.commands.org as org_cmd
+from aec.cli import app
+from aec.lib.org_config import checkouts
+from aec.lib.org_config.state import read_state
+from tests.lib.org_config.test_git_source import commit_file
+from tests.commands.test_org_git_refresh import (  # noqa: F401
+    SOURCE,
+    UNSIGNED,
+    _enroll_unsigned,
+    _push_unsigned,
+    home,
+    paths,
+    remote,
+)
+
+runner = CliRunner()
+FIXTURE = Path(__file__).parents[1] / "lib" / "org_config" / "fixtures" / "valid-minimal.yaml"
+
+
+def _repo(path: Path) -> Path:
+    path.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    return path.resolve()
+
+
+def _apply(repo: Path, *args, org: str = "my-org"):
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", org, "--repo", str(repo), *args])
+    assert result.exit_code == 0, result.output
+    return result
+
+
+def _check(repo: Path, *args):
+    return runner.invoke(app, ["org", "check", "--repo", str(repo), *args])
+
+
+def _state(paths, root: Path) -> str:
+    return checkouts.status(root, read_state(paths, "my-org"))
+
+
+def _upstream_change(paths):
+    assert org_cmd.refresh_remote_orgs(paths) == [("my-org", "pending review")]
+
+
+@pytest.fixture
+def two(remote, paths, tmp_path):
+    """An enrolled org applied in two checkouts."""
+    _enroll_unsigned(remote)
+    one, other = _repo(tmp_path / "code" /"my-project"), _repo(tmp_path / "code" /"my-app")
+    _apply(one)
+    _apply(other)
+    return one, other
+
+
+def test_first_check_without_a_marker_says_no_recorded_check(remote, paths, tmp_path):
+    _enroll_unsigned(remote)
+    repo = _repo(tmp_path / "my-project")
+
+    result = _check(repo, "--stale")
+
+    assert "no recorded check" in result.output
+    assert "STALE" not in result.output
+
+
+def test_apply_records_the_marker_and_keeps_it_out_of_git(two):
+    repo = two[0]
+    marker = json.loads((repo / checkouts.MARKER).read_text())
+    assert marker["my-org"]["applied_revision"].startswith("sha256:")
+    status = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain", "-uall"],
+        capture_output=True, text=True, check=True,
+    )
+    assert ".aec" not in status.stdout
+
+
+def test_staged_change_makes_every_applied_checkout_stale(remote, paths, two):
+    one, other = two
+    plain = _check(one)
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+
+    assert [_state(paths, one), _state(paths, other)] == ["stale", "stale"]
+    stale = _check(one, "--stale")
+    assert stale.exit_code == org_cmd.EXIT_PENDING
+    assert f"STALE org=my-org repo={one}" in stale.output and f"repo={other}" in stale.output
+    status = runner.invoke(app, ["org", "status"])
+    assert str(one) in status.output and str(other) in status.output
+    assert "STALE" not in plain.output and "STALE" not in _check(one).output
+
+
+def test_applying_one_checkout_leaves_the_other_stale(remote, paths, two):
+    one, other = two
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+
+    result = _apply(one)
+
+    assert [_state(paths, one), _state(paths, other)] == ["current", "stale"]
+    assert "--all-repos" in result.output
+    # Revision difference alone (nothing pending) is enough to flag it.
+    assert read_state(paths, "my-org").pending is None
+    assert _check(one, "--stale").exit_code == org_cmd.EXIT_PENDING
+
+
+def test_all_repos_updates_recorded_checkouts_only(remote, paths, two, tmp_path):
+    one, other = two
+    unrecorded = _repo(tmp_path / "code" /"my-api")
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+
+    _apply(one, "--all-repos")
+
+    assert [_state(paths, one), _state(paths, other)] == ["current", "current"]
+    assert not (unrecorded / ".aec").exists()
+
+
+def test_failed_checkout_stays_stale_and_a_retry_updates_it(remote, paths, two):
+    one, other = two
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+    (other / ".aec").chmod(0o500)
+    try:
+        failed = runner.invoke(
+            app, ["org", "apply", "--yes", "--org", "my-org", "--repo", str(one), "--all-repos"]
+        )
+        assert failed.exit_code == org_cmd.EXIT_VALIDATION, failed.output
+        assert "could not record" in failed.output
+        assert [_state(paths, one), _state(paths, other)] == ["current", "stale"]
+    finally:
+        (other / ".aec").chmod(0o700)
+
+    _apply(one, "--all-repos")
+    assert _state(paths, other) == "current"
+
+
+def test_a_corrupt_marker_does_not_hide_the_other_checkouts(remote, paths, two):
+    one, other = two
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+    (other / checkouts.MARKER).write_text("not json", encoding="utf-8")
+
+    result = _check(one, "--stale")
+
+    assert f"STALE org=my-org repo={one}" in result.output
+    assert f"repo={other} unreadable" in result.output
+
+
+def test_removed_checkout_is_reported_and_dropped(paths, two):
+    one, other = two
+    shutil.rmtree(other)
+
+    result = _apply(one)
+
+    assert "is gone; dropped" in result.output
+    assert checkouts.recorded(paths, "my-org") == [one]
+
+
+def test_two_orgs_only_update_their_own_checkouts(remote, paths, tmp_path):
+    _enroll_unsigned(remote)
+    mine, theirs = _repo(tmp_path / "my-project"), _repo(tmp_path / "my-app")
+    enrolled = runner.invoke(app, ["org", "enroll", str(FIXTURE), "--allow-unsigned", "--yes"])
+    assert enrolled.exit_code == 0, enrolled.output
+    _apply(mine)
+    _apply(theirs, org="minimal")
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+
+    _apply(mine, "--all-repos")
+
+    assert "my-org" not in (theirs / checkouts.MARKER).read_text()
+    assert checkouts.recorded(paths, "minimal") == [theirs]
+
+
+def test_fetch_failure_is_an_error_and_not_stale(remote, paths, two):
+    one = two[0]
+    # The rewritten test URL points at the bare repo beside the work tree.
+    [bare] = [p for p in remote.parent.iterdir() if p.name.endswith(".git")]
+    shutil.rmtree(bare)
+    [(_, outcome)] = org_cmd.refresh_remote_orgs(paths)
+    assert outcome.startswith("verify_failed")
+
+    result = _check(one, "--stale")
+
+    assert result.exit_code == org_cmd.EXIT_PENDING
+    assert "FAIL" in result.output and "STALE" not in result.output
+
+
+def test_session_start_line_uses_local_state_only(remote, paths, two, monkeypatch):
+    one = two[0]
+    monkeypatch.chdir(one)
+    assert runner.invoke(app, ["org", "check", "--session-start"]).output == ""
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+    shutil.rmtree(remote)  # no remote to reach
+
+    result = runner.invoke(app, ["org", "check", "--session-start"])
+
+    assert result.exit_code == 0
+    assert result.output == "org my-org is behind here; run aec org apply\n"
+
+
+def test_apply_installs_the_session_start_hook_once(remote, paths, home, tmp_path):
+    (home / ".claude").mkdir()
+    _enroll_unsigned(remote)
+    repo = _repo(tmp_path / "my-project")
+
+    _apply(repo)
+    _apply(repo)
+
+    settings = (home / ".claude" / "settings.json").read_text()
+    assert settings.count("aec org check --session-start") == 1
+
+
+def test_managed_delivery_is_never_flagged_or_recorded(remote, paths, tmp_path):
+    commit_file(remote, "org/my-org.yaml", UNSIGNED.format(version="1.0.0"))
+    result = runner.invoke(
+        app, ["org", "enroll", SOURCE, "--allow-unsigned", "--yes", "--delivery", "managed"]
+    )
+    assert result.exit_code == 0, result.output
+    repo = _repo(tmp_path / "my-project")
+    _apply(repo)
+    _push_unsigned(remote, "2.0.0")
+    _upstream_change(paths)
+
+    assert not (repo / ".aec").exists()
+    assert "STALE" not in _check(repo, "--stale").output
+
+
+def test_unknown_delivery_is_rejected(remote, paths):
+    commit_file(remote, "org/my-org.yaml", UNSIGNED.format(version="1.0.0"))
+    result = runner.invoke(
+        app, ["org", "enroll", SOURCE, "--allow-unsigned", "--yes", "--delivery", "mdm"]
+    )
+    assert result.exit_code == org_cmd.EXIT_VALIDATION
+    assert read_state(paths, "my-org") is None
+
+
+def test_discover_lists_candidates_and_linked_worktrees_and_writes_nothing(two, tmp_path):
+    one = two[0]
+    candidate = _repo(tmp_path / "code" /"my-api")
+    git = ["git", "-C", str(candidate), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+    linked = candidate / ".worktrees" / "topic"
+    subprocess.run([*git, "worktree", "add", "-q", str(linked)], check=True)
+
+    plain, discovered = _check(one), _check(one, "--discover")
+
+    assert f"CANDIDATE repo={candidate} org membership unknown" in discovered.output
+    assert f"CANDIDATE repo={linked}" in discovered.output
+    assert f"CANDIDATE repo={one}" not in discovered.output
+    assert discovered.exit_code == plain.exit_code
+    assert not (candidate / ".aec").exists()

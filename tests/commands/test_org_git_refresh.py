@@ -199,13 +199,23 @@ def test_refresh_follows_force_push(remote, paths):
 
 def test_back_to_applied_content_clears_review(remote, paths):
     _enroll_unsigned(remote)
+    applied = _git("rev-parse", "HEAD", cwd=remote)
     _push_unsigned(remote, "2.0.0")
     org_cmd.refresh_remote_orgs(paths)
-    _push_unsigned(remote, "1.0.0")
+    _git("push", "-q", "--force", "origin", f"{applied}:main", cwd=remote)
 
     assert org_cmd.refresh_remote_orgs(paths) == [("my-org", "unchanged")]
     assert read_state(paths, "my-org").pending is None
     assert not (paths.org_dir_for("my-org") / "staged.yaml").exists()
+
+
+def test_catalog_commit_with_unchanged_yaml_stages_a_review(remote, paths):
+    _enroll_unsigned(remote)
+    moved = commit_file(remote, "README.md", "catalog only")
+
+    assert org_cmd.refresh_remote_orgs(paths) == [("my-org", "pending review")]
+    pending = read_state(paths, "my-org").pending
+    assert pending["commit"] == moved and "catalog moved" in pending["summary"]
 
 
 def test_update_reports_pending_and_doctor_fails(remote, paths, home):
@@ -267,7 +277,11 @@ def _stage_review(remote, paths):
 def test_apply_promotes_staged_review(remote, paths, home):
     commit = _stage_review(remote, paths)
 
-    result = runner.invoke(app, ["org", "apply", "--yes"], env={"HOME": str(home)})
+    unnamed = runner.invoke(app, ["org", "apply", "--yes"], env={"HOME": str(home)})
+    assert "left untouched" in unnamed.output
+    assert read_state(paths, "my-org").pending["kind"] == "review"
+
+    result = runner.invoke(app, ["org", "apply", "--yes", "--org", "my-org"], env={"HOME": str(home)})
 
     assert result.exit_code == 0, result.output
     st = read_state(paths, "my-org")
@@ -282,7 +296,7 @@ def test_apply_not_done_restores_and_keeps_staged(remote, paths, home, args, std
     before_yaml = paths.config_for("my-org").read_bytes()
     before_state = read_state(paths, "my-org")
 
-    result = runner.invoke(app, ["org", "apply", *args], env={"HOME": str(home)}, input=stdin)
+    result = runner.invoke(app, ["org", "apply", "--org", "my-org", *args], env={"HOME": str(home)}, input=stdin)
 
     assert result.exit_code == 0, result.output
     assert paths.config_for("my-org").read_bytes() == before_yaml
