@@ -18,8 +18,8 @@ Each run:
    bash, report on stdin, key in $RESOURCE_WATCH_KEY; e.g. a script that files an issue), else to a
    notification and recurring.log in the log dir.
 
-A run holds a lock on the log dir, so a second run started while one is going skips (exit 0);
-the third consecutive skip exits 1, so a wedged run is visible.
+A run holds a lock on the log dir and writes its start time into it, so a second run started while
+one is going skips (exit 0), or exits 1 when the holder has run for over 3 hours (wedged).
 Env: RESOURCE_WATCH_DRY_RUN=1 prints actions without taking them and writes nothing to disk.
 Exit 0 ok, 1 an action failed.
 """
@@ -52,7 +52,7 @@ ESCALATE_AFTER = 3
 WINDOW_S = 7 * 86400
 ESCALATE_CMD = os.environ.get("RESOURCE_WATCH_ESCALATE_CMD", "")
 RECURRING_MAX_BYTES = 1048576  # recurring.log rotates to a single recurring.log.1 past this
-MAX_LOCK_SKIPS = 3
+WEDGED_S = 3 * 3600  # three hourly runs
 DRY_RUN = os.environ.get("RESOURCE_WATCH_DRY_RUN") == "1"
 
 
@@ -330,19 +330,28 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> T
             f.write(f"== {time.strftime('%F %T')} key={key} ts={int(time.time())}\n{text}\n")
 
     if not ESCALATE_CMD:
-        record(body)
+        try:
+            record(body)
+        except OSError as e:
+            print(f"could not write the report for {key} to {log}: {why(e)}", file=sys.stderr)
+            notify("resource-watch", f"'{key}' recurred {count}x in 7d; could not write {log}")
+            return False, False
         # the report is in the log, so it is recorded even if the banner pointing at it fails
         return True, notify("resource-watch", f"'{key}' recurred {count}x in 7d; see {log}")
     try:
         run(["/bin/bash", "-c", ESCALATE_CMD], 120, stdin=body, env={**os.environ, "RESOURCE_WATCH_KEY": key})
-        # at-least-once: recorded only after the command succeeds, so a crash in between can send it
-        # twice; a duplicate report beats a lost one
-        record("sent to RESOURCE_WATCH_ESCALATE_CMD\n" + body)
-        return True, True
     except (subprocess.SubprocessError, OSError) as e:
         print(f"escalation command failed for {key}: {why(e)}", file=sys.stderr)
         notify("resource-watch", f"'{key}' recurred {count}x in 7d; escalation failed, see {LOG_DIR}")
         return False, False
+    # at-least-once: recorded only after the command succeeds, so a crash in between can send it
+    # twice; a duplicate report beats a lost one
+    try:
+        record("sent to RESOURCE_WATCH_ESCALATE_CMD\n" + body)
+    except OSError as e:  # sent, so still recorded (the escalated: marker stops a resend); the run fails
+        print(f"{key} was sent but could not be written to {log}: {why(e)}", file=sys.stderr)
+        return True, False
+    return True, True
 
 
 def main() -> int:
@@ -353,27 +362,23 @@ def main() -> int:
     if DRY_RUN:
         return run_once()
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    skips = LOG_DIR / ".skips"
-    with (LOG_DIR / ".lock").open("w") as lock:  # released when the file closes, even on a crash
+    lock_path = LOG_DIR / ".lock"
+    with lock_path.open("a") as lock:  # "a": a skipper must not truncate the holder's start time
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            # skippers run without the lock: one read, an atomic write; a stray count is cleared by the next run
-            try:
-                text = skips.read_text()
-            except FileNotFoundError:
-                text = ""
-            n = (int(text) if text.isascii() and text.isdecimal() else 0) + 1
-            tmp = skips.with_name(f".skips.{os.getpid()}")
-            tmp.write_text(str(n))
-            os.replace(tmp, skips)
-            if n >= MAX_LOCK_SKIPS:
-                print(f"resource-watch: lock held for {n} runs in a row; the holding run looks wedged",
-                      file=sys.stderr)
+            # skippers only read the holder's start time, so they cannot race each other
+            text = lock_path.read_text(errors="replace").strip()
+            started = int(text) if text.isascii() and text.isdecimal() else None  # mid-write: not wedged
+            if started is not None and time.time() - started > WEDGED_S:
+                print(f"resource-watch: the run holding the lock started {(time.time() - started) / 3600:.1f}h ago "
+                      f"and looks wedged", file=sys.stderr)
                 return 1
             print("resource-watch: another run holds the lock; skipping this one")
             return 0
-        skips.unlink(missing_ok=True)
+        lock.truncate(0)
+        lock.write(str(int(time.time())))
+        lock.flush()
         return run_once()
 
 
@@ -389,14 +394,14 @@ def run_once() -> int:
         swap_used, swap_total = parse_swap(run(["sysctl", "vm.swapusage"]))
         free_pct = parse_free_pct(run(["memory_pressure"]))
         df = run(["df", "-Pk", str(Path.home())]).splitlines()[1].split()
-        int(df[3])
+        disk_used, disk_avail = int(df[2]), int(df[3])
     except (subprocess.SubprocessError, OSError, ValueError, IndexError) as e:
         print(f"resource-watch: cannot sample the machine, nothing done: {why(e)}", file=sys.stderr)
         return 1
-    if int(df[2]) + int(df[3]) <= 0:
+    if disk_used + disk_avail <= 0:
         print(f"resource-watch: df reported no blocks for {Path.home()}; cannot sample disk", file=sys.stderr)
         return 1
-    disk_free_pct = int(int(df[3]) * 100 / (int(df[2]) + int(df[3])))
+    disk_free_pct = int(disk_avail * 100 / (disk_used + disk_avail))
     by_label = label_footprints(top, ppids, labels)  # over every process; only the display is capped
 
     sample = {"ts": now, "swap_used_mb": swap_used, "swap_total_mb": swap_total, "mem_free_pct": free_pct,
@@ -420,8 +425,8 @@ def run_once() -> int:
             if act(f"restart {label} ({mb:.0f} MB >= {RESTART_CEILING_MB} MB)",
                    ["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"]):
                 event(f"restart:{label}", f"{mb:.0f} MB")
-            else:  # recorded too, so a kickstart that keeps failing escalates like one that keeps working
-                event(f"restart-failed:{label}", f"{mb:.0f} MB")
+            else:  # same key: a restart that keeps being needed escalates whether or not kickstart works
+                event(f"restart:{label}", f"{mb:.0f} MB, kickstart failed")
                 ok = False
 
     # 3. memory pressure: report, never kill

@@ -396,13 +396,27 @@ def test_crash_after_report_never_appends_it_twice(machine, monkeypatch):
     assert keys.count("escalated:pressure") == 1
 
 
-def test_a_wedged_lock_fails_the_third_skip(machine):
+@pytest.mark.parametrize("holder,code", [("fresh", 0), ("4h", 1), ("garbage", 0), ("empty", 0)])
+def test_a_skip_fails_only_when_the_holder_looks_wedged(machine, holder, code):
     calls, logs = machine
     logs.mkdir()
-    with (logs / ".lock").open("w") as held:
+    now = int(rw.time.time())
+    text = {"fresh": str(now - 60), "4h": str(now - 4 * 3600), "garbage": "12x", "empty": ""}[holder]
+    with (logs / ".lock").open("a") as held:
         rw.fcntl.flock(held, rw.fcntl.LOCK_EX | rw.fcntl.LOCK_NB)
-        assert [rw.main() for _ in range(3)] == [0, 0, 1]
-    assert rw.main() == 0 and not (logs / ".skips").exists()  # a completed run clears the count
+        held.write(text)
+        held.flush()
+        assert [rw.main() for _ in range(5)] == [code] * 5  # skippers never change the answer
+        assert (logs / ".lock").read_text() == text  # nor the holder's start time
+    assert calls == []
+
+
+def test_the_holder_records_its_start_time(machine):
+    _, logs = machine
+    logs.mkdir()
+    (logs / ".lock").write_text("999999999999")  # a stale value from an earlier run
+    assert rw.main() == 0
+    assert abs(int((logs / ".lock").read_text()) - rw.time.time()) < 60
 
 
 def test_negative_or_out_of_range_sample_values_are_rejected(machine, capsys):
@@ -476,25 +490,6 @@ def test_escalation_command_is_not_rerun_after_a_crash(machine, monkeypatch, tmp
     assert keys.count("escalated:pressure") == 1
 
 
-def test_skip_count_survives_a_vanishing_file(machine, monkeypatch):
-    _, logs = machine
-    logs.mkdir()
-    real_read = rw.Path.read_text
-
-    def vanished(self, *a, **k):
-        if self.name == ".skips":
-            raise FileNotFoundError(self)  # the holder unlinked it between our check and read
-        return real_read(self, *a, **k)
-
-    monkeypatch.setattr(rw.Path, "read_text", vanished)
-    with (logs / ".lock").open("w") as held:
-        rw.fcntl.flock(held, rw.fcntl.LOCK_EX | rw.fcntl.LOCK_NB)
-        assert rw.main() == 0
-    monkeypatch.setattr(rw.Path, "read_text", real_read)
-    assert (logs / ".skips").read_text() == "1"
-    assert [p.name for p in logs.iterdir() if p.name.startswith(".skips.")] == []
-
-
 @pytest.mark.parametrize("raw", ["\u00b2", "0", "-5", "12.5"])
 def test_unusable_ceiling_values_are_rejected_at_import(monkeypatch, raw):
     monkeypatch.setenv("RESOURCE_WATCH_RESTART_CEILING_MB", raw)
@@ -504,7 +499,7 @@ def test_unusable_ceiling_values_are_rejected_at_import(monkeypatch, raw):
     assert fresh.RESTART_CEILING_MB is None
 
 
-@pytest.mark.parametrize("broken", ["fails", "garbled"])
+@pytest.mark.parametrize("broken", ["fails", "garbled", "bad used"])
 def test_sampling_failures_exit_1_without_a_traceback(machine, monkeypatch, capsys, broken):
     inner = rw.run
 
@@ -512,6 +507,8 @@ def test_sampling_failures_exit_1_without_a_traceback(machine, monkeypatch, caps
         if cmd[0] == "df":
             if broken == "fails":
                 raise rw.subprocess.CalledProcessError(1, cmd, stderr="df: no such file\n")
+            if broken == "bad used":
+                return "Filesystem 1024-blocks Used Available Capacity Mounted\n/dev/x 100 foo 50 50% /\n"
             return "nonsense\n"
         return inner(cmd, *a, **k)
 
@@ -534,8 +531,76 @@ def test_failed_restarts_are_recorded_so_they_escalate(machine, monkeypatch):
     for _ in range(3):
         assert rw.main() == 1
     keys = [e["key"] for e in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
-    assert keys.count("restart-failed:com.example.my-mcp") == 3
-    assert keys.count("escalated:restart-failed:com.example.my-mcp") == 1
+    assert keys.count("restart:com.example.my-mcp") == 3
+    assert keys.count("escalated:restart:com.example.my-mcp") == 1
+    assert "peak footprint" in (logs / "recurring.log").read_text()
+
+
+def test_alternating_failed_and_working_restarts_share_one_key(machine, monkeypatch):
+    calls, logs = machine
+    monkeypatch.setattr(rw, "RESTART_PREFIXES", ("com.example.",))
+    inner, n = rw.run, []
+
+    def every_other_kickstart_fails(cmd, *a, **k):
+        if cmd[:2] == ["launchctl", "kickstart"]:
+            n.append(1)
+            if len(n) % 2:
+                raise rw.subprocess.CalledProcessError(1, cmd, stderr="denied\n")
+        return inner(cmd, *a, **k)
+
+    monkeypatch.setattr(rw, "run", every_other_kickstart_fails)
+    assert [rw.main() for _ in range(3)] == [1, 0, 1]
+    keys = [e["key"] for e in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
+    assert keys.count("escalated:restart:com.example.my-mcp") == 1
+
+
+def pressure_history(logs):
+    logs.mkdir()
+    now = rw.time.time()
+    (logs / "events.jsonl").write_text("".join(f'{{"ts": {now - 3600 * i}, "key": "pressure"}}\n' for i in (1, 2)))
+
+
+def disk_full_on_recurring_log(monkeypatch):
+    real_open = rw.Path.open
+
+    def full(self, mode="r", *a, **k):
+        if self.name == "recurring.log" and "a" in mode:
+            raise OSError(28, "No space left on device")
+        return real_open(self, mode, *a, **k)
+
+    monkeypatch.setattr(rw.Path, "open", full)
+
+
+def test_a_sent_report_that_cannot_be_logged_is_not_sent_again(machine, monkeypatch, tmp_path, capsys):
+    _, logs = machine
+    pressure_history(logs)
+    fired = tmp_path / "fired"
+    inner = rw.run
+
+    def bash(cmd, timeout=60, stdin=None, env=None):
+        if cmd[0] == "/bin/bash":
+            with fired.open("a") as f:
+                f.write("fired\n")
+            return ""
+        return inner(cmd, timeout, stdin, env)
+
+    monkeypatch.setattr(rw, "run", bash)
+    monkeypatch.setattr(rw, "ESCALATE_CMD", "file-an-issue")
+    disk_full_on_recurring_log(monkeypatch)
+    assert rw.main() == 1
+    assert "was sent but could not be written" in capsys.readouterr().err
+    assert rw.main() == 0  # the escalated: marker landed, so nothing is due and nothing is resent
+    assert fired.read_text().count("fired") == 1
+
+
+def test_a_report_that_cannot_be_logged_fails_without_a_traceback(machine, monkeypatch, capsys):
+    _, logs = machine
+    pressure_history(logs)
+    disk_full_on_recurring_log(monkeypatch)
+    assert rw.main() == 1
+    assert "could not write the report for pressure" in capsys.readouterr().err
+    keys = [e["key"] for e in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
+    assert "escalated:pressure" not in keys  # not recorded, so a later run tries again
 
 
 def test_events_are_written_before_samples(machine, monkeypatch):
