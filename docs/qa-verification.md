@@ -107,6 +107,12 @@ Use a scratch git repo you can push to, holding `org/my-org.yaml` (unsigned).
 4. `aec org apply --dry-run`: nothing changes and the review stays staged. `aec org apply --yes`: the new version is enrolled and the pending is cleared.
 5. Push another change, `aec update`, then `aec org apply --decline <first 7 of commit>`: the pending is cleared and the old version kept.
 
+### `aec org check`
+1. Right after enroll (before apply), `aec org check` prints `aec-org-check: FAIL ... run aec org apply` and exits 14. After `aec org apply --yes` it prints `aec-org-check: PASS org=my-org ...` and exits 0.
+2. Re-enroll a changed config with `--replace`: the check fails again until the next apply.
+3. `aec org check --repo <path>` fails for an untracked repo and passes for a tracked one, including a linked worktree of it.
+4. A corrupt `~/.aec/orgs/my-org.state.json` or malformed org YAML gives one `FAIL` line, not a traceback. The check changes no file.
+
 ### Trust change
 1. Change `trust.mode` upstream to a signed mode and push. `aec update` reports `trust_change` and exits 14.
 2. `aec org apply --decline 0000000` and `aec org trust-rotate my-org` both refuse (exit 10).
@@ -167,7 +173,7 @@ Use a second scratch repo holding `.agent-rules/team/example-rule.md` (`name: ex
 ## Authority policy (`aec authority`)
 
 1. `aec authority compile examples/authority/authority.example.yaml --out /tmp/authority.json`; exit 0, prints the path.
-2. `aec authority check merge.main.prod --actor traffic_cop --policy /tmp/authority.json --gate adversarial_review=pass --gate review_gate_green=pass --gate ci_green=pass --gate head_matches=pass`; prints `agent`, the matched key `merge.main.*` and its source; exit 0.
+2. `aec authority check merge.main.prod --actor project_manager --policy /tmp/authority.json --gate adversarial_review=pass --gate review_gate_green=pass --gate ci_green=pass --gate head_matches=pass`; prints `agent`, the matched key `merge.main.*` and its source; exit 0. The legacy actor name traffic_cop also passes.
 3. Same with `--actor author`; prints `human` and "actor 'author' is not listed"; exit 1.
 4. Same as 2 with `--gate ci_green=fail`, then with the `ci_green` gate left out; each prints `human` naming `ci_green`; exit 1.
 5. From an empty directory with `AEC_AUTHORITY_FILE` unset and no `~/.config/aec/authority.json`: step 2 without `--policy` prints the missing-file reason on stderr and `human`; exit 1. Set `AEC_AUTHORITY_FILE` to a missing path while `~/.config/aec/authority.json` exists: still `human` (no fallthrough).

@@ -4,6 +4,7 @@ import sys
 from typing import List, Optional
 
 import typer
+from typer.core import TyperGroup
 
 from . import __version__
 from .lib import Console
@@ -40,7 +41,30 @@ def _apply_prompt_globals(answers_path, non_interactive: bool, defaults: bool) -
     )
 
 
+class _AecGroup(TyperGroup):
+    """Keeps the arguments left after the root options: click clears ``ctx.args``
+    before the root callback runs, and the callback needs to see ``org check``."""
+
+    def parse_args(self, ctx, args):
+        ctx.meta["aec.raw_args"] = list(args)  # the group splits off the subcommand name afterwards
+        return super().parse_args(ctx, args)
+
+
+def _is_org_check(ctx: typer.Context) -> bool:
+    words: list[str] = []
+    skip = False
+    for arg in ctx.meta.get("aec.raw_args") or []:
+        if skip:
+            skip = False
+        elif arg == "--answers":
+            skip = True  # its value is a path, not a command word
+        elif not arg.startswith("-"):
+            words.append(arg)
+    return words[:2] == ["org", "check"]
+
+
 app = typer.Typer(
+    cls=_AecGroup,
     name="aec",
     help="agents-environment-config CLI - Manage AI agent configurations",
     add_completion=False,
@@ -122,7 +146,8 @@ def _cli_callback(
     if debug:
         from .lib.debug import enable_debug
         enable_debug()
-    if ctx.invoked_subcommand == "authority":
+    if ctx.invoked_subcommand == "authority" or _is_org_check(ctx):
+        # `aec org check` is read-only: no migrations, org gate output or update check before it.
         # Guards call `aec authority check` and parse its stdout: it must never prompt,
         # print org warnings, or register the exit-time update check (a network call).
         return
@@ -192,9 +217,18 @@ def install_cmd(
         from .lib.org_config import OrgPaths
         from .lib.org_config.apply import apply_org_policy
 
-        perform_enroll(org_config, allow_unsigned=allow_unsigned, yes=yes)
+        from .commands.org import OrgBusyError, org_operation
+
+        org_paths = OrgPaths.default()
         confirm = (lambda _policy: True) if yes else None
-        exit_for_outcome(apply_org_policy(OrgPaths.default(), confirm=confirm))
+        try:
+            with org_operation(org_paths):  # enroll and apply under one lock
+                perform_enroll(org_config, allow_unsigned=allow_unsigned, yes=yes)
+                outcome = apply_org_policy(org_paths, confirm=confirm)
+        except OrgBusyError as exc:
+            Console.error(str(exc))
+            raise typer.Exit(code=1) from exc
+        exit_for_outcome(outcome)
         return
     if not item_type and not name:
         from .commands.install import install
