@@ -46,6 +46,38 @@ Anonymous volumes are pruned, including those of containers the cleanup just rem
 
 From the terminal, the `cleanup` shell function runs the script as a subprocess, so the shell stays open when it finishes.
 
+### Stopping idle containers
+
+`scripts/stop-idle-containers.py` stops local Docker containers nobody has used for `STOP_IDLE_HOURS` (default 2, at least 1). "Used" means an established TCP connection to one of the container's published host ports, from any client: a dev server's database pool, a test run, Studio open in a browser, a client on the LAN. CPU and network counters are not used, because a Supabase stack's services poll each other all day.
+
+The check is sample-based: each run looks at the connections open at that moment (`lsof`) and resets a group's clock when it sees one. Use that starts and ends entirely between two runs is not seen, so run it every 10 minutes. Dev servers and test runs hold their connections open, so a 10-minute sample catches real sessions.
+
+Containers are judged and stopped as groups:
+
+| Group | Stopped with | Brought back with |
+|-------|--------------|-------------------|
+| Supabase CLI stack (`com.supabase.cli.project` label) | `supabase stop --project-id <id>` (keeps the data volumes) | `supabase start` in the project |
+| Compose project (`com.docker.compose.project` label) | `docker compose -p <project> stop` (Compose finds the containers by label; no compose file needed) | `docker compose up -d` in the project |
+| Any other container | `docker stop <name>` | the original `docker run` |
+
+Use the "brought back with" commands rather than `docker start`: `cleanup-hung-processes.sh` prunes stopped containers, so a stopped container may be gone by the next morning. Named volumes survive the prune.
+
+It never touches:
+
+- groups with no published TCP ports (no way to tell they are idle);
+- groups that publish a UDP port (`lsof` cannot show UDP use);
+- groups with an `--rm` container (stopping deletes it);
+- Compose projects and plain containers that mount an anonymous volume (the prune of stopped containers would take the volume's data with it). Supabase stacks use named volumes for their data and are still stopped;
+- anything when the Docker CLI points at a non-local endpoint. Every call is pinned to the local unix socket it resolved.
+
+Right before each stop the group is inspected and its connections sampled again: a group that was restarted or came into use during the run is kept, with a fresh clock. A client that connects in the seconds between that check and the stop is not seen. Idle time is keyed by the group, its container ids and their start times (`StartedAt`): a project that is recreated, restarted, or gains or loses a container starts a fresh clock. A run holds a lock beside the state file, and a run that starts while another is going does nothing and exits 0 (a long stop can outlast the 10-minute interval). The lock uses `fcntl`, so the script runs on macOS and Linux.
+
+Known limit: use that never opens a connection to a published TCP port, such as `docker exec` into a container or work running entirely inside it, looks idle. Keep such a container off the idle check by giving it no published ports, or stop the job while you work that way.
+
+Idle time is tracked across runs in `STOP_IDLE_STATE` (default `~/.local/state/aec/stop-idle-containers.json`), keyed by the group, its container ids and their start times: a group seen for the first time, or recreated under the same name, starts its clock then.
+
+It only reports what it would stop unless `STOP_IDLE_CONTAINERS=1` is set. Schedule it every 10 minutes (launchd `StartInterval 600` or cron `*/10`) with a `PATH` that includes `docker`, `lsof` and, for Supabase stacks, `supabase`; without the Supabase CLI those stacks are skipped. Exit code 0 means fine (including Docker not running); 1 means a stop failed, `STOP_IDLE_HOURS` is invalid, the Docker endpoint could not be resolved, Docker is up but did not answer `docker ps`, the container list, connections or state file could not be read (nothing is stopped), or a group could not be re-checked before its stop (that group is kept; groups stopped earlier in the run stay stopped). 130 means the run was interrupted; the clocks it had already updated are saved.
+
 ### Disk reclaim
 
 Beyond processes and Docker, the macOS/Linux script frees disk that builds up silently:
