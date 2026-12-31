@@ -1,30 +1,39 @@
 #!/usr/bin/env python3
-"""Stop local Docker containers nobody has used for a while (run it hourly from launchd or cron).
+"""Stop local Docker containers nobody has used for a while (run it every 10 minutes from launchd or cron).
 
-"Used" means a process on this machine holds an ESTABLISHED TCP connection to one of the
-container's published host ports: a dev server's DB pool, a test run, Studio in a browser.
-CPU and network counters are no signal here, because a Supabase stack's services poll each
-other all day.
+"Used" means some TCP connection to one of the container's published host ports is ESTABLISHED
+when the script samples (`lsof`): a dev server's DB pool, a test run, Studio in a browser, a client
+on the LAN. CPU and network counters are no signal here, because a Supabase stack's services poll
+each other all day.
+
+The idle test is sample-based: a group's clock resets at each run that sees a connection, so use
+that starts and ends entirely between two runs is never seen. Run it often (every 10 minutes);
+dev servers and test runs hold connections open, so a 10-minute sample catches real sessions.
 
 Containers are judged and stopped as groups:
 - a Supabase CLI stack (label com.supabase.cli.project) -> `supabase stop --project-id <id>`,
   which keeps the data volumes, so `supabase start` brings it back;
-- a Compose project (label com.docker.compose.project) -> `docker compose -p <project> stop`;
-- any other container -> `docker stop <name>` (`docker start <name>` brings it back).
+- a Compose project (label com.docker.compose.project) -> `docker compose -p <project> stop`
+  (Compose finds the containers by label, so no compose file or project dir is needed);
+- any other container -> `docker stop <name>`.
 
-A group is stopped once none of its published ports has had a connection for STOP_IDLE_HOURS
-(default 2), measured across runs in a small state file. Never touched: groups with no published
-ports (no signal), groups with an --rm container (stopping deletes it), and anything when the
-Docker CLI points at a non-local endpoint (unix socket only, pinned for every call).
+A group is stopped once no sample has seen a connection for STOP_IDLE_HOURS (default 2, at least 1),
+measured across runs in a small state file. Never touched: groups with no published TCP ports (no
+signal), with a published UDP port (lsof cannot show UDP use), with an --rm container (stopping
+deletes it), Compose or plain containers that mount an anonymous volume (a docker prune of stopped
+containers would take the volume's data with it), and anything when the Docker CLI points at a
+non-local endpoint (unix socket only, pinned for every call).
 
 It only reports what it would stop unless STOP_IDLE_CONTAINERS=1. Env: STOP_IDLE_HOURS,
 STOP_IDLE_STATE (state file, default ~/.local/state/aec/stop-idle-containers.json).
-Exit 0 ok (including Docker not running), 1 a stop or a required command failed.
+Exit 0 ok (including Docker not running), 1 a stop failed or the inputs could not be read (then
+nothing is stopped).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -35,28 +44,43 @@ from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
 ENABLED = os.environ.get("STOP_IDLE_CONTAINERS") == "1"
-IDLE_S = float(os.environ.get("STOP_IDLE_HOURS", "2")) * 3600
 STATE = Path(os.environ.get("STOP_IDLE_STATE",
                             str(Path.home() / ".local/state/aec/stop-idle-containers.json")))
-LOOPBACK = {"127.0.0.1", "localhost", "::1", "[::1]"}
+ANON_VOLUME = re.compile(r"[0-9a-f]{64}")
 
 
 # ---------- pure (covered by tests/test_stop_idle_containers.py) ----------
 
+def parse_hours(raw: str) -> float:
+    hours = float(raw)  # ValueError on junk
+    if not math.isfinite(hours) or hours < 1:
+        raise ValueError(f"STOP_IDLE_HOURS must be a number >= 1, got {raw!r}")
+    return hours
+
+
 def active_ports(lsof_text: str) -> Set[int]:
-    """`lsof -nP -iTCP -sTCP:ESTABLISHED` -> loopback ports some local process is connected to."""
+    """`lsof -nP -iTCP -sTCP:ESTABLISHED` -> every port on either end of an established connection.
+
+    Any client address counts (loopback, LAN, IPv4-mapped IPv6). Ports of unrelated connections
+    end up in the set too; that can only keep a container running, never stop one.
+    """
     out = set()
-    for m in re.finditer(r"->(\[[^\]]+\]|[^:\s]+):(\d+) \(ESTABLISHED\)", lsof_text):
-        if m.group(1) in LOOPBACK:
-            out.add(int(m.group(2)))
+    for m in re.finditer(r":(\d+)->\S*:(\d+) \(ESTABLISHED\)", lsof_text):
+        out.update((int(m.group(1)), int(m.group(2))))
     return out
 
 
-def group_containers(inspect: List[dict]) -> Dict[str, dict]:
-    """`docker inspect <running ids>` -> {group key: {kind, target, names, ports, auto_remove}}."""
+def group_containers(inspect: list) -> Dict[str, dict]:
+    """`docker inspect <running ids>` -> {group key: {kind, target, names, ports, udp, auto_remove, anon}}.
+
+    Raises ValueError when the JSON does not have docker inspect's shape.
+    """
+    if not isinstance(inspect, list) or not all(isinstance(c, dict) and isinstance(c.get("Name"), str)
+                                                for c in inspect):
+        raise ValueError("docker inspect did not return a list of containers")
     groups: Dict[str, dict] = {}
     for c in inspect:
-        labels = c.get("Config", {}).get("Labels") or {}
+        labels = (c.get("Config") or {}).get("Labels") or {}
         name = c["Name"].lstrip("/")
         if labels.get("com.supabase.cli.project"):
             kind, target = "supabase", labels["com.supabase.cli.project"]
@@ -64,31 +88,58 @@ def group_containers(inspect: List[dict]) -> Dict[str, dict]:
             kind, target = "compose", labels["com.docker.compose.project"]
         else:
             kind, target = "container", name
-        g = groups.setdefault(f"{kind}:{target}", {"kind": kind, "target": target, "names": [],
-                                                   "ports": set(), "auto_remove": False})
+        g = groups.setdefault(f"{kind}:{target}", {"kind": kind, "target": target, "names": [], "ports": set(),
+                                                   "udp": False, "auto_remove": False, "anon": False})
         g["names"].append(name)
-        g["auto_remove"] |= bool(c.get("HostConfig", {}).get("AutoRemove"))
-        for bindings in (c.get("NetworkSettings", {}).get("Ports") or {}).values():
-            for b in bindings or []:
-                if b.get("HostPort", "").isdigit():
-                    g["ports"].add(int(b["HostPort"]))
+        g["auto_remove"] |= bool((c.get("HostConfig") or {}).get("AutoRemove"))
+        g["anon"] |= any(m.get("Type") == "volume" and bool(ANON_VOLUME.fullmatch(str(m.get("Name", ""))))
+                         for m in c.get("Mounts") or [])
+        for spec, bindings in ((c.get("NetworkSettings") or {}).get("Ports") or {}).items():
+            published = [b for b in bindings or [] if str(b.get("HostPort", "")).isdigit()]
+            if spec.endswith("/udp") and published:
+                g["udp"] = True
+            elif spec.endswith("/tcp"):
+                g["ports"].update(int(b["HostPort"]) for b in published)
     return groups
 
 
-def decide(groups: Dict[str, dict], active: Set[int], state: Dict[str, float],
-           now: float) -> Tuple[List[str], Dict[str, float], List[str]]:
+def load_state(text: str) -> Tuple[Dict[str, float], List[str]]:
+    """State file -> ({group key: last time seen in use}, notes about entries dropped)."""
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError:
+        return {}, ["corrupt state file, starting over"]
+    if not isinstance(raw, dict):
+        return {}, ["state file is not an object, starting over"]
+    state, notes = {}, []
+    for k, v in raw.items():
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+            state[k] = float(v)
+        else:
+            notes.append(f"dropping bad state entry {k!r}: {v!r}")  # the group's clock restarts now
+    return state, notes
+
+
+def decide(groups: Dict[str, dict], active: Set[int], state: Dict[str, float], now: float,
+           idle_s: float) -> Tuple[List[str], Dict[str, float], List[str]]:
     """-> (keys to stop, new state {key: last time in use}, skip notes). Unknown groups start now."""
     stop, notes, new_state = [], [], {}
     for key, g in sorted(groups.items()):
         if g["auto_remove"]:
             notes.append(f"skip {key}: has an --rm container (stopping would delete it)")
             continue
+        if g["udp"]:
+            notes.append(f"skip {key}: publishes a UDP port, whose use this check cannot see")
+            continue
+        if g["anon"] and g["kind"] != "supabase":
+            notes.append(f"skip {key}: mounts an anonymous volume (a prune of stopped containers would lose it)")
+            continue
         if not g["ports"]:
-            notes.append(f"skip {key}: no published ports, so no way to tell it is idle")
+            notes.append(f"skip {key}: no published TCP ports, so no way to tell it is idle")
             continue
         last = now if g["ports"] & active else state.get(key, now)
         new_state[key] = last
-        if now - last >= IDLE_S:
+        if now - last >= idle_s:
             stop.append(key)
     return stop, new_state, notes
 
@@ -133,8 +184,27 @@ def local_endpoint() -> Optional[str]:
     return host if host.startswith("unix://") else None
 
 
+def read_lsof() -> str:
+    """Established TCP connections; raises RuntimeError when lsof gave no usable answer."""
+    try:
+        return run(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED"], timeout=60)
+    except subprocess.CalledProcessError as e:
+        # lsof exits 1 both when some descriptors are unreadable (output still valid) and when it
+        # failed outright; only output that is there can tell the two apart
+        if (e.stdout or "").strip():
+            return e.stdout
+        raise RuntimeError(f"lsof returned nothing: {why(e)}") from e
+    except (subprocess.SubprocessError, OSError) as e:
+        raise RuntimeError(f"lsof failed: {why(e)}") from e
+
+
 def main() -> int:
     now = time.time()
+    try:
+        idle_s = parse_hours(os.environ.get("STOP_IDLE_HOURS", "2")) * 3600
+    except ValueError as e:
+        print(f"stop-idle-containers: {e}", file=sys.stderr)
+        return 1
     if not shutil.which("docker"):
         print("stop-idle-containers: docker not installed, nothing to do")
         return 0
@@ -153,18 +223,17 @@ def main() -> int:
     except (subprocess.SubprocessError, OSError) as e:
         print(f"stop-idle-containers: Docker not running ({why(e)}), nothing to do")
         return 0
-    groups = group_containers(json.loads(run(["docker", "inspect", *ids], env, 60))) if ids else {}
     try:
-        lsof = run(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED"], timeout=60)
-    except subprocess.CalledProcessError as e:
-        lsof = e.stdout or ""  # lsof exits 1 when some descriptors are unreadable; its output is still valid
-    try:
-        state = json.loads(STATE.read_text()) if STATE.exists() else {}
-    except json.JSONDecodeError:
-        print(f"stop-idle-containers: corrupt state file {STATE}, starting over", file=sys.stderr)
-        state = {}
-    stop, new_state, notes = decide(groups, active_ports(lsof), state, now)
-    for n in notes:
+        groups = group_containers(json.loads(run(["docker", "inspect", *ids], env, 60))) if ids else {}
+        active = read_lsof()
+    except (subprocess.SubprocessError, OSError, ValueError, RuntimeError) as e:
+        # json.JSONDecodeError is a ValueError
+        print(f"stop-idle-containers: cannot read containers or connections, stopping nothing: {why(e)}",
+              file=sys.stderr)
+        return 1
+    state, notes = load_state(STATE.read_text(errors="replace")) if STATE.exists() else ({}, [])
+    stop, new_state, skips = decide(groups, active_ports(active), state, now, idle_s)
+    for n in notes + skips:
         print(n)
 
     ok = True
@@ -187,8 +256,10 @@ def main() -> int:
             ok = False
 
     STATE.parent.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps(new_state, indent=1, sort_keys=True))
-    print(f"stop-idle-containers: {len(groups)} groups, {len(stop)} idle {IDLE_S / 3600:g}h+, "
+    tmp = STATE.with_name(STATE.name + ".tmp")
+    tmp.write_text(json.dumps(new_state, indent=1, sort_keys=True))
+    os.replace(tmp, STATE)
+    print(f"stop-idle-containers: {len(groups)} groups, {len(stop)} idle {idle_s / 3600:g}h+, "
           f"{'stopping enabled' if ENABLED else 'report only'}")
     return 0 if ok else 1
 

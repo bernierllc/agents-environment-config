@@ -48,19 +48,31 @@ From the terminal, the `cleanup` shell function runs the script as a subprocess,
 
 ### Stopping idle containers
 
-`scripts/stop-idle-containers.py` stops local Docker containers nobody has used for `STOP_IDLE_HOURS` (default 2). "Used" means a process on this machine holds an established TCP connection to one of the container's published host ports: a dev server's database pool, a test run, Studio open in a browser. CPU and network counters are not used, because a Supabase stack's services poll each other all day.
+`scripts/stop-idle-containers.py` stops local Docker containers nobody has used for `STOP_IDLE_HOURS` (default 2, at least 1). "Used" means an established TCP connection to one of the container's published host ports, from any client: a dev server's database pool, a test run, Studio open in a browser, a client on the LAN. CPU and network counters are not used, because a Supabase stack's services poll each other all day.
 
-Containers are judged and stopped as groups, and each comes back with one command:
+The check is sample-based: each run looks at the connections open at that moment (`lsof`) and resets a group's clock when it sees one. Use that starts and ends entirely between two runs is not seen, so run it every 10 minutes. Dev servers and test runs hold their connections open, so a 10-minute sample catches real sessions.
+
+Containers are judged and stopped as groups:
 
 | Group | Stopped with | Brought back with |
 |-------|--------------|-------------------|
 | Supabase CLI stack (`com.supabase.cli.project` label) | `supabase stop --project-id <id>` (keeps the data volumes) | `supabase start` in the project |
-| Compose project (`com.docker.compose.project` label) | `docker compose -p <project> stop` | `docker compose -p <project> start` |
-| Any other container | `docker stop <name>` | `docker start <name>` |
+| Compose project (`com.docker.compose.project` label) | `docker compose -p <project> stop` (Compose finds the containers by label; no compose file needed) | `docker compose up -d` in the project |
+| Any other container | `docker stop <name>` | the original `docker run` |
 
-It never touches groups with no published ports (no way to tell they are idle), groups with an `--rm` container (stopping deletes it), or anything when the Docker CLI points at a non-local endpoint; every call is pinned to the local unix socket it resolved. Idle time is tracked across runs in `STOP_IDLE_STATE` (default `~/.local/state/aec/stop-idle-containers.json`); a group seen for the first time starts its clock then.
+Use the "brought back with" commands rather than `docker start`: `cleanup-hung-processes.sh` prunes stopped containers, so a stopped container may be gone by the next morning. Named volumes survive the prune.
 
-It only reports what it would stop unless `STOP_IDLE_CONTAINERS=1` is set. Run it hourly (launchd `StartInterval 3600` or cron) with a `PATH` that includes `docker`, `lsof` and, for Supabase stacks, `supabase`; without the Supabase CLI those stacks are skipped. Exit code 0 means fine (including Docker not running), 1 means a stop failed.
+It never touches:
+
+- groups with no published TCP ports (no way to tell they are idle);
+- groups that publish a UDP port (`lsof` cannot show UDP use);
+- groups with an `--rm` container (stopping deletes it);
+- Compose projects and plain containers that mount an anonymous volume (the prune of stopped containers would take the volume's data with it). Supabase stacks use named volumes for their data and are still stopped;
+- anything when the Docker CLI points at a non-local endpoint. Every call is pinned to the local unix socket it resolved.
+
+Idle time is tracked across runs in `STOP_IDLE_STATE` (default `~/.local/state/aec/stop-idle-containers.json`); a group seen for the first time starts its clock then.
+
+It only reports what it would stop unless `STOP_IDLE_CONTAINERS=1` is set. Schedule it every 10 minutes (launchd `StartInterval 600` or cron `*/10`) with a `PATH` that includes `docker`, `lsof` and, for Supabase stacks, `supabase`; without the Supabase CLI those stacks are skipped. Exit code 0 means fine (including Docker not running); 1 means a stop failed, `STOP_IDLE_HOURS` is invalid, or the container list or connections could not be read, in which case nothing is stopped.
 
 ### Disk reclaim
 

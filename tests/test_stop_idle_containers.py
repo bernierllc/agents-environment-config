@@ -15,67 +15,98 @@ sic = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sic)
 
 H = 3600.0
+ANON = "a" * 64
 
 LSOF = """COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
 node     1611 me     23u  IPv4 0x1      0t0  TCP 127.0.0.1:61234->127.0.0.1:54322 (ESTABLISHED)
-node     1611 me     24u  IPv6 0x2      0t0  TCP [::1]:61235->[::1]:6379 (ESTABLISHED)
-com.docke 900 me     30u  IPv4 0x3      0t0  TCP 127.0.0.1:54322->127.0.0.1:61234 (ESTABLISHED)
-curl     2000 me     5u   IPv4 0x4      0t0  TCP 192.168.1.5:50000->140.82.112.3:443 (ESTABLISHED)
+limactl   900 me     30u  IPv4 0x3      0t0  TCP 192.168.1.9:7000->192.168.1.5:50000 (ESTABLISHED)
+limactl   900 me     31u  IPv6 0x4      0t0  TCP [::ffff:127.0.0.1]:51000->[::ffff:127.0.0.1]:54321 (ESTABLISHED)
+node     1611 me     24u  IPv4 0x5      0t0  TCP 127.0.0.1:3000 (LISTEN)
 """
 
 
-def container(name, labels=None, ports=(), auto_remove=False):
+def container(name, labels=None, ports=(), udp=(), auto_remove=False, mounts=()):
+    port_map = {f"{p}/tcp": [{"HostIp": "0.0.0.0", "HostPort": str(p)}] for p in ports}
+    port_map.update({f"{p}/udp": [{"HostIp": "0.0.0.0", "HostPort": str(p)}] for p in udp})
+    port_map["9999/tcp"] = None  # exposed, not published
     return {
         "Name": "/" + name,
         "Config": {"Labels": labels},
         "HostConfig": {"AutoRemove": auto_remove},
-        "NetworkSettings": {"Ports": {f"{p}/tcp": [{"HostIp": "0.0.0.0", "HostPort": str(p)}] for p in ports}
-                            | {"9999/tcp": None}},
+        "Mounts": [{"Type": "volume", "Name": m} for m in mounts],
+        "NetworkSettings": {"Ports": port_map},
     }
 
 
 INSPECT = [
-    container("supabase_db_shop", {"com.supabase.cli.project": "shop"}, [54322]),
-    container("supabase_kong_shop", {"com.supabase.cli.project": "shop"}, [54321]),
+    container("supabase_db_shop", {"com.supabase.cli.project": "shop"}, [54322], mounts=["supabase_db_shop"]),
+    container("supabase_kong_shop", {"com.supabase.cli.project": "shop"}, [54321], mounts=[ANON]),
     container("app-db-1", {"com.docker.compose.project": "app"}, [5433]),
     container("app-worker-1", {"com.docker.compose.project": "app"}),
-    container("loose-db", None, [5544]),
+    container("loose-db", None, [5544], mounts=["loose_data"]),
+    container("lan-db", None, [7000]),
     container("vitest-boot", None, [5600], auto_remove=True),
+    container("dns", None, [5353], udp=[5353]),
+    container("scratch-pg", None, [5700], mounts=[ANON]),
     container("sidecar", {}),
 ]
 
 
-def test_active_ports_keeps_loopback_remote_ports_only():
-    # the server side (54322->61234) names an ephemeral client port; remote 443 is not loopback
-    assert sic.active_ports(LSOF) == {54322, 6379, 61234}
+def test_active_ports_counts_every_established_connection():
+    # loopback, LAN and IPv4-mapped IPv6 clients all count; LISTEN lines do not
+    assert sic.active_ports(LSOF) == {61234, 54322, 7000, 50000, 51000, 54321}
 
 
 def test_group_containers():
     g = sic.group_containers(INSPECT)
-    assert set(g) == {"supabase:shop", "compose:app", "container:loose-db",
-                      "container:vitest-boot", "container:sidecar"}
+    assert set(g) == {"supabase:shop", "compose:app", "container:loose-db", "container:lan-db",
+                      "container:vitest-boot", "container:dns", "container:scratch-pg", "container:sidecar"}
     assert g["supabase:shop"]["ports"] == {54321, 54322}
     assert g["compose:app"]["names"] == ["app-db-1", "app-worker-1"]
     assert g["container:vitest-boot"]["auto_remove"] is True
+    assert g["container:dns"]["udp"] is True and g["container:dns"]["ports"] == {5353}
+    assert g["container:scratch-pg"]["anon"] is True and g["container:loose-db"]["anon"] is False
     assert g["container:sidecar"]["ports"] == set()
 
 
-def test_decide(monkeypatch):
-    monkeypatch.setattr(sic, "IDLE_S", 2 * H)
+@pytest.mark.parametrize("bad", [{}, "x", [1], [{"Name": 7}]])
+def test_group_containers_rejects_a_non_inspect_shape(bad):
+    with pytest.raises(ValueError):
+        sic.group_containers(bad)
+
+
+def test_decide():
     now = 100 * H
     groups = sic.group_containers(INSPECT)
-    state = {"supabase:shop": now - 5 * H, "compose:app": now - 3 * H}
-    stop, new_state, notes = sic.decide(groups, {54322}, state, now)
-    assert stop == ["compose:app"]                      # idle 3h; shop is in use right now
-    assert new_state["supabase:shop"] == now            # use resets the clock
-    assert new_state["container:loose-db"] == now       # first sighting starts the clock
-    assert "container:vitest-boot" not in new_state     # --rm: never touched
-    assert "container:sidecar" not in new_state         # no ports: no signal
-    assert any("--rm" in n for n in notes) and any("no published ports" in n for n in notes)
+    state = {k: now - 3 * H for k in groups}
+    stop, new_state, notes = sic.decide(groups, {54322, 7000}, state, now, 2 * H)
+    assert stop == ["compose:app", "container:loose-db"]
+    assert new_state["supabase:shop"] == now           # in use: clock reset (its anon volume is fine)
+    assert new_state["container:lan-db"] == now        # in use by a LAN client
+    for skipped in ["container:vitest-boot", "container:dns", "container:scratch-pg", "container:sidecar"]:
+        assert skipped not in new_state
+    joined = "\n".join(notes)
+    assert "--rm" in joined and "UDP" in joined and "anonymous volume" in joined and "no published TCP" in joined
+    _, fresh, _ = sic.decide(groups, set(), {}, now, 2 * H)
+    assert fresh["compose:app"] == now                 # first sighting starts the clock
+
+
+@pytest.mark.parametrize("raw", ["-1", "0.5", "abc", "nan", "inf"])
+def test_parse_hours_rejects_bad_values(raw):
+    with pytest.raises(ValueError):
+        sic.parse_hours(raw)
+
+
+def test_load_state_drops_bad_entries():
+    state, notes = sic.load_state('{"container:x": true, "container:y": "1", "compose:ok": 5.0}')
+    assert state == {"compose:ok": 5.0} and len(notes) == 2
+    assert sic.load_state("[1, 2]") == ({}, ["state file is not an object, starting over"])
+    assert sic.load_state("{nope")[0] == {}
 
 
 def test_stop_command(monkeypatch):
     groups = sic.group_containers(INSPECT)
+    # compose finds the project's containers by label; no file or project dir needed
     assert sic.stop_command(groups["compose:app"]) == ["docker", "compose", "-p", "app", "stop"]
     assert sic.stop_command(groups["container:loose-db"]) == ["docker", "stop", "loose-db"]
     monkeypatch.setattr(sic.shutil, "which", lambda name: None)
@@ -88,30 +119,32 @@ def test_stop_command(monkeypatch):
 def docker(monkeypatch, tmp_path):
     """Fake machine: every group idle for 3h per the state file; records the commands run."""
     calls = []
-    host = {"value": "unix:///tmp/docker.sock"}
+    fake = {"host": "unix:///tmp/docker.sock", "inspect": json.dumps(INSPECT),
+            "lsof": subprocess.CalledProcessError(1, ["lsof"], output=LSOF)}  # lsof's partial-permission exit
 
     def fake_run(cmd, env=None, timeout=120):
         calls.append((cmd, env))
         if cmd[:2] == ["docker", "context"]:
-            return host["value"] + "\n"
+            return fake["host"] + "\n"
         if cmd[:2] == ["docker", "ps"]:
             return "id1\nid2\n"
-        if cmd[:2] == ["docker", "inspect"]:
-            return json.dumps(INSPECT)
-        if cmd[0] == "lsof":
-            raise subprocess.CalledProcessError(1, cmd, output=LSOF)  # lsof's partial-permission exit
+        key = "inspect" if cmd[:2] == ["docker", "inspect"] else "lsof" if cmd[0] == "lsof" else None
+        if key:
+            if isinstance(fake[key], BaseException):
+                raise fake[key]
+            return fake[key]
         return ""
 
     monkeypatch.setattr(sic, "run", fake_run)
     monkeypatch.setattr(sic.shutil, "which", lambda name: "/usr/local/bin/" + name)
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     monkeypatch.setenv("DOCKER_CONTEXT", "colima")
-    monkeypatch.setattr(sic, "IDLE_S", 2 * H)
+    monkeypatch.setenv("STOP_IDLE_HOURS", "2")
     state = tmp_path / "state.json"
     old = sic.time.time() - 3 * H
-    state.write_text(json.dumps({"compose:app": old, "container:loose-db": old, "supabase:shop": old}))
+    state.write_text(json.dumps({k: old for k in sic.group_containers(INSPECT)}))
     monkeypatch.setattr(sic, "STATE", state)
-    return {"calls": calls, "host": host, "state": state}
+    return {"calls": calls, "fake": fake, "state": state}
 
 
 def stops(calls):
@@ -124,8 +157,7 @@ def test_report_only_by_default(docker, monkeypatch, capsys):
     assert stops(docker["calls"]) == []
     out = capsys.readouterr().out
     assert "would stop compose:app" in out and "would stop container:loose-db" in out
-    assert "supabase:shop" not in out.split("would stop", 1)[1]  # 54322 is in use
-    assert set(json.loads(docker["state"].read_text())) == {"compose:app", "container:loose-db", "supabase:shop"}
+    assert "would stop supabase:shop" not in out and "would stop container:lan-db" not in out
 
 
 def test_enabled_stops_idle_groups_on_the_pinned_socket(docker, monkeypatch):
@@ -135,15 +167,46 @@ def test_enabled_stops_idle_groups_on_the_pinned_socket(docker, monkeypatch):
     for cmd, env in docker["calls"]:
         if cmd[0] == "docker" and cmd[1] != "context":
             assert env["DOCKER_HOST"] == "unix:///tmp/docker.sock" and "DOCKER_CONTEXT" not in env
-    assert set(json.loads(docker["state"].read_text())) == {"supabase:shop"}  # stopped groups dropped
+    assert set(json.loads(docker["state"].read_text())) == {"supabase:shop", "container:lan-db"}
 
 
 def test_remote_endpoint_is_left_alone(docker, monkeypatch):
     monkeypatch.setattr(sic, "ENABLED", True)
-    docker["host"]["value"] = "tcp://build-box:2376"
+    docker["fake"]["host"] = "tcp://build-box:2376"
     assert sic.main() == 0
     assert [c for c, _ in docker["calls"]] == [["docker", "context", "inspect", "--format",
                                                 "{{.Endpoints.docker.Host}}"]]
+
+
+@pytest.mark.parametrize("hours", ["-1", "abc"])
+def test_bad_idle_hours_stop_nothing(docker, monkeypatch, hours):
+    monkeypatch.setattr(sic, "ENABLED", True)
+    monkeypatch.setenv("STOP_IDLE_HOURS", hours)
+    assert sic.main() == 1
+    assert docker["calls"] == []
+
+
+@pytest.mark.parametrize("which,value", [
+    ("inspect", "not json"),
+    ("inspect", '{"Name": "x"}'),
+    ("lsof", FileNotFoundError(2, "No such file or directory")),
+    ("lsof", subprocess.TimeoutExpired(["lsof"], 60)),
+    ("lsof", subprocess.CalledProcessError(1, ["lsof"], output="")),  # exit 1 with nothing: a failure
+])
+def test_unreadable_inputs_stop_nothing(docker, monkeypatch, capsys, which, value):
+    monkeypatch.setattr(sic, "ENABLED", True)
+    docker["fake"][which] = value
+    assert sic.main() == 1
+    assert stops(docker["calls"]) == []
+    assert "stopping nothing" in capsys.readouterr().err
+
+
+def test_bad_state_entries_never_read_as_idle(docker, monkeypatch, capsys):
+    monkeypatch.setattr(sic, "ENABLED", True)
+    docker["state"].write_text('{"compose:app": true, "container:loose-db": null}')
+    assert sic.main() == 0
+    assert stops(docker["calls"]) == []  # clocks restart now instead of reading as idle since 1970
+    assert capsys.readouterr().out.count("dropping bad state entry") == 2
 
 
 def test_failed_stop_exits_1_and_keeps_state(docker, monkeypatch, capsys):
