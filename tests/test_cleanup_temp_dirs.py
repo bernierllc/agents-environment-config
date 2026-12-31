@@ -107,7 +107,7 @@ needs_lsof = pytest.mark.skipif(shutil.which("lsof") is None, reason="temp-dir p
 @needs_lsof
 def test_stale_temp_dirs_are_reported_not_removed_by_default(tmp_path):
     old = _old_dir(tmp_path / "stale")
-    r = _call(f'stale_tmp_days() {{ echo 7; }}\ntmp_dir_recent() {{ return 1; }}\nprune_stale_tmp "{tmp_path}"')
+    r = _call(f'stale_tmp_days() {{ echo 7; }}\ntmp_dir_recent() {{ [ "$2" != 7 ]; }}\nprune_stale_tmp "{tmp_path}"')
     assert old.exists() and "[REPORT] stale temp dir" in r.stdout
 
 
@@ -142,12 +142,13 @@ def test_opt_in_removes_stale_dirs_but_keeps_recent_open_cwd_and_socket_ones(tmp
 
 
 def test_recency_counts_new_files_copied_dirs_and_unreadable_parts(tmp_path):
-    def recent(d: Path) -> bool:
-        return subprocess.run(["bash", "-c", _helper_prelude() + f'\ntmp_dir_recent "{d}" 7'],
+    def recent(d: Path, days: int = 7) -> bool:
+        return subprocess.run(["bash", "-c", _helper_prelude() + f'\ntmp_dir_recent "{d}" {days}'],
                               timeout=60).returncode == 0
     fresh = _old_dir(tmp_path / "fresh")
     (fresh / "new").write_text("y")
     assert recent(fresh)
+    assert not recent(fresh, 0)  # nothing is younger than 0 days: the stale path is reachable
     copied = tmp_path / "copied"
     subprocess.run(["cp", "-Rp", str(_old_dir(tmp_path / "src")), str(copied)], check=True)
     assert recent(copied)  # old mtimes, new ctime
