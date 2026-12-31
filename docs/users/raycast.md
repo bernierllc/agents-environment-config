@@ -46,6 +46,22 @@ Anonymous volumes are pruned, including those of containers the cleanup just rem
 
 From the terminal, the `cleanup` shell function runs the script as a subprocess, so the shell stays open when it finishes.
 
+### Stopping idle containers
+
+`scripts/stop-idle-containers.py` stops local Docker containers nobody has used for `STOP_IDLE_HOURS` (default 2). "Used" means a process on this machine holds an established TCP connection to one of the container's published host ports: a dev server's database pool, a test run, Studio open in a browser. CPU and network counters are not used, because a Supabase stack's services poll each other all day.
+
+Containers are judged and stopped as groups, and each comes back with one command:
+
+| Group | Stopped with | Brought back with |
+|-------|--------------|-------------------|
+| Supabase CLI stack (`com.supabase.cli.project` label) | `supabase stop --project-id <id>` (keeps the data volumes) | `supabase start` in the project |
+| Compose project (`com.docker.compose.project` label) | `docker compose -p <project> stop` | `docker compose -p <project> start` |
+| Any other container | `docker stop <name>` | `docker start <name>` |
+
+It never touches groups with no published ports (no way to tell they are idle), groups with an `--rm` container (stopping deletes it), or anything when the Docker CLI points at a non-local endpoint; every call is pinned to the local unix socket it resolved. Idle time is tracked across runs in `STOP_IDLE_STATE` (default `~/.local/state/aec/stop-idle-containers.json`); a group seen for the first time starts its clock then.
+
+It only reports what it would stop unless `STOP_IDLE_CONTAINERS=1` is set. Run it hourly (launchd `StartInterval 3600` or cron) with a `PATH` that includes `docker`, `lsof` and, for Supabase stacks, `supabase`; without the Supabase CLI those stacks are skipped. Exit code 0 means fine (including Docker not running), 1 means a stop failed.
+
 ### Disk reclaim
 
 Beyond processes and Docker, the macOS/Linux script frees disk that builds up silently:
