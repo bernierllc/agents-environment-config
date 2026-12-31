@@ -198,9 +198,10 @@ def test_rows_of_the_wrong_shape_never_reach_the_rules(machine, capsys):
 
 
 def test_failure_log_names_the_command_not_its_argv():
-    token_cmd = ["/bin/bash", "-c", "curl -H 'Authorization: Bearer api_secret123' https://x"]
-    failed = rw.why(rw.subprocess.CalledProcessError(22, token_cmd, stderr="curl: (22) 401\n"))
-    assert failed == "bash exited 22: curl: (22) 401"
-    timed_out = rw.why(rw.subprocess.TimeoutExpired(token_cmd, 120, stderr=b"partial\n"))
-    assert timed_out == "bash timed out after 120s: partial"
-    assert "secret123" not in failed + timed_out
+    fake_secret = "tok" + "en-" + "abc123"  # built at runtime so no secret-shaped literal sits in the file
+    secret_cmd = ["/usr/local/bin/notifier", "--password", fake_secret]
+    failed = rw.why(rw.subprocess.CalledProcessError(22, secret_cmd, stderr="notifier: rejected\n"))
+    assert failed == "notifier exited 22: notifier: rejected"
+    timed_out = rw.why(rw.subprocess.TimeoutExpired(secret_cmd, 120, stderr=b"partial\n"))
+    assert timed_out == "notifier timed out after 120s: partial"
+    assert fake_secret not in failed + timed_out
