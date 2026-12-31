@@ -19,14 +19,18 @@
 # Busy = a process whose cwd is inside the tree; the refusal line names it (command and pid). VM daemons
 # (limactl, colima, qemu-system-*, and ssh run against a Lima/Colima instance directory) hold a cwd but run no work, so they are ignored.
 # A second pass deletes local branches that no worktree holds any more on the merged proof (merged PR, tip == merged head,
-# no open PR; never main, master, staging, develop or the default branch).
+# no open PR; never main, master, staging, develop, production or the default branch).
 # The merged proof is also met by a detached or differently named branch whose HEAD is the head of a merged PR (not a
 # promotion PR), once idle for PRUNE_IDLE_HOURS. A branch name the 1000-row merged list misses is asked for by name.
 # A worktree on a branch whose reflog shows no commit of its own (just cut from a merged or pushed tip) is removed for
 # any reason only once it is also PRUNE_IDLE_HOURS old; low disk does not shorten that.
 # Remote pass: origin's backup/<n>-pre-sync* is deleted when PR #<n> is MERGED and its content is proven to be in the
-# PR's base or merged head: its commits are reachable there, its tip tree is a tree of that history, or every path its
-# own commits touched is identical there. A matching patch-id is not proof. Otherwise it is kept and reported.
+# PR's base or merged head: its commits are reachable there, or every file version they ever made is in that history
+# (work later deleted or reverted counts) and either its tip tree is a tree there or every path they touched is
+# identical there. A matching patch-id is not proof. Otherwise it is kept and reported.
+# A worktree on main, master, staging, develop, production or the default branch is never removed. A detached worktree
+# whose HEAD reflog names a commit no ref contains is kept.
+# The open-PR list stops at 1000 and is not completed by branch name: past that, an open PR may go unseen.
 # Submodules of a scanned checkout are scanned like any repo (their worktrees live under the submodule, e.g.
 # .claude/skills/.worktrees); an uninitialised or unlistable submodule is reported, not skipped silently.
 # PRUNE_HOLD_FILE=<file>: one entry per line, either the exact real path of a worktree root (absolute) or the name of a
@@ -272,7 +276,8 @@ merged_head() {
   (cd "$1" && gh pr list --state merged --head "$2" --limit 1000 --json headRefOid -q '.[].headRefOid' 2>/dev/null) \
     | grep -qxF -- "$3"
 }
-long_lived() { case "$1" in main|master|staging|develop) return 0 ;; esac; return 1; }
+# $default_branch is scan_repo's local, the repo's default branch on GitHub
+long_lived() { case "$1" in main|master|staging|develop|production|"${default_branch:-main}") return 0 ;; esac; return 1; }
 # the head of some merged PR under any branch name, promotion PRs excluded (their head is where new work starts from).
 # A list cut off at the 1000-row limit is completed by searching GitHub for the commit.
 merged_under_any_name() { # <repo> <sha>
@@ -281,20 +286,39 @@ merged_under_any_name() { # <repo> <sha>
     rows="$(cd "$1" && gh pr list --state merged --search "$2" --limit 100 --json headRefName,headRefOid \
           -q '.[] | "\(.headRefName) \(.headRefOid)"' 2>/dev/null)" || return 1
   fi
-  awk -v s="$2" '$2==s && $1!="main" && $1!="master" && $1!="staging" && $1!="develop" {f=1} END{exit !f}' <<<"$rows"
+  local name sha
+  while read -r name sha; do
+    [ "$sha" = "$2" ] && ! long_lived "$name" && return 0
+  done <<<"$rows"
+  return 1
 }
 
-# The content of <tip> is in <base> or <head> (either may be empty): every commit is reachable from them, or the tip
-# tree is a tree of their history, or every path the remaining commits touched is identical in one of them. Patch-id
+# A detached worktree's reflog is the only record of commits made there and then left. 1 when it names a commit that
+# neither HEAD nor any ref contains, or when that cannot be read.
+detached_history_held() { # <path>
+  local shas lost
+  shas="$(git -C "$1" log -g --format=%H HEAD -- 2>/dev/null)" || return 1
+  lost="$(git -C "$1" rev-list $shas --not --all HEAD -- 2>/dev/null)" || return 1
+  [ -z "$lost" ]
+}
+
+# The content of <tip> is in <base> or <head> (either may be empty): every commit is reachable from them, or every
+# file version the remaining commits made is in their history AND either the tip tree is a tree of that history or
+# every path those commits touched is identical in one of them. Patch-id
 # equality is deliberately not used: the same patch can sit in a different file state. Any git failure counts as unique.
 backup_contained() { # <repo> <tip> <base> <head>
-  local repo="$1" tip="$2" refs=() r mine tree trees list p paths=()
+  local repo="$1" tip="$2" refs=() r mine have made tree trees list p paths=()
   for r in "$3" "$4"; do
     [ -n "$r" ] && git -C "$repo" cat-file -e "$r^{commit}" 2>/dev/null && refs+=("$r")
   done
   [ "${#refs[@]}" -gt 0 ] || return 1
   mine="$(git -C "$repo" rev-list "$tip" --not "${refs[@]}" 2>/dev/null)" || return 1
   [ -n "$mine" ] || return 0
+  # every file version the backup ever committed must exist in that history: a later delete or revert hides nothing
+  have="$(git -C "$repo" rev-list --objects "${refs[@]}" -- 2>/dev/null)" || return 1
+  made="$(git -C "$repo" diff-tree --stdin -r -m --root --no-renames --no-commit-id <<<"$mine" 2>/dev/null)" || return 1
+  awk 'NR==FNR{have[$1]=1; next} /^:/ && $2!="160000" && $4!~/^0+$/ && !($4 in have){exit 1}' \
+    <(printf '%s\n' "$have") <(printf '%s\n' "$made") || return 1
   tree="$(git -C "$repo" rev-parse "$tip^{tree}" 2>/dev/null)" || return 1
   trees="$(git -C "$repo" log --format=%T "${refs[@]}" -- 2>/dev/null)" || return 1
   grep -qxF -- "$tree" <<<"$trees" && return 0
@@ -697,6 +721,13 @@ scan_repo() { # main checkout of a repo or submodule
     merged="$(pr_heads "$repo" merged)" || can_remove=0
     open="$(pr_heads "$repo" open)" || can_remove=0
   fi
+  # the default branch comes from GitHub, not from the optional local origin/HEAD (absent or stale in many clones);
+  # when it cannot be established nothing is removed from this repo
+  default_branch=""
+  if [ "$can_remove" = 1 ]; then
+    default_branch="$(cd "$repo" && gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null)"
+    [ -n "$default_branch" ] || { echo "skip    branches in $repo: could not determine the default branch"; can_remove=0; }
+  fi
   # "pushed" is proven against what each remote advertises right now (`ls-remote`), never against local
   # refs/remotes/*: those go stale when a remote branch is deleted or force-pushed, and no fetch or
   # prune setting (skipFetchAll, a narrowed refspec) can be trusted to have refreshed them. The proof is
@@ -738,7 +769,7 @@ scan_repo() { # main checkout of a repo or submodule
         # every path below that leaves the worktree in place says why (keepwhy), so no worktree is skipped silently
         keepwhy=""
         if [ "$can_remove" != 1 ]; then
-          keepwhy="no PR state (gh missing or gh pr list failed for this repo)"
+          keepwhy="no PR state (gh missing, or gh could not list PRs or name the default branch)"
         elif ! tree_clean "$path"; then
           keepwhy="uncommitted changes or untracked files (or git status failed)"
         else
@@ -747,9 +778,11 @@ scan_repo() { # main checkout of a repo or submodule
           reason=""
           if [ "$has_open" = 1 ]; then
             keepwhy="an open PR uses the branch name"
+          elif long_lived "$branch"; then
+            keepwhy="long-lived branch"
           elif [ -n "$branch" ] && merged_head "$repo" "$branch" "$head"; then
             reason="merged"
-          elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && ! long_lived "$branch" && merged_under_any_name "$repo" "$head" \
+          elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && merged_under_any_name "$repo" "$head" \
               && ! awk -v s="$head" '$2==s{f=1} END{exit !f}' <<<"$open"; then
             reason="merged PR head, idle ${idle}h"
           elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && grep -qxF -- "$head" <<<"$live_heads"; then
@@ -766,6 +799,9 @@ scan_repo() { # main checkout of a repo or submodule
             if [ "$age" -lt "$FRESH_IDLE_HOURS" ]; then
               keepwhy="no commits of its own and only ${age}h old (threshold ${FRESH_IDLE_HOURS}h)"; reason=""
             fi
+          fi
+          if [ -n "$reason" ] && [ -z "$branch" ] && ! detached_history_held "$path"; then
+            keepwhy="its HEAD reflog holds a commit that no ref contains (or could not be read)"; reason=""
           fi
           if [ -n "$reason" ]; then
             if why="$(env_data_reason "$path" "$repo")"; then
@@ -790,18 +826,12 @@ scan_repo() { # main checkout of a repo or submodule
   # worktree-less pass: a branch whose worktree is already gone is deleted on the same proof as above
   # (merged PR, tip == merged head, no open PR with the name). A branch still checked out anywhere is
   # skipped: the loop above kept it for a reason, and git refuses to delete it anyway.
-  # the default branch comes from GitHub, not from the optional local origin/HEAD (absent or stale in many clones);
-  # when it cannot be established this pass fails closed and deletes nothing
-  default_branch="$(cd "$repo" && gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null)"
-  if [ -z "$default_branch" ]; then
-    echo "skip    branches in $repo: could not determine the default branch"; return 0
-  fi
   checked_out="$(git -C "$repo" worktree list --porcelain | sed -n 's|^branch refs/heads/||p')"
   git -C "$repo" for-each-ref --format='%(refname:short) %(objectname)' refs/heads \
     | while read -r branch tip; do
         grep -qxF -- "$branch" <<<"$checked_out" && continue
         # promotion PRs (staging -> main) are merged PRs whose head is a long-lived branch: never delete those
-        case "$branch" in main|master|staging|develop|"$default_branch") continue ;; esac
+        long_lived "$branch" && continue
         if why="$(held_reason "" "$branch")"; then echo "keep    branch $branch  (held: $why)"; continue; fi
         known=0; merged_head "$repo" "$branch" "$tip" && known=1
         [ "$known" = 1 ] || awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$merged" || continue

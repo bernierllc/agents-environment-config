@@ -9,11 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_prune_branch_pass import GIT_ENV, SCRIPT, git, make_branch, setup_repo
+from tests.test_prune_branch_pass import GIT_ENV, SCRIPT, git, make_branch, run_script, setup_repo
 
 FAKE_GH = """#!/bin/bash
 [ "$1" = repo ] && { printf main; exit 0; }
-[ "$2" = view ] && { cat "$FAKE_GH_DIR/pr$3"; exit; }
+[ "$2" = view ] && { [ ! -f "$FAKE_GH_DIR/on_view" ] || . "$FAKE_GH_DIR/on_view"; cat "$FAKE_GH_DIR/pr$3"; exit; }
 state=""; head=""; search=""
 while [ $# -gt 0 ]; do
   [ "$1" = "--state" ] && state="$2"
@@ -21,6 +21,7 @@ while [ $# -gt 0 ]; do
   [ "$1" = "--search" ] && search="$2"
   shift
 done
+[ -f "$FAKE_GH_DIR/fail_$state" ] && exit 1
 if [ -n "$search" ]; then grep -- " $search$" "$FAKE_GH_DIR/by_search" 2>/dev/null
 elif [ -n "$head" ]; then awk -v b="$head" '$1==b{print $2}' "$FAKE_GH_DIR/by_head" 2>/dev/null
 else cat "$FAKE_GH_DIR/$state" 2>/dev/null; fi
@@ -245,3 +246,73 @@ def test_hold_can_name_a_backup_that_only_a_submodule_origin_has(tmp_path):
     git(repo, "commit", "-q", "-m", "submodule")
     out = run(root, tmp_path, hold="backup/9-pre-sync\n")
     assert "keep    remote branch backup/9-pre-sync  (held" in out, out
+
+
+@pytest.mark.parametrize("after", [None, "b\n"])
+def test_backup_history_with_deleted_or_reverted_work_is_kept(tmp_path, after):
+    root, repo, origin, head = presync_setup(tmp_path)
+    name = "work.py" if after is None else "b.txt"
+    git(repo, "checkout", "-q", "--detach", head)
+    commit(repo, name, "hours of work\n")
+    if after is None:
+        git(repo, "rm", "-q", name)
+        git(repo, "commit", "-q", "-m", "drop")
+    else:
+        commit(repo, name, after)
+    git(repo, "push", "-q", "origin", "HEAD:refs/heads/backup/7-pre-sync-history")
+    git(repo, "checkout", "-q", "main")
+    out = run(root, tmp_path, pr7=f"MERGED {head} main")
+    assert "backup/7-pre-sync-history" in remote_branches(origin), out
+
+
+def test_backup_that_moves_after_the_check_survives_the_delete(tmp_path):
+    root, repo, origin, head = presync_setup(tmp_path)
+    move = f"git -C '{origin}' update-ref refs/heads/backup/7-pre-sync {head}\n"
+    out = run(root, tmp_path, pr7=f"MERGED {head} main", on_view=move)
+    assert "backup/7-pre-sync" in remote_branches(origin), out
+    assert "FAILED  remote branch backup/7-pre-sync " in out and "removed remote" not in out, out
+
+
+def test_refused_backup_delete_is_not_reported_as_removed(tmp_path):
+    root, repo, origin, head = presync_setup(tmp_path)
+    hook = origin / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    out = run(root, tmp_path, pr7=f"MERGED {head} main")
+    assert "FAILED  remote branch backup/7-pre-sync " in out and "removed remote" not in out, out
+
+
+def test_backup_is_kept_when_open_prs_cannot_be_listed(tmp_path):
+    root, repo, origin, head = presync_setup(tmp_path)
+    out = run(root, tmp_path, pr7=f"MERGED {head} main", fail_open="")
+    assert "backup/7-pre-sync" in remote_branches(origin), out
+    assert "gh pr list --state open failed" in out, out
+
+
+def test_unreadable_origin_is_reported(tmp_path):
+    root, repo, origin, head = presync_setup(tmp_path)
+    git(repo, "remote", "set-url", "origin", str(tmp_path / "gone.git"))
+    out = run(root, tmp_path, pr7=f"MERGED {head} main")
+    assert "could not read origin" in out, out
+
+
+@pytest.mark.parametrize("name", ["production", "trunk"])
+def test_long_lived_and_default_branch_worktrees_are_kept(tmp_path, name):
+    root, repo = setup_repo(tmp_path)
+    tip = make_branch(repo, "feat/x")
+    wt = add_worktree(repo, tmp_path, "long", "-b", name, tip)
+    out = run_script(root, tmp_path, f"feat/x {tip}\n{name} {tip}\n", "", default="trunk")
+    assert wt.exists() and "long-lived branch" in out, out
+
+
+def test_detached_worktree_with_a_left_behind_commit_is_kept(tmp_path):
+    root, repo = setup_repo(tmp_path)
+    tip = make_branch(repo, "feat/x")
+    wt = add_worktree(repo, tmp_path, "left", "--detach", tip, idle=False)
+    commit(wt, "extra.txt", "only here\n")
+    git(wt, "checkout", "-q", "--detach", tip)
+    gitdir = Path(git(wt, "rev-parse", "--absolute-git-dir"))
+    for f in (wt, gitdir / "index", gitdir / "HEAD", gitdir / "logs" / "HEAD"):
+        os.utime(f, (1_000_000, 1_000_000))
+    out = run(root, tmp_path, merged=f"feat/x {tip}\n")
+    assert wt.exists() and "no ref contains" in out, out

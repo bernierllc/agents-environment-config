@@ -85,7 +85,7 @@ def fx(tmp_path: Path) -> Fixture:
     bindir = base / "bin"
     bindir.mkdir()
     gh = bindir / "gh"
-    gh.write_text('#!/bin/bash\ncase "$*" in *"--state merged"*) echo "$GH_MERGED";; esac\nexit 0\n')
+    gh.write_text('#!/bin/bash\ncase "$*" in *"--state merged"*) echo "$GH_MERGED";; *"repo view"*) echo main;; esac\nexit 0\n')
     gh.chmod(0o755)
     return Fixture(root, repo, wt, sha, bindir)
 
