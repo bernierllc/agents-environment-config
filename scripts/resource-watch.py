@@ -43,7 +43,9 @@ EVENTS = LOG_DIR / "events.jsonl"
 RESTART_PREFIXES = tuple(p.strip() for p in os.environ.get("RESOURCE_WATCH_RESTART_PREFIXES", "").split(",")
                          if p.strip())
 CEILING_RAW = os.environ.get("RESOURCE_WATCH_RESTART_CEILING_MB", "2048")
-RESTART_CEILING_MB = int(CEILING_RAW) if CEILING_RAW.strip().isdigit() else None  # None: main() exits 1
+_c = CEILING_RAW.strip()
+# isdecimal on ASCII only: "²".isdigit() is True but int() rejects it; 0 would restart every service
+RESTART_CEILING_MB = int(_c) if _c.isascii() and _c.isdecimal() and int(_c) > 0 else None  # None: exit 1
 SWAP_PRESSURE_PCT = 80
 FREE_PRESSURE_PCT = 20
 ESCALATE_AFTER = 3
@@ -313,20 +315,29 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> T
     print(("DRY-RUN would escalate:\n" if DRY_RUN else "Escalating:\n") + body)
     if DRY_RUN:
         return True, True
-    if not ESCALATE_CMD:
-        log = LOG_DIR / "recurring.log"
+    # recurring.log is the durable sent record on both paths, so a crash that loses the escalated:
+    # marker in events.jsonl does not report again
+    if reported_recently(key, time.time()):
+        print(f"{key} already reported within 7 days (recurring.log); recording it without reporting again")
+        return True, True
+    log = LOG_DIR / "recurring.log"
+
+    def record(text: str) -> None:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        if reported_recently(key, time.time()):  # a crash lost the escalated: marker, not the report
-            print(f"{key} already in recurring.log within 7 days; recording it without a second copy")
-            return True, True
         if log.exists() and log.stat().st_size > RECURRING_MAX_BYTES:
             os.replace(log, log.with_name("recurring.log.1"))
         with log.open("a") as f:
-            f.write(f"== {time.strftime('%F %T')} key={key} ts={int(time.time())}\n{body}\n")
+            f.write(f"== {time.strftime('%F %T')} key={key} ts={int(time.time())}\n{text}\n")
+
+    if not ESCALATE_CMD:
+        record(body)
         # the report is in the log, so it is recorded even if the banner pointing at it fails
         return True, notify("resource-watch", f"'{key}' recurred {count}x in 7d; see {log}")
     try:
         run(["/bin/bash", "-c", ESCALATE_CMD], 120, stdin=body, env={**os.environ, "RESOURCE_WATCH_KEY": key})
+        # at-least-once: recorded only after the command succeeds, so a crash in between can send it
+        # twice; a duplicate report beats a lost one
+        record("sent to RESOURCE_WATCH_ESCALATE_CMD\n" + body)
         return True, True
     except (subprocess.SubprocessError, OSError) as e:
         print(f"escalation command failed for {key}: {why(e)}", file=sys.stderr)
@@ -336,7 +347,7 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> T
 
 def main() -> int:
     if RESTART_CEILING_MB is None:
-        print(f"resource-watch: RESOURCE_WATCH_RESTART_CEILING_MB must be a whole number of MB, got {CEILING_RAW!r}",
+        print(f"resource-watch: RESOURCE_WATCH_RESTART_CEILING_MB must be a whole number of MB above 0, got {CEILING_RAW!r}",
               file=sys.stderr)
         return 1
     if DRY_RUN:
@@ -347,8 +358,15 @@ def main() -> int:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            n = (int(skips.read_text()) if skips.exists() and skips.read_text().isdigit() else 0) + 1
-            skips.write_text(str(n))
+            # skippers run without the lock: one read, an atomic write; a stray count is cleared by the next run
+            try:
+                text = skips.read_text()
+            except FileNotFoundError:
+                text = ""
+            n = (int(text) if text.isascii() and text.isdecimal() else 0) + 1
+            tmp = skips.with_name(f".skips.{os.getpid()}")
+            tmp.write_text(str(n))
+            os.replace(tmp, skips)
             if n >= MAX_LOCK_SKIPS:
                 print(f"resource-watch: lock held for {n} runs in a row; the holding run looks wedged",
                       file=sys.stderr)
@@ -364,12 +382,17 @@ def run_once() -> int:
     ok = True
     print(f"== {time.strftime('%F %T')} resource-watch{' (dry run)' if DRY_RUN else ''}")
 
-    top = parse_top(run(["top", "-l", "1", "-o", "mem", "-stats", "pid,mem,command"]))
-    labels = parse_launchctl(run(["launchctl", "list"]))
-    ppids, names = parse_ps(run(["ps", "-axo", "pid=,ppid=,comm="]))
-    swap_used, swap_total = parse_swap(run(["sysctl", "vm.swapusage"]))
-    free_pct = parse_free_pct(run(["memory_pressure"]))
-    df = run(["df", "-Pk", str(Path.home())]).splitlines()[1].split()
+    try:
+        top = parse_top(run(["top", "-l", "1", "-o", "mem", "-stats", "pid,mem,command"]))
+        labels = parse_launchctl(run(["launchctl", "list"]))
+        ppids, names = parse_ps(run(["ps", "-axo", "pid=,ppid=,comm="]))
+        swap_used, swap_total = parse_swap(run(["sysctl", "vm.swapusage"]))
+        free_pct = parse_free_pct(run(["memory_pressure"]))
+        df = run(["df", "-Pk", str(Path.home())]).splitlines()[1].split()
+        int(df[3])
+    except (subprocess.SubprocessError, OSError, ValueError, IndexError) as e:
+        print(f"resource-watch: cannot sample the machine, nothing done: {why(e)}", file=sys.stderr)
+        return 1
     if int(df[2]) + int(df[3]) <= 0:
         print(f"resource-watch: df reported no blocks for {Path.home()}; cannot sample disk", file=sys.stderr)
         return 1
@@ -397,7 +420,8 @@ def run_once() -> int:
             if act(f"restart {label} ({mb:.0f} MB >= {RESTART_CEILING_MB} MB)",
                    ["launchctl", "kickstart", "-k", f"gui/{uid}/{label}"]):
                 event(f"restart:{label}", f"{mb:.0f} MB")
-            else:
+            else:  # recorded too, so a kickstart that keeps failing escalates like one that keeps working
+                event(f"restart-failed:{label}", f"{mb:.0f} MB")
                 ok = False
 
     # 3. memory pressure: report, never kill
@@ -419,8 +443,9 @@ def run_once() -> int:
 
     if not DRY_RUN:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        write_jsonl(SAMPLES, samples)
+        # events first: a crash between the two writes drops one trend sample rather than this run's events
         write_jsonl(EVENTS, history + new_events)
+        write_jsonl(SAMPLES, samples)
     return 0 if ok else 1
 
 

@@ -440,3 +440,107 @@ def test_empty_log_dir_setting_uses_the_default(monkeypatch):
     fresh_spec.loader.exec_module(fresh)  # a bad ceiling no longer crashes at import
     assert fresh.LOG_DIR == Path.home() / "Library/Logs/resource-watch"
     assert fresh.RESTART_CEILING_MB is None
+
+
+def test_escalation_command_is_not_rerun_after_a_crash(machine, monkeypatch, tmp_path):
+    _, logs = machine
+    logs.mkdir()
+    fired = tmp_path / "fired"
+    inner = rw.run
+
+    def real_bash(cmd, timeout=60, stdin=None, env=None):
+        if cmd[0] == "/bin/bash":
+            with fired.open("a") as f:
+                f.write(f"fired key={env['RESOURCE_WATCH_KEY']}\n")
+            return ""
+        return inner(cmd, timeout, stdin, env)
+
+    monkeypatch.setattr(rw, "run", real_bash)
+    monkeypatch.setattr(rw, "ESCALATE_CMD", "file-an-issue")
+    now = rw.time.time()
+    (logs / "events.jsonl").write_text("".join(f'{{"ts": {now - 3600 * i}, "key": "pressure"}}\n' for i in (1, 2)))
+    good_write = rw.write_jsonl
+
+    def crash_on_events(path, rows):
+        if path.name == "events.jsonl":
+            raise KeyboardInterrupt
+        good_write(path, rows)
+
+    monkeypatch.setattr(rw, "write_jsonl", crash_on_events)
+    with pytest.raises(KeyboardInterrupt):
+        rw.main()
+    monkeypatch.setattr(rw, "write_jsonl", good_write)
+    assert rw.main() == 0
+    assert fired.read_text().count("fired key=pressure") == 1
+    keys = [e["key"] for e in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
+    assert keys.count("escalated:pressure") == 1
+
+
+def test_skip_count_survives_a_vanishing_file(machine, monkeypatch):
+    _, logs = machine
+    logs.mkdir()
+    real_read = rw.Path.read_text
+
+    def vanished(self, *a, **k):
+        if self.name == ".skips":
+            raise FileNotFoundError(self)  # the holder unlinked it between our check and read
+        return real_read(self, *a, **k)
+
+    monkeypatch.setattr(rw.Path, "read_text", vanished)
+    with (logs / ".lock").open("w") as held:
+        rw.fcntl.flock(held, rw.fcntl.LOCK_EX | rw.fcntl.LOCK_NB)
+        assert rw.main() == 0
+    monkeypatch.setattr(rw.Path, "read_text", real_read)
+    assert (logs / ".skips").read_text() == "1"
+    assert [p.name for p in logs.iterdir() if p.name.startswith(".skips.")] == []
+
+
+@pytest.mark.parametrize("raw", ["\u00b2", "0", "-5", "12.5"])
+def test_unusable_ceiling_values_are_rejected_at_import(monkeypatch, raw):
+    monkeypatch.setenv("RESOURCE_WATCH_RESTART_CEILING_MB", raw)
+    spec_ = importlib.util.spec_from_file_location("resource_watch_ceiling", SCRIPT)
+    fresh = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(fresh)
+    assert fresh.RESTART_CEILING_MB is None
+
+
+@pytest.mark.parametrize("broken", ["fails", "garbled"])
+def test_sampling_failures_exit_1_without_a_traceback(machine, monkeypatch, capsys, broken):
+    inner = rw.run
+
+    def bad_df(cmd, *a, **k):
+        if cmd[0] == "df":
+            if broken == "fails":
+                raise rw.subprocess.CalledProcessError(1, cmd, stderr="df: no such file\n")
+            return "nonsense\n"
+        return inner(cmd, *a, **k)
+
+    monkeypatch.setattr(rw, "run", bad_df)
+    assert rw.main() == 1
+    assert "cannot sample the machine" in capsys.readouterr().err
+
+
+def test_failed_restarts_are_recorded_so_they_escalate(machine, monkeypatch):
+    calls, logs = machine
+    monkeypatch.setattr(rw, "RESTART_PREFIXES", ("com.example.",))
+    inner = rw.run
+
+    def kickstart_fails(cmd, *a, **k):
+        if cmd[:2] == ["launchctl", "kickstart"]:
+            raise rw.subprocess.CalledProcessError(1, cmd, stderr="denied\n")
+        return inner(cmd, *a, **k)
+
+    monkeypatch.setattr(rw, "run", kickstart_fails)
+    for _ in range(3):
+        assert rw.main() == 1
+    keys = [e["key"] for e in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
+    assert keys.count("restart-failed:com.example.my-mcp") == 3
+    assert keys.count("escalated:restart-failed:com.example.my-mcp") == 1
+
+
+def test_events_are_written_before_samples(machine, monkeypatch):
+    order = []
+    inner = rw.write_jsonl
+    monkeypatch.setattr(rw, "write_jsonl", lambda path, rows: (order.append(path.name), inner(path, rows)))
+    assert rw.main() == 0
+    assert order == ["events.jsonl", "samples.jsonl"]
