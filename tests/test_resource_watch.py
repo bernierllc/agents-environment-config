@@ -205,3 +205,57 @@ def test_failure_log_names_the_command_not_its_argv():
     timed_out = rw.why(rw.subprocess.TimeoutExpired(secret_cmd, 120, stderr=b"partial\n"))
     assert timed_out == "notifier timed out after 120s: partial"
     assert fake_secret not in failed + timed_out
+
+
+def test_rows_that_would_crash_evidence_are_rejected_on_read(machine, capsys):
+    """Huge, inf and NaN timestamps and non-numeric label values never reach gmtime() or max()."""
+    _, logs = machine
+    logs.mkdir()
+    now = rw.time.time()
+    good = f'"swap_used_mb": 1, "swap_total_mb": 2, "mem_free_pct": 3, "disk_free_pct": 4'
+    (logs / "events.jsonl").write_text(
+        '{"ts": 1e18, "key": "restart:com.example.svc"}\n{"ts": NaN, "key": "pressure"}\n'
+        '{"ts": Infinity, "key": "pressure"}\n'
+        + "".join(f'{{"ts": {now - i}, "key": "restart:com.example.svc"}}\n' for i in range(3)))
+    (logs / "samples.jsonl").write_text(
+        f'{{"ts": {now}, "labels": {{"com.example.svc": "9000"}}, {good}}}\n'
+        f'{{"ts": {now}, "labels": {{"com.example.svc": null}}, {good}}}\n'
+        f'{{"ts": {now}, "labels": {{"com.example.svc": 9000}}, {good}}}\n')
+    assert rw.main() == 0
+    err = capsys.readouterr().err
+    assert err.count("skipping malformed row") == 5  # NaN is logged too, not dropped silently
+    assert "peak footprint in 7d of samples: 9000 MB" in (logs / "recurring.log").read_text()
+
+
+def test_undecodable_bytes_do_not_abort_the_run(machine, capsys):
+    _, logs = machine
+    logs.mkdir()
+    (logs / "events.jsonl").write_bytes(b'\xff\xfe garbage\n{"ts": 1, "key": "old"}\n')
+    assert rw.main() == 0
+    assert "skipping corrupt line" in capsys.readouterr().err
+
+
+def test_write_is_atomic(tmp_path, monkeypatch):
+    target = tmp_path / "events.jsonl"
+    target.write_text('{"ts": 1, "key": "kept"}\n')
+
+    def killed(src, dst):
+        raise KeyboardInterrupt  # the process dies between writing the temp file and the rename
+
+    monkeypatch.setattr(rw.os, "replace", killed)
+    with pytest.raises(KeyboardInterrupt):
+        rw.write_jsonl(target, [{"ts": 2, "key": "new"}])
+    assert target.read_text() == '{"ts": 1, "key": "kept"}\n'
+
+
+def test_failed_notification_fails_the_run(machine, monkeypatch):
+    fake, _ = machine
+    inner = rw.run
+
+    def no_osascript(cmd, *a, **k):
+        if cmd[0] == "osascript":
+            raise rw.subprocess.CalledProcessError(1, cmd, stderr="not allowed\n")
+        return inner(cmd, *a, **k)
+
+    monkeypatch.setattr(rw, "run", no_osascript)
+    assert rw.main() == 1  # the pressure notification could not be shown

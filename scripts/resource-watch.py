@@ -25,13 +25,14 @@ Exit 0 ok, 1 an action failed.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 LOG_DIR = Path(os.environ.get("RESOURCE_WATCH_DIR", str(Path.home() / "Library/Logs/resource-watch")))
 SAMPLES = LOG_DIR / "samples.jsonl"
@@ -168,24 +169,35 @@ def why(e: Exception) -> str:
     return f"{what}: {err[-300:]}" if err else what
 
 
-NUM = (int, float)
-EVENT_SHAPE = {"ts": NUM, "key": str}
-SAMPLE_SHAPE = {"ts": NUM, "labels": dict, "swap_used_mb": NUM, "swap_total_mb": NUM,
-                "mem_free_pct": NUM, "disk_free_pct": NUM}
+def is_num(v) -> bool:
+    """A finite number; bool is not one here even though Python says it is."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
-def has_shape(row, shape: Dict[str, object]) -> bool:
-    """Every field present with its type; bool is not a number here even though Python says it is."""
-    return isinstance(row, dict) and all(
-        isinstance(row.get(k), t) and not isinstance(row.get(k), bool) for k, t in shape.items())
+def is_ts(v) -> bool:
+    return is_num(v) and 0 <= v < 4102444800  # before 2100, so time.gmtime() can format it
 
 
-def read_jsonl(path: Path, shape: Dict[str, object]) -> List[dict]:
-    """Rows of the given shape; anything else is skipped (and dropped on the next write)."""
+EVENT_SHAPE: Dict[str, Callable[[object], bool]] = {"ts": is_ts, "key": lambda v: isinstance(v, str)}
+SAMPLE_SHAPE: Dict[str, Callable[[object], bool]] = {
+    "ts": is_ts,
+    "labels": lambda v: isinstance(v, dict) and all(isinstance(k, str) and is_num(n) for k, n in v.items()),
+    "swap_used_mb": is_num, "swap_total_mb": is_num, "mem_free_pct": is_num, "disk_free_pct": is_num,
+}
+
+
+def has_shape(row, shape: Dict[str, Callable[[object], bool]]) -> bool:
+    """Every field present and passing its check, so the rules and evidence() can trust the row."""
+    return isinstance(row, dict) and all(check(row.get(k)) for k, check in shape.items())
+
+
+def read_jsonl(path: Path, shape: Dict[str, Callable[[object], bool]]) -> List[dict]:
+    """Rows of the given shape; anything else is logged, skipped, and dropped on the next write."""
     if not path.exists():
         return []
     out = []
-    for line in path.read_text().splitlines():
+    # undecodable bytes become U+FFFD instead of aborting the run; such a line then fails the checks below
+    for line in path.read_text(errors="replace").splitlines():
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
@@ -199,17 +211,22 @@ def read_jsonl(path: Path, shape: Dict[str, object]) -> List[dict]:
 
 
 def write_jsonl(path: Path, rows: List[dict]) -> None:
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    """Write beside the file, then rename over it, so a kill mid-write never loses the log."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    os.replace(tmp, path)
 
 
-def notify(title: str, msg: str) -> None:
+def notify(title: str, msg: str) -> bool:
     print(f"NOTIFY {title}: {msg}")
     if DRY_RUN:
-        return
+        return True
     try:
         run(["osascript", "-e", f"display notification {json.dumps(msg)} with title {json.dumps(title)}"], 15)
+        return True
     except (subprocess.SubprocessError, OSError) as e:
         print(f"notification failed: {why(e)}", file=sys.stderr)
+        return False
 
 
 def act(desc: str, cmd: List[str]) -> bool:
@@ -258,8 +275,7 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> b
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         with (LOG_DIR / "recurring.log").open("a") as f:
             f.write(f"== {time.strftime('%F %T')}\n{body}\n")
-        notify("resource-watch", f"'{key}' recurred {count}x in 7d; see {LOG_DIR}/recurring.log")
-        return True
+        return notify("resource-watch", f"'{key}' recurred {count}x in 7d; see {LOG_DIR}/recurring.log")
     try:
         run(["/bin/bash", "-c", ESCALATE_CMD], 120, stdin=body, env={**os.environ, "RESOURCE_WATCH_KEY": key})
         return True
@@ -312,7 +328,7 @@ def main() -> int:
     if swap_pct >= SWAP_PRESSURE_PCT or free_pct < FREE_PRESSURE_PCT:
         event("pressure", f"swap {swap_pct:.0f}%, free {free_pct}%")
         tops = ", ".join(f"{c} {m / 1024:.1f}G" for c, m in sample["top"][:4])
-        notify("Memory pressure", f"swap {swap_pct:.0f}%, free {free_pct}%. Biggest: {tops}")
+        ok &= notify("Memory pressure", f"swap {swap_pct:.0f}%, free {free_pct}%. Biggest: {tops}")
 
     # 4. recurrence -> route the root cause to its owner
     history = [e for e in read_jsonl(EVENTS, EVENT_SHAPE) if now - e.get("ts", 0) <= WINDOW_S]
