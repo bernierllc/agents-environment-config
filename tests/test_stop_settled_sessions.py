@@ -31,16 +31,48 @@ PS = f"""  100     1 {START} /Applications/T3.app/Contents/MacOS/T3
   400   100 {START} claude --output-format stream-json T3CODE_THREAD_ID=thread-b
   500     1 {START} /usr/bin/python3 something.py
 """
+# the same rows without -E: the environment is gone, arguments stay
+PLAIN = "\n".join(line.split(" T3CODE_THREAD_ID=")[0] for line in PS.splitlines()) + "\n"
 
 
 def test_parse_ps_reads_pid_parent_start_and_thread():
-    procs = sss.parse_ps(PS)
+    procs = sss.parse_ps(PLAIN, PS)
     assert procs[200] == (100, " ".join(START.split()), "thread-a")
     assert procs[500] == (1, " ".join(START.split()), None)
 
 
 def test_session_roots_are_the_top_processes_of_each_thread():
-    assert sss.session_roots(sss.parse_ps(PS)) == {"thread-a": [200, 300], "thread-b": [400]}
+    assert sss.session_roots(sss.parse_ps(PLAIN, PS)) == {"thread-a": [200, 300], "thread-b": [400]}
+
+
+def test_a_thread_id_in_the_arguments_does_not_tag_the_process():
+    row = f"  600     1 {START} grep T3CODE_THREAD_ID=thread-a"
+    assert sss.parse_ps(row, row)[600][2] is None
+    assert sss.parse_ps(row, row + " T3CODE_THREAD_ID=thread-b")[600][2] == "thread-b"
+
+
+def test_descendants_follow_children_with_the_same_thread():
+    procs = sss.parse_ps(PLAIN, PS)
+    assert sss.descendants(procs, [200, 300], "thread-a") == [201]
+    assert sss.descendants(procs, [400], "thread-b") == []
+
+
+def test_alive_raises_when_ps_fails(monkeypatch):
+    monkeypatch.setattr(sss.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 2, stdout="", stderr="boom"))
+    with pytest.raises(subprocess.SubprocessError):
+        sss.alive(1, START)
+    monkeypatch.setattr(sss.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, stdout=""))
+    assert sss.alive(1, START) is False
+
+
+def test_read_threads_opens_a_path_with_hash_read_only(tmp_path, monkeypatch):
+    db = tmp_path / "a#b" / "state.sqlite"
+    db.parent.mkdir()
+    make_db(db, [("t", json.dumps({"settledAt": "2027-01-01T00:00:00Z"}), None, None)])
+    monkeypatch.setattr(sss, "DB", db)
+    assert list(sss.read_threads()[0]) == ["t"]
+    assert not (tmp_path / "a").exists()
 
 
 def test_pick_needs_settled_long_enough_and_no_active_run():
@@ -58,6 +90,7 @@ def test_parse_hours_rejects_bad_values(raw):
 def test_iso_ts_reads_t3_timestamps():
     assert sss.iso_ts("2027-01-01T21:54:22.273Z") == pytest.approx(
         datetime(2027, 1, 1, 21, 54, 22, 273000, tzinfo=timezone.utc).timestamp())
+    assert sss.iso_ts("2027-01-01T21:54:22") == sss.iso_ts("2027-01-01T21:54:22Z")  # no offset = UTC
     assert sss.iso_ts(None) is None and sss.iso_ts("junk") is None
 
 
