@@ -104,15 +104,31 @@ def _old_dir(p: Path) -> Path:
 needs_lsof = pytest.mark.skipif(shutil.which("lsof") is None, reason="temp-dir pruning is skipped without lsof")
 
 
+def _repo_with_unpushed_commit(p: Path) -> Path:
+    p.mkdir(parents=True)
+    git = ["git", "-C", str(p), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run(git[:3] + ["init", "-q"], check=True)
+    (p / "work.txt").write_text("unpushed")
+    subprocess.run(git + ["add", "."], check=True)
+    subprocess.run(git + ["commit", "-qm", "unpushed"], check=True)
+    for q in [p, *p.rglob("*")]:
+        os.utime(q, (OLD, OLD), follow_symlinks=False)
+    return p
+
+
+# Only tmp_dir_recent is stubbed in the reporting tests: utime cannot age ctime, so a
+# test tree always looks recent to the real check (covered on its own below).
 @needs_lsof
-def test_stale_temp_dirs_are_reported_not_removed_by_default(tmp_path):
-    old = _old_dir(tmp_path / "stale")
-    r = _call(f'stale_tmp_days() {{ echo 7; }}\ntmp_dir_recent() {{ [ "$2" != 7 ]; }}\nprune_stale_tmp "{tmp_path}"')
-    assert old.exists() and "[REPORT] stale temp dir" in r.stdout
+def test_a_stale_tree_holding_unpushed_git_work_is_reported_never_removed(tmp_path):
+    repo = _repo_with_unpushed_commit(tmp_path / "root" / "clone")
+    r = _call(f'export CLEANUP_PRUNE_TMP=1 CLEANUP_TMP_DAYS=7\npgrep() {{ :; }}\n'
+              f'tmp_dir_recent() {{ [ "$2" != 7 ]; }}\nreport_stale_tmp "{tmp_path / "root"}"')
+    assert (repo / ".git").is_dir() and (repo / "work.txt").exists()
+    assert f"[REPORT] stale temp dir {repo}" in r.stdout
 
 
 @needs_lsof
-def test_opt_in_removes_stale_dirs_but_keeps_recent_open_cwd_and_socket_ones(tmp_path):
+def test_in_use_temp_dirs_are_not_reported(tmp_path):
     import socket
     old = _old_dir(tmp_path / "stale")
     recent = _old_dir(tmp_path / "recent")
@@ -130,15 +146,34 @@ def test_opt_in_removes_stale_dirs_but_keeps_recent_open_cwd_and_socket_ones(tmp
     procs = [subprocess.Popen(["tail", "-f", str(held / "f")]), subprocess.Popen(["sleep", "60"], cwd=cwd)]
     try:
         time.sleep(0.5)
-        r = _call(f'export CLEANUP_PRUNE_TMP=1\nstale_tmp_days() {{ echo 7; }}\n'
-                  f'tmp_dir_recent() {{ [ "$1" = "{recent}" ]; }}\nprune_stale_tmp "{tmp_path}"')
+        r = _call(f'export CLEANUP_TMP_DAYS=7\npgrep() {{ :; }}\n'
+                  f'tmp_dir_recent() {{ [ "$1" = "{recent}" ]; }}\nreport_stale_tmp "{tmp_path}"')
     finally:
         srv.close()
         for p in procs:
             p.kill()
-    assert not old.exists()
-    assert recent.exists() and held.exists() and cwd.exists() and sock_dir.exists(), r.stdout
+    reported = {line.split("stale temp dir ")[1].split(" (")[0] for line in r.stdout.splitlines() if "[REPORT]" in line}
+    assert reported == {str(old)}, r.stdout
+    assert all(d.exists() for d in (old, recent, held, cwd, sock_dir))
     assert "holds a socket" in r.stdout
+
+
+@pytest.mark.parametrize("days", ["0", "abc"])
+def test_an_invalid_day_count_fails_the_pass(tmp_path, days):
+    r = subprocess.run(["bash", "-c", _helper_prelude() + f'\nexport CLEANUP_TMP_DAYS={days}\nreport_stale_tmp "{tmp_path}"'],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "CLEANUP_TMP_DAYS" in r.stderr
+
+
+def test_the_chrome_copies_are_looked_for_in_the_sibling_x_dir():
+    stubs = ('prune_chrome_code_sign_clones() { echo "clones $1"; }\n'
+             'report_stale_tmp() { echo "tmp $1"; }\n')
+    assert _call(stubs + 'user_temp_cleanup /var/folders/ab/cd/T/').stdout.split("\n")[:2] == [
+        "clones /var/folders/ab/cd/X/com.google.Chrome.code_sign_clone", "tmp /var/folders/ab/cd/T"]
+    assert _call(stubs + 'CLEANUP_CHROME_CLONE_DIR=/elsewhere user_temp_cleanup /v/T').stdout.startswith("clones /elsewhere\n")
+    failing = subprocess.run(["bash", "-c", _helper_prelude() + '\nprune_chrome_code_sign_clones() { :; }\n'
+                              'report_stale_tmp() { return 1; }\nuser_temp_cleanup /v/T'], timeout=60)
+    assert failing.returncode == 1
 
 
 def test_recency_counts_new_files_copied_dirs_and_unreadable_parts(tmp_path):
@@ -149,6 +184,7 @@ def test_recency_counts_new_files_copied_dirs_and_unreadable_parts(tmp_path):
     (fresh / "new").write_text("y")
     assert recent(fresh)
     assert not recent(fresh, 0)  # nothing is younger than 0 days: the stale path is reachable
+    assert recent(_repo_with_unpushed_commit(tmp_path / "repo"))  # real check: git's writes leave ctime fresh
     copied = tmp_path / "copied"
     subprocess.run(["cp", "-Rp", str(_old_dir(tmp_path / "src")), str(copied)], check=True)
     assert recent(copied)  # old mtimes, new ctime

@@ -2,7 +2,7 @@
 # Cleanup hung processes and Docker resources.
 # Only kills actually hung/unresponsive processes, not active ones.
 # Safe to run from Raycast or CLI.
-# Exit codes: 0 ok; 1 a Colima restart failed; 3 free space is still under
+# Exit codes: 0 ok; 1 a Colima restart failed or a setting such as CLEANUP_TMP_DAYS is invalid; 3 free space is still under
 # CLEANUP_MIN_FREE_PERCENT (default 15) after cleanup. See low_disk_check.
 
 
@@ -182,6 +182,7 @@ low_disk_check() {
 # interrupted run still brings Colima back.
 COLIMA_STOPPED_BY_US=0
 RESTART_FAILED=0
+CONFIG_FAILED=0  # a setting such as CLEANUP_TMP_DAYS was invalid
 LOW_DISK=0
 
 # Start Colima again. Containers are not started here: the daemon restarts
@@ -346,15 +347,16 @@ tmp_dir_recent() {
     [ -n "$out" ]
 }
 
-# Top-level dirs in the user temp dir with nothing modified in stale_tmp_days days,
-# no open file under them and no process working in them. Report-only unless
-# CLEANUP_PRUNE_TMP=1, because they can belong to any app.
-# Usage: prune_stale_tmp DIR
-prune_stale_tmp() {
-    local root="${1%/}" days cwds dir mode=report
+# Reports top-level dirs in the user temp dir with nothing modified in
+# stale_tmp_days days, no open file under them and no process working in them.
+# Report-only: they can belong to any app or hold unpushed git work, and deletion
+# belongs to the single gate in plans/2026-12-26-scratch-dir-sweep.md.
+# Returns 1 when CLEANUP_TMP_DAYS is invalid.
+# Usage: report_stale_tmp DIR
+report_stale_tmp() {
+    local root="${1%/}" days cwds dir
     [ -d "$root" ] || return 0
-    [ "${CLEANUP_PRUNE_TMP:-0}" = 1 ] && mode=delete
-    days=$(stale_tmp_days) || return 0
+    days=$(stale_tmp_days) || return 1
     if ! lsof -t -p $$ 2>/dev/null | grep -qx "$$"; then
         echo "  Skipping temp dirs: lsof is missing or cannot list open files"; return 0
     fi
@@ -374,13 +376,16 @@ prune_stale_tmp() {
         if lsof -t +D "$dir" 2>/dev/null | grep -q .; then  # exit code is unreliable on macOS
             echo "  Keeping temp dir $dir (in use)"; continue
         fi
-        if [ "$mode" = delete ]; then
-            echo "  Removing stale temp dir $dir ($(du -sh "$dir" 2>/dev/null | awk '{print $1}'), untouched ${days}d+)"
-            rm -rf "$dir" || echo "    (could not remove $dir)"
-        else
-            echo "  [REPORT] stale temp dir $dir ($(du -sh "$dir" 2>/dev/null | awk '{print $1}'), untouched ${days}d+; CLEANUP_PRUNE_TMP=1 removes it)"
-        fi
+        echo "  [REPORT] stale temp dir $dir ($(du -sh "$dir" 2>/dev/null | awk '{print $1}'), untouched ${days}d+)"
     done
+}
+
+# Usage: user_temp_cleanup USER_TMP   (the .../T dir from getconf DARWIN_USER_TEMP_DIR)
+user_temp_cleanup() {
+    local tmp="${1%/}"
+    # Chrome keeps its launch copies in the sibling X dir, not in T
+    prune_chrome_code_sign_clones "${CLEANUP_CHROME_CLONE_DIR:-${tmp%/T}/X/com.google.Chrome.code_sign_clone}"
+    report_stale_tmp "$tmp"
 }
 
 on_exit() {
@@ -682,10 +687,7 @@ if USER_TMP=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null) && [ -n "$USER_TMP" ]; t
     echo ""
     echo "Starting temp directory cleanup..."
     echo "================================="
-    USER_TMP="${USER_TMP%/}"
-    # Chrome keeps its launch copies in the sibling X dir, not in T
-    prune_chrome_code_sign_clones "${CLEANUP_CHROME_CLONE_DIR:-${USER_TMP%/T}/X/com.google.Chrome.code_sign_clone}"
-    prune_stale_tmp "$USER_TMP"
+    user_temp_cleanup "$USER_TMP" || CONFIG_FAILED=1
 fi
 
 # Package manager and system cache cleanup
@@ -755,7 +757,7 @@ echo "All cleanup tasks complete"
 echo "Free space: $((FREE_AFTER_KB / GIB)) GiB (was $((FREE_BEFORE_KB / GIB)) GiB, change $(((FREE_AFTER_KB - FREE_BEFORE_KB) / GIB)) GiB)"
 echo "================================="
 
-if [ "$RESTART_FAILED" != 0 ]; then
+if [ "$RESTART_FAILED" != 0 ] || [ "$CONFIG_FAILED" != 0 ]; then
     exit 1
 fi
 # Exit 3: cleanup finished but the disk is still under the free-space threshold.
