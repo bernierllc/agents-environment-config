@@ -89,6 +89,8 @@ NODE_VALUE_FLAGS = {"-r", "--require", "--import", "--loader", "--experimental-l
 # shortcut: vitest and jest only (what has filled this machine); `bun test`, playwright and mocha are not
 # covered, add them here when one does
 TEST_ENTRY = re.compile(r"(?:^|/)(?:vitest|jest)(?:\.[cm]?js)?$|/node_modules/(?:vitest|jest|jest-cli)/")
+# Vitest 3+ retitles its CLI process to this (its workers to "node (vitest N)"), and ps shows the new title
+VITEST_CLI_TITLE = "node (vitest)"
 TERM_GRACE_S = 5
 PENDING_DIR_NAME = "test-guard-events"
 
@@ -240,6 +242,8 @@ def is_test_runner(args: str) -> bool:
     """A launcher whose entry point is vitest or jest. An argument that merely names one (a config file,
     a shell's command line, a worker's title like 'node (vitest 1)') is not; workers are found as
     descendants of their runner instead."""
+    if args.strip() == VITEST_CLI_TITLE:
+        return True
     words = args.split()
     if not words or os.path.basename(words[0]) not in TEST_LAUNCHERS:
         return False

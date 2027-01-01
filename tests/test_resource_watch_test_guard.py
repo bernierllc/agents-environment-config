@@ -29,8 +29,8 @@ def ps(rows: str) -> str:
     return "\n".join(out) + "\n"
 
 
-# A vitest run under an agent's bash with Vitest 3 worker titles and a shell between runner and tool, a
-# vitest run via npm exec, a jest run via pnpm, and look-alikes that are not tests.
+# A vitest run under an agent's bash with Vitest 3 worker titles and a shell between runner and tool, a vitest
+# run via npm exec, a jest run via pnpm, a Vitest 3 CLI that retitled itself, and look-alikes that are not tests.
 PS = ps("""
 50 1 /bin/bash -c npx vitest run && echo done
 100 50 node /repo/a/node_modules/.bin/vitest run
@@ -46,6 +46,9 @@ PS = ps("""
 400 1 node /repo/d/server.js --config /repo/d/vitest.config.ts
 401 1 node /repo/d/server.js --name vitest-dashboard
 500 1 grep vitest
+600 1 /bin/zsh -c vitest run
+601 600 node (vitest)
+602 601 node (vitest 1)
 """)
 
 TOP = """PID    MEM   COMMAND
@@ -60,6 +63,8 @@ TOP = """PID    MEM   COMMAND
 301    900M  node
 400    13G   node
 401    4G    node
+601    150M  node
+602    16G   node
 """
 
 
@@ -75,6 +80,7 @@ TOP = """PID    MEM   COMMAND
     ("node --max-old-space-size=4096 /repo/node_modules/jest-cli/bin/jest.js", True),
     ("node /repo/server.js --config /repo/vitest.config.ts", False),
     ("node /repo/server.js --name vitest-dashboard", False),
+    ("node (vitest)", True),  # Vitest 3+ CLI after it retitles itself
     ("node (vitest 1)", False),  # a worker: found as a descendant of its runner, never as a root
     ("/bin/bash -c npx vitest run", False),
     ("grep vitest", False),
@@ -88,8 +94,8 @@ def test_a_runner_is_a_launcher_whose_entry_point_is_vitest_or_jest(args, expect
 def test_runs_hold_every_descendant_of_their_topmost_runner_biggest_first():
     runs = rw.test_runs(rw.parse_top(TOP), rw.parse_ps_args(PS))
     assert [(root, sorted(members)) for root, _, members in runs] == [
-        (100, [100, 101, 102, 104, 105]), (200, [200, 201, 202]), (300, [300, 301])]
-    assert [round(mb) for _, mb, _ in runs] == [300 + 3891 + 3789 + 500, 2220, 1000]
+        (601, [601, 602]), (100, [100, 101, 102, 104, 105]), (200, [200, 201, 202]), (300, [300, 301])]
+    assert [round(mb) for _, mb, _ in runs] == [150 + 16384, 300 + 3891 + 3789 + 500, 2220, 1000]
     assert all(start == START for _, _, members in runs for start in members.values())
 
 
@@ -119,15 +125,15 @@ def dropped(logs: Path):
 def test_over_budget_stops_the_biggest_run_notifies_and_records(guard):
     calls, stopped, _, logs = guard
     assert rw.test_guard() == 0
-    assert stopped == [[100, 101, 102, 104, 105]]  # never the 13 GB server.js that names a vitest config
+    assert stopped == [[601, 602], [100, 101, 102, 104, 105]]  # never the 13 GB server.js naming a vitest config
     assert any(c[0] == "notify" and "/repo/a" in c[2] for c in calls)
     rows = dropped(logs)
-    assert [r["key"] for r in rows] == ["test-guard"] and "/repo/a" in rows[0]["detail"]
+    assert [r["key"] for r in rows] == ["test-guard"] * 2 and "/repo/a" in rows[0]["detail"]
 
 
 def test_under_budget_does_nothing(guard, monkeypatch):
     _, stopped, _, logs = guard
-    monkeypatch.setattr(rw, "TEST_BUDGET_MB", 20000)
+    monkeypatch.setattr(rw, "TEST_BUDGET_MB", 40000)
     assert rw.test_guard() == 0
     assert stopped == [] and not (logs / rw.PENDING_DIR_NAME).exists()
 
@@ -157,9 +163,9 @@ def test_a_run_that_will_not_stop_means_the_next_biggest_stops_too(guard, monkey
     calls, _, _, logs = guard
     tried = []
     monkeypatch.setattr(rw, "stop_pids", lambda members: (tried.append(min(members)), False)[1])
-    monkeypatch.setattr(rw, "TEST_BUDGET_MB", 5000)  # stopping run 100 alone would have been enough
+    monkeypatch.setattr(rw, "TEST_BUDGET_MB", 5000)  # stopping runs 601 and 100 would have been enough
     assert rw.test_guard() == 1
-    assert tried == [100, 200, 300]  # none stopped, so the total never came back under the budget
+    assert tried == [601, 100, 200, 300]  # none stopped, so the total never came back under the budget
     assert all("stop failed" in r["detail"] for r in dropped(logs))
     assert any(c[0] == "notify" and c[1] == "Test run would not stop" for c in calls)
 
@@ -172,7 +178,7 @@ def test_the_guard_never_waits_on_the_main_runs_lock(guard):
         t = time.time()
         assert rw.test_guard() == 0
         assert time.time() - t < 5
-    assert stopped and [r["key"] for r in dropped(logs)] == ["test-guard"]
+    assert stopped and {r["key"] for r in dropped(logs)} == {"test-guard"}
 
 
 def test_an_event_that_cannot_be_written_fails_the_run(guard, monkeypatch):
