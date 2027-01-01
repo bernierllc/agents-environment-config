@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -62,10 +63,20 @@ def test_thread_text_in_an_argument_or_another_variable_does_not_tag_a_process()
         p.wait()
 
 
-def test_descendants_follow_children_with_the_same_thread():
-    procs = sss.parse_ps(PS)
-    assert sss.descendants(procs, [200, 300], "thread-a") == [201]
-    assert sss.descendants(procs, [400], "thread-b") == []
+def test_linux_keeps_argv_when_only_environ_is_unreadable(monkeypatch):
+    class FakePath:
+        def __init__(self, path):
+            self.path = path
+
+        def read_bytes(self):
+            if self.path.endswith("environ"):
+                raise PermissionError(self.path)
+            return b"node\0app.js\0"
+
+    monkeypatch.setattr(sss.rw.sys, "platform", "linux")
+    monkeypatch.setattr(sss.rw, "Path", FakePath)
+    assert sss.rw.proc_argv_env(1) == (["node", "app.js"], None)
+    assert sss.rw.proc_argv(1) == ["node", "app.js"]
 
 
 def test_alive_raises_when_ps_fails(monkeypatch):
@@ -79,6 +90,17 @@ def test_alive_raises_when_ps_fails(monkeypatch):
         sss.alive(1, START)
     monkeypatch.setattr(sss.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, stdout="", stderr=""))
     assert sss.alive(1, START) is False
+
+
+def test_every_t3_active_status_is_busy_and_last_run_is_the_highest_ordinal(tmp_path, monkeypatch):
+    rows = [(t, json.dumps({"settledAt": "2027-01-01T00:00:00Z"}), None, None) for t in "abcdef"]
+    runs = [("a", "queued"), ("b", "preparing"), ("c", "starting"), ("d", "running"), ("e", "waiting"),
+            ("f", "completed"), ("f", "failed")]
+    make_db(tmp_path / "s.sqlite", rows, runs)
+    monkeypatch.setattr(sss, "DB", tmp_path / "s.sqlite")
+    _, busy, last_run = sss.read_threads()
+    assert busy == set("abcde")
+    assert last_run["f"] == 7
 
 
 def test_read_threads_opens_a_path_with_hash_read_only(tmp_path, monkeypatch):
@@ -113,9 +135,10 @@ def make_db(path: Path, rows, runs=()):
     db = sqlite3.connect(path)
     db.execute("create table orchestration_v2_projection_threads (thread_id text, payload_json text,"
                " archived_at text, deleted_at text)")
-    db.execute("create table orchestration_v2_projection_runs (thread_id text, status text)")
+    db.execute("create table orchestration_v2_projection_runs (thread_id text, status text, ordinal integer)")
     db.executemany("insert into orchestration_v2_projection_threads values (?, ?, ?, ?)", rows)
-    db.executemany("insert into orchestration_v2_projection_runs values (?, ?)", runs)
+    db.executemany("insert into orchestration_v2_projection_runs values (?, ?, ?)",
+                   [(t, st, n) for n, (t, st) in enumerate(runs, 1)])
     db.commit()
     db.close()
 
@@ -149,6 +172,60 @@ def test_main_stops_only_the_long_settled_idle_thread(tmp_path, monkeypatch, cap
         for p in procs.values():
             p.kill()
             p.wait()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads process environments with ps -E")
+def test_only_the_root_is_signalled(tmp_path, monkeypatch):
+    tid = f"t-{os.getpid()}-tree"
+    make_db(tmp_path / "state.sqlite", [(tid, json.dumps({"settledAt": iso(time.time() - 2 * H)}), None, None)])
+    # a root holding a sleeping child with the same thread id
+    tree = f"import subprocess, sys; subprocess.run({SLEEPER!r})"
+    root = subprocess.Popen([sys.executable, "-c", tree], env={**os.environ, "T3CODE_THREAD_ID": tid})
+    killed, child = [], None
+    try:
+        time.sleep(0.3)
+        child = int(subprocess.run(["pgrep", "-P", str(root.pid)], capture_output=True, text=True).stdout.split()[0])
+        monkeypatch.setattr(sss, "DB", tmp_path / "state.sqlite")
+        monkeypatch.setattr(sss, "TERM_GRACE_S", 1)
+        real_kill = sss.os.kill
+        monkeypatch.setattr(sss.os, "kill", lambda pid, sig: (killed.append(pid), real_kill(pid, sig)))
+        sss.main()
+        assert killed == [root.pid]
+    finally:
+        for pid in [x for x in (child, root.pid) if x]:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        root.wait()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads process environments with ps -E")
+def test_a_run_created_while_stopping_fails_even_if_it_already_finished(tmp_path, monkeypatch, capsys):
+    tid = f"t-{os.getpid()}-race"
+    db = tmp_path / "state.sqlite"
+    make_db(db, [(tid, json.dumps({"settledAt": iso(time.time() - 2 * H)}), None, None)], [(tid, "completed")])
+    p = subprocess.Popen(SLEEPER, env={**os.environ, "T3CODE_THREAD_ID": tid})
+
+    real_kill = os.kill  # sss.os is os: the patch below replaces os.kill everywhere
+
+    def kill_then_race(pid, sig):
+        real_kill(pid, sig)
+        con = sqlite3.connect(db)  # T3 queues a run that fails at once on the gone session
+        con.execute("insert into orchestration_v2_projection_runs values (?, 'failed', 2)", (tid,))
+        con.commit()
+        con.close()
+
+    try:
+        time.sleep(0.3)
+        monkeypatch.setattr(sss, "DB", db)
+        monkeypatch.setattr(sss, "TERM_GRACE_S", 1)
+        monkeypatch.setattr(sss.os, "kill", kill_then_race)
+        assert sss.main() == 1
+        assert f"FAILED: {tid} got a run while its session was being stopped" in capsys.readouterr().err
+    finally:
+        p.kill()
+        p.wait()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="reads process environments with ps -E")

@@ -12,19 +12,22 @@ stopped session as "ready" until then.
 A thread is picked when all of these hold, read from T3's state database (read-only):
 - it has been settled for at least STOP_SETTLED_HOURS (default 1, at least 0.25);
 - it is not archived or deleted (T3 already stops those);
-- none of its runs is queued or running.
+- none of its runs is active (queued, preparing, starting, running or waiting: T3's own recovery set).
 The thread id is read from the process's own environment entries (resource-watch's proc_argv_env,
 the kernel's copy), never from the space-joined `ps -E` line, which only picks the candidates: there
 an argument or another variable's value can hold text that looks like T3CODE_THREAD_ID=<id>.
 Each process carrying T3CODE_THREAD_ID=<that thread> whose parent does not carry the same id is a
-session root. Right before signalling a thread, the database and the process list are read again:
-a thread that was unsettled, re-settled, archived or given a run since is left alone, and so is a
-pid whose start time changed (the system reused it). The roots and every descendant carrying the
-same id then get SIGTERM together, and all of them are checked TERM_GRACE_S later.
-Left: T3 has no way to hold a thread while its session is stopped, so a run queued in the
+session root. Right before signalling a thread, the process list and then the database are read
+again: a thread that was unsettled, re-settled, archived or given a run since is left alone, and so
+is a pid whose start time changed (the system reused it). Only the roots get SIGTERM; claude stops
+its own MCP servers and tools. One that outlives it keeps the thread id under a parent that does not
+carry it, so the next run sees it as a root and stops it then. Signalling only roots means no pid
+this run signals is freed by an earlier signal of the same run. Roots are checked TERM_GRACE_S later.
+Left: T3 has no way to hold a thread while its session is stopped, so a run created in the
 milliseconds between the last database read and the signal loses its session; T3 sees an exited
-process and the next message starts a new one with the thread's context. The database is read once
-more after signalling, and such a thread is reported and the run exits 1.
+process and the next message starts a new one with the thread's context. After signalling, each
+signalled thread's highest run ordinal is read again; a higher one (in any status, finished too)
+means such a run, and it is reported and the run exits 1.
 
 STOP_SETTLED_DRY_RUN=1 prints what it would stop. T3_STATE_DB overrides the database path.
 macOS only (reads other processes' environment with `ps -E`); elsewhere it exits 0.
@@ -113,17 +116,6 @@ def session_roots(procs: Dict[int, Proc]) -> Dict[str, List[int]]:
     return roots
 
 
-def descendants(procs: Dict[int, Proc], roots: List[int], tid: str) -> List[int]:
-    """Processes below roots that carry the same thread id (claude's MCP servers and tools)."""
-    found, todo = [], list(roots)
-    while todo:
-        parent = todo.pop()
-        kids = [pid for pid, (ppid, _s, t) in procs.items() if ppid == parent and t == tid and pid not in found]
-        found += kids
-        todo += kids
-    return sorted(found)
-
-
 def pick(settled: Dict[str, float], busy: Set[str], roots: Dict[str, List[int]], now: float,
          hold_s: float) -> Dict[str, List[int]]:
     """-> {thread id: root pids to stop} for threads settled >= hold_s ago with no active run."""
@@ -133,8 +125,12 @@ def pick(settled: Dict[str, float], busy: Set[str], roots: Dict[str, List[int]],
 
 # ---------- side effects ----------
 
-def read_threads() -> Tuple[Dict[str, float], Set[str]]:
-    """-> ({thread id: settledAt} for settled, live threads; thread ids with a queued or running run)."""
+ACTIVE_RUN = ("queued", "preparing", "starting", "running", "waiting")  # T3's runs recovery index
+
+
+def read_threads() -> Tuple[Dict[str, float], Set[str], Dict[str, int]]:
+    """-> ({thread id: settledAt} for settled, live threads; thread ids with an active run;
+    {thread id: highest run ordinal})."""
     # as_uri percent-encodes # and ?, which would otherwise cut the path or drop mode=ro
     db = sqlite3.connect(f"{DB.resolve().as_uri()}?mode=ro", uri=True, timeout=10)
     try:
@@ -149,10 +145,12 @@ def read_threads() -> Tuple[Dict[str, float], Set[str]]:
             if ts is not None and not p.get("archivedAt") and not p.get("deletedAt"):
                 settled[tid] = ts
         busy = {r[0] for r in db.execute("select distinct thread_id from orchestration_v2_projection_runs"
-                                         " where status in ('queued', 'running')")}
+                                         f" where status in ({','.join('?' * len(ACTIVE_RUN))})", ACTIVE_RUN)}
+        last_run = dict(db.execute("select thread_id, max(ordinal) from orchestration_v2_projection_runs"
+                                   " group by thread_id"))
     finally:
         db.close()
-    return settled, busy
+    return settled, busy, last_run
 
 
 def read_procs() -> Dict[int, Proc]:
@@ -192,7 +190,7 @@ def main() -> int:
         print(f"stop-settled-sessions: no T3 state database at {DB}, nothing to do")
         return 0
     try:
-        settled, busy = read_threads()
+        settled, busy, _ = read_threads()
         procs = read_procs()
     except (sqlite3.Error, subprocess.SubprocessError, OSError) as e:
         print(f"stop-settled-sessions: cannot read T3 state or processes, stopping nothing: {e}", file=sys.stderr)
@@ -206,11 +204,12 @@ def main() -> int:
         return 0
 
     signalled: List[Tuple[str, int, str]] = []
+    last_run_at_signal: Dict[str, Optional[int]] = {}
     ok = True
     for tid, pids in sorted(stop.items()):
         try:  # processes first, the database last: it is the one T3 changes when the thread gets a run
             procs_now = read_procs()
-            settled_now, busy_now = read_threads()
+            settled_now, busy_now, last_run = read_threads()
         except (sqlite3.Error, subprocess.SubprocessError, OSError) as e:
             print(f"stop-settled-sessions: cannot re-check {tid}, stopping nothing more: {e}", file=sys.stderr)
             ok = False
@@ -221,7 +220,8 @@ def main() -> int:
         roots = [pid for pid in pids if procs_now.get(pid) == procs[pid]]
         for pid in sorted(set(pids) - set(roots)):
             print(f"skip pid {pid} of {tid}: exited or reused since the first read")
-        for pid in roots + descendants(procs_now, roots, tid):
+        last_run_at_signal[tid] = last_run.get(tid)
+        for pid in roots:
             try:
                 os.kill(pid, signal.SIGTERM)
                 signalled.append((tid, pid, procs_now[pid][1]))
@@ -229,8 +229,9 @@ def main() -> int:
                 pass  # exited on its own in between: the goal is met
     if signalled:
         try:
-            _, busy_after = read_threads()
-            for tid in sorted({t for t, _p, _s in signalled} & busy_after):
+            _, _, last_run_after = read_threads()
+            for tid in sorted(t for t in {t for t, _p, _s in signalled}
+                              if last_run_after.get(t) != last_run_at_signal[t]):
                 print(f"FAILED: {tid} got a run while its session was being stopped; its next message restarts it",
                       file=sys.stderr)
                 ok = False

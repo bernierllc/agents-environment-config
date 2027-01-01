@@ -262,16 +262,22 @@ def proc_argv(pid: int) -> Optional[List[str]]:
     return found[0] if found else None
 
 
-def proc_argv_env(pid: int) -> Optional[Tuple[List[str], List[str]]]:
+def proc_argv_env(pid: int) -> Optional[Tuple[List[str], Optional[List[str]]]]:
     """(argv, environment entries) of pid, each entry exactly as the process holds it, or None.
+    The environment is None when only it is unreadable (Linux guards it more tightly than argv).
 
     ps -E joins the environment with spaces too, so a value holding ' NAME=x' reads like a variable."""
     if sys.platform.startswith("linux"):
+        def read(f: str) -> List[str]:
+            return [a.decode(errors="replace") for a in Path(f"/proc/{pid}/{f}").read_bytes().split(b"\0")[:-1]]
         try:
-            return tuple([a.decode(errors="replace") for a in Path(f"/proc/{pid}/{f}").read_bytes().split(b"\0")[:-1]]
-                         for f in ("cmdline", "environ"))
+            argv = read("cmdline")
         except OSError:
             return None
+        try:
+            return argv, read("environ")
+        except OSError:
+            return argv, None
     libc = ctypes.CDLL(None, use_errno=True)
     mib = (ctypes.c_int * 3)(1, KERN_PROCARGS2, pid)  # CTL_KERN
     size = ctypes.c_size_t(0)
