@@ -829,7 +829,7 @@ def test_no_guardian_cmd_means_banner_only(machine):
 def test_each_thread_reaches_the_guardian(machine, monkeypatch):
     sent = guardian(machine, monkeypatch)
     monkeypatch.setattr(rw, "THREAD_ALERT_CMD", "")
-    assert rw.thread_alert("thread:a", 9000, "vitest") and rw.thread_alert("thread:b", 9000, "tsc")
+    assert rw.thread_alert("thread:a", 9000, "vitest") == rw.thread_alert("thread:b", 9000, "tsc") == (True, True)
     assert rw.flush_guardian()
     assert len(sent) == 2 and "thread:a" in sent[0] and "thread:b" in sent[1]
 
@@ -839,7 +839,7 @@ def test_a_sent_alert_forwarded_by_its_own_command_still_reaches_the_guardian(ma
     inner = rw.run
     monkeypatch.setattr(rw, "run", lambda cmd, *a, **k: "" if cmd[2:] == ["alert-cmd"] else inner(cmd, *a, **k))
     monkeypatch.setattr(rw, "THREAD_ALERT_CMD", "alert-cmd")
-    assert rw.thread_alert("thread:a", 9000, "vitest") and rw.flush_guardian()
+    assert rw.thread_alert("thread:a", 9000, "vitest") == (True, True) and rw.flush_guardian()
     assert len(sent) == 1 and "biggest: vitest" in sent[0]  # the evidence travels with the ping
 
 
@@ -1044,6 +1044,15 @@ def test_no_send_starts_after_the_deadline(machine, monkeypatch):
     clock = iter([0, 0, rw.GUARDIAN_FLUSH_BUDGET_S + 0.5])  # deadline, loop check, then late before the send
     monkeypatch.setattr(rw.time, "monotonic", lambda: next(clock))
     assert not rw.flush_guardian() and sent == []
+
+
+def test_a_spool_failure_still_records_a_delivered_thread_alert(machine, monkeypatch):
+    monkeypatch.setattr(rw, "GUARDIAN_CMD", "guardian-cmd")
+    monkeypatch.setattr(rw, "THREAD_ALERT_CMD", "thread-cmd")
+    inner = rw.run
+    monkeypatch.setattr(rw, "run", lambda cmd, *a, **k: "" if cmd[2:] == ["thread-cmd"] else inner(cmd, *a, **k))
+    monkeypatch.setattr(rw, "drop_file", lambda *a: False)
+    assert rw.thread_alert("t-1", 9000, "vitest") == (True, False)
 
 
 def test_stale_pings_are_dropped(machine, monkeypatch):

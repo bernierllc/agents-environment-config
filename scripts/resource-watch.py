@@ -648,27 +648,30 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> T
     return True, ok
 
 
-def thread_alert(thread_id: str, mb: float, biggest: str) -> bool:
-    """Report one thread over the ceiling. -> True when the report reached its destination."""
+def thread_alert(thread_id: str, mb: float, biggest: str) -> Tuple[bool, bool]:
+    """Report one thread over the ceiling. -> (delivered: the report reached its destination, so the
+    cooldown starts; ok: nothing failed, including spooling the guardian ping)."""
     body = (f"MEMORY ALERT work:thread-memory | thread={thread_id} | host={os.uname().nodename} | "
             f"{mb / 1024:.1f} GiB across the session's process tree (ceiling {THREAD_CEILING_MB} MB) | "
             f"biggest: {biggest or 'n/a'} | from=resource-watch. Ask the thread's project manager to have it "
             f"stop or serialize the heavy work (parallel typechecks, test runners, servers); it was not stopped.\n")
     print(("DRY-RUN would alert:\n" if DRY_RUN else "Thread alert:\n") + body)
     if DRY_RUN:
-        return True
+        return True, True
     if not THREAD_ALERT_CMD:
-        return notify("Agent thread memory", f"{thread_id} uses {mb / 1024:.1f} GiB; biggest: {biggest}",
+        shown = notify("Agent thread memory", f"{thread_id} uses {mb / 1024:.1f} GiB; biggest: {biggest}",
                       key=f"thread:{thread_id}", report=body)
+        return shown, shown
     try:
         run(["/bin/bash", "-c", THREAD_ALERT_CMD], 60, stdin=body,
             env={**os.environ, "RESOURCE_WATCH_THREAD_ID": thread_id})
-        return queue_guardian(f"thread:{thread_id}", "Agent thread memory", body)
+        # delivered even if the spool fails: recording it keeps the primary from resending every tick
+        return True, queue_guardian(f"thread:{thread_id}", "Agent thread memory", body)
     except (subprocess.SubprocessError, OSError) as e:
         print(f"thread alert command failed for {thread_id}: {why(e)}", file=sys.stderr)
         notify("Agent thread memory", f"{thread_id} uses {mb / 1024:.1f} GiB; alert command failed",
                key=f"thread:{thread_id}", report=body)
-        return False
+        return False, False
 
 
 def main() -> int:
@@ -800,10 +803,10 @@ def run_once() -> int:
             if mb < THREAD_CEILING_MB or key in alerted:
                 continue
             tid = key.split(":", 1)[1]
-            if thread_alert(tid, mb, biggest[key]):
+            delivered, alerted = thread_alert(tid, mb, biggest[key])
+            if delivered:
                 event(key, f"{mb:.0f} MB")
-            else:
-                ok = False
+            ok &= alerted
 
     # 4. recurrence -> route the root cause to its owner
     samples = [r for r in read_jsonl(SAMPLES, SAMPLE_SHAPE) if now - r.get("ts", 0) <= WINDOW_S] + [sample]
