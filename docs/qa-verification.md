@@ -247,3 +247,13 @@ Use a temporary `RESOURCE_WATCH_DIR` and never point it at the real log folder. 
 3. Stop only the fake, by its pid, through the guard's own stop code: `python3 -c 'import importlib.util as u,sys; s=u.spec_from_file_location("rw","scripts/resource-watch.py"); rw=u.module_from_spec(s); s.loader.exec_module(rw); print(rw.stop_pids({int(sys.argv[1]): sys.argv[2]}))' "$FAKE" "$FAKE_START"` prints `True` and the fake is gone. It uses the start time saved at launch, so if the fake already exited and its pid went to another process, nothing is signalled. The other two keep running.
 4. `python3 -m pytest tests/test_resource_watch_test_guard.py tests/test_resource_watch.py` passes; it covers the notification, the `test-guard-events/` file and the memory watch merging it into `events.jsonl` once.
 5. With no test run going, the guard exits 0 without running `top`. `RESOURCE_WATCH_TEST_BUDGET_MB=abc` exits 1 and names the variable.
+
+## Stopping settled T3 sessions (`scripts/stop-settled-sessions.py`)
+
+On a Mac running T3 Code:
+
+1. Run `STOP_SETTLED_DRY_RUN=1 /usr/bin/python3 scripts/stop-settled-sessions.py`. It prints a `would stop <thread id> (settled N.Nh): pids [...]` line for each thread settled over an hour ago that still has a live agent process, and a summary line. It exits 0 and signals nothing.
+2. In T3, pick one listed thread. Confirm it is settled and shows no running turn.
+3. Run `/usr/bin/python3 scripts/stop-settled-sessions.py`. It prints `stopped pid <pid> of <thread id>` for each listed pid and exits 0. `ps -p <pid>` shows the processes are gone.
+4. Message the thread from step 2. It answers with its earlier context and is no longer settled.
+5. Run step 1 again right away. Threads settled under an hour ago, archived threads and threads with a running turn are never listed.

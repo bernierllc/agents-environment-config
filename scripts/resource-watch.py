@@ -258,11 +258,26 @@ def proc_argv(pid: int) -> Optional[List[str]]:
 
     ps joins the arguments with spaces, which loses where one ends and the next begins: a path with a
     space or a ' - ' in it, or an argument that merely names a runner, reads like something else."""
+    found = proc_argv_env(pid)
+    return found[0] if found else None
+
+
+def proc_argv_env(pid: int) -> Optional[Tuple[List[str], Optional[List[str]]]]:
+    """(argv, environment entries) of pid, each entry exactly as the process holds it, or None.
+    The environment is None when only it is unreadable (Linux guards it more tightly than argv).
+
+    ps -E joins the environment with spaces too, so a value holding ' NAME=x' reads like a variable."""
     if sys.platform.startswith("linux"):
+        def read(f: str) -> List[str]:
+            return [a.decode(errors="replace") for a in Path(f"/proc/{pid}/{f}").read_bytes().split(b"\0")[:-1]]
         try:
-            return [a.decode(errors="replace") for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]]
+            argv = read("cmdline")
         except OSError:
             return None
+        try:
+            return argv, read("environ")
+        except OSError:
+            return argv, None
     libc = ctypes.CDLL(None, use_errno=True)
     mib = (ctypes.c_int * 3)(1, KERN_PROCARGS2, pid)  # CTL_KERN
     size = ctypes.c_size_t(0)
@@ -278,7 +293,11 @@ def proc_argv(pid: int) -> Optional[List[str]]:
         return None
     # argv starts at the exact padded offset, so an empty argv[0] is kept, not skipped as padding
     args = raw[4 + (path_len + 1 + 7) // 8 * 8:].split(b"\0")
-    return [a.decode(errors="replace") for a in args[:argc]] if len(args) > argc else None
+    if len(args) <= argc:
+        return None
+    env = args[argc:]
+    env = env[:env.index(b"")] if b"" in env else env  # an empty string ends the environment
+    return [a.decode(errors="replace") for a in args[:argc]], [e.decode(errors="replace") for e in env]
 
 
 def is_test_runner(argv: List[str]) -> bool:
