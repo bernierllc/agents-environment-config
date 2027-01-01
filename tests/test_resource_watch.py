@@ -104,6 +104,7 @@ def machine(tmp_path, monkeypatch):
     monkeypatch.setattr(rw, "RESTART_PREFIXES", ())
     monkeypatch.setattr(rw, "ESCALATE_CMD", "")
     monkeypatch.setattr(rw, "GUARDIAN_CMD", "")
+    monkeypatch.setattr(rw, "GUARDIAN_QUEUE", [])
     monkeypatch.setattr(rw, "DRY_RUN", False)
     return calls, logs
 
@@ -824,6 +825,61 @@ def test_no_guardian_cmd_means_banner_only(machine):
     assert rw.main() == 0
     assert not [c for c in calls if c[:2] == ["/bin/bash", "-c"]]
     assert not (logs / "guardian-pings.jsonl").exists()
+
+
+def test_each_thread_reaches_the_guardian(machine, monkeypatch):
+    sent = guardian(machine, monkeypatch)
+    monkeypatch.setattr(rw, "THREAD_ALERT_CMD", "")
+    assert rw.thread_alert("thread:a", 9000, "vitest") and rw.thread_alert("thread:b", 9000, "tsc")
+    assert rw.flush_guardian()
+    assert len(sent) == 2 and "thread:a" in sent[0] and "thread:b" in sent[1]
+
+
+def test_a_sent_alert_forwarded_by_its_own_command_still_reaches_the_guardian(machine, monkeypatch):
+    sent = guardian(machine, monkeypatch)
+    inner = rw.run
+    monkeypatch.setattr(rw, "run", lambda cmd, *a, **k: "" if cmd[2:] == ["alert-cmd"] else inner(cmd, *a, **k))
+    monkeypatch.setattr(rw, "THREAD_ALERT_CMD", "alert-cmd")
+    assert rw.thread_alert("thread:a", 9000, "vitest") and rw.flush_guardian()
+    assert len(sent) == 1 and "THREAD_ALERT_CMD" in sent[0]
+
+
+def test_unreadable_ledger_still_sends_and_fails_the_run(machine, monkeypatch):
+    _, logs = machine
+    sent = guardian(machine, monkeypatch)
+    (logs / "guardian-pings.jsonl").mkdir(parents=True)
+    assert rw.main() == 1
+    assert len(sent) == 1
+
+
+def test_ping_window_starts_when_the_send_finishes(machine, monkeypatch):
+    _, logs = machine
+    clock = [1_000_000.0]
+    monkeypatch.setattr(rw.time, "time", lambda: clock[0])
+    inner = rw.run
+
+    def slow(cmd, *a, **k):
+        if cmd[:2] == ["/bin/bash", "-c"]:
+            clock[0] += 59  # a guardian that takes 59 s to answer
+        return inner(cmd, *a, **k)
+
+    monkeypatch.setattr(rw, "run", slow)
+    monkeypatch.setattr(rw, "GUARDIAN_CMD", "guardian-cmd")
+    rw.queue_guardian("k", "t", "m")
+    assert rw.flush_guardian()
+    assert rw.read_jsonl(logs / "guardian-pings.jsonl", rw.PING_SHAPE) == [{"ts": 1_000_059.0, "title": "k"}]
+
+
+def test_the_ledger_is_reread_at_send_time(machine, monkeypatch):
+    """A record the test guard wrote while this run was working survives this run's write."""
+    _, logs = machine
+    sent = guardian(machine, monkeypatch)
+    rw.queue_guardian("Memory pressure", "Memory pressure", "m")
+    logs.mkdir(parents=True)
+    rw.write_jsonl(logs / "guardian-pings.jsonl", [{"ts": rw.time.time(), "title": "Test run stopped"}])
+    assert rw.flush_guardian() and len(sent) == 1
+    titles = [r["title"] for r in rw.read_jsonl(logs / "guardian-pings.jsonl", rw.PING_SHAPE)]
+    assert titles == ["Test run stopped", "Memory pressure"]
 
 
 def sandboxd_top(mem):

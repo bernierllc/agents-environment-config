@@ -69,6 +69,7 @@ TOP = """PID    MEM   COMMAND
 """
 
 
+REAL_NOTIFY = rw.notify
 REAL_PROC_ARGV = rw.proc_argv  # the autouse fixture below replaces it in every test
 
 
@@ -210,6 +211,7 @@ def guard(tmp_path, monkeypatch):
     monkeypatch.setattr(rw, "LOG_DIR", logs)
     monkeypatch.setattr(rw, "DRY_RUN", False)
     monkeypatch.setattr(rw, "TEST_BUDGET_MB", 5000)
+    monkeypatch.setattr(rw, "GUARDIAN_QUEUE", [])
     return calls, stopped, outputs, logs
 
 
@@ -381,3 +383,23 @@ def test_start_time_of_a_missing_pid_is_none():
     gone = subprocess.Popen(["true"])
     gone.wait(5)
     assert rw.start_time(gone.pid) is None
+
+
+def test_every_stop_happens_before_the_guardian_is_called(guard, monkeypatch):
+    calls, stopped, outputs, _ = guard
+    order = []
+    outputs["osascript"] = ""
+    inner = rw.run
+
+    def recording(cmd, *a, **k):
+        if cmd[:2] == ["/bin/bash", "-c"]:
+            order.append("guardian")
+            return ""
+        return inner(cmd, *a, **k)
+
+    monkeypatch.setattr(rw, "run", recording)
+    monkeypatch.setattr(rw, "notify", REAL_NOTIFY)
+    monkeypatch.setattr(rw, "GUARDIAN_CMD", "guardian-cmd")
+    monkeypatch.setattr(rw, "stop_pids", lambda members: order.append("stop") or True)
+    assert rw.test_guard() == 0
+    assert order == ["stop", "stop", "guardian"]  # one ping: both stops share the subject
