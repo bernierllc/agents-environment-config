@@ -14,8 +14,9 @@ Each run:
    reports; it never kills or stops anything else. Every alert (from any step, the test guard
    included, and escalations or thread alerts sent by their own commands) also goes to
    RESOURCE_WATCH_GUARDIAN_CMD when set (run with bash, report on stdin; e.g.
-   `t3 thread send <thread> -`, so an agent acts on it), at most once per 30 min per subject, sent
-   at the end of the run so it never delays relief.
+   `t3 thread send <thread> -`, so an agent acts on it), at most once per 30 min per subject. Pings
+   are spooled as files and sent by this memory watch at the end of its run, so a slow guardian never
+   delays a test-guard stop, and a failed send is retried next run.
 3b. Reports sandboxd over SANDBOXD_CEILING_MB. It grows when a privacy (TCC) prompt sits unanswered:
    sandboxd waits on tccd for the answer, so every file open it gates queues behind the prompt.
    Motivating incident: 2027-01-01, a headless Chromium on an external volume prompted at 23:57
@@ -88,6 +89,8 @@ THREAD_CEILING_MB = int(_t) if _t.isascii() and _t.isdecimal() and int(_t) > 0 e
 THREAD_ALERT_CMD = os.environ.get("RESOURCE_WATCH_THREAD_ALERT_CMD", "")
 THREAD_REALERT_S = 3600
 GUARDIAN_CMD = os.environ.get("RESOURCE_WATCH_GUARDIAN_CMD", "")
+GUARDIAN_SPOOL_NAME = "guardian-spool"
+GUARDIAN_MAX_AGE_S = 86400  # a ping the guardian could not take for a day is stale; the banner already showed
 GUARDIAN_REPING_S = 1800  # a standing problem pings the guardian at most every 30 min per alert title
 SANDBOXD_CEILING_MB = 150  # sandboxd's own jetsam limit; it idles near 3 MB
 THREAD_ENV = re.compile(r"(?:^|\s)T3CODE_THREAD_ID=(\S+)")
@@ -397,6 +400,7 @@ def is_ts(v) -> bool:
 
 EVENT_SHAPE: Dict[str, Callable[[object], bool]] = {"ts": is_ts, "key": lambda v: isinstance(v, str)}
 PING_SHAPE: Dict[str, Callable[[object], bool]] = {"ts": is_ts, "title": lambda v: isinstance(v, str)}
+SPOOL_SHAPE: Dict[str, Callable[[object], bool]] = {"ts": is_ts, **{k: (lambda v: isinstance(v, str)) for k in ("key", "title", "msg")}}
 SAMPLE_SHAPE: Dict[str, Callable[[object], bool]] = {
     "ts": is_ts,
     "labels": lambda v: isinstance(v, dict) and all(isinstance(k, str) and is_num(n) and n >= 0
@@ -447,72 +451,79 @@ NOTIFY_SCRIPT = ["-e", "on run argv", "-e", "display notification (item 1 of arg
 
 
 def notify(title: str, msg: str, key: str = "") -> bool:
-    """A banner now, plus a guardian ping queued for flush_guardian() (key: what the ping is about; default
-    the title). -> False when the banner failed."""
+    """A banner now, plus a guardian ping spooled for the main run to send (key: what the ping is about;
+    default the title). -> False when the banner failed or the ping could not be spooled."""
     print(f"NOTIFY {title}: {msg}")
     if DRY_RUN:
         return True
-    queue_guardian(key or title, title, msg)
+    spooled = queue_guardian(key or title, title, msg)
     try:
         run(["osascript", *NOTIFY_SCRIPT, msg, title], 15)
-        return True
+        return spooled
     except (subprocess.SubprocessError, OSError) as e:
         print(f"notification failed: {why(e)}", file=sys.stderr)
         return False
 
 
-GUARDIAN_QUEUE: List[Tuple[str, str, str]] = []  # (key, title, msg), sent by flush_guardian() at the end of a run
-
-
-def queue_guardian(key: str, title: str, msg: str) -> None:
-    if GUARDIAN_CMD and not DRY_RUN:
-        GUARDIAN_QUEUE.append((key, title, msg))
+def queue_guardian(key: str, title: str, msg: str) -> bool:
+    """Spool one guardian ping as its own file; flush_guardian() in the main run sends it. On disk, so a failed
+    send is retried next run, and the test guard never waits on the guardian or the main run's lock."""
+    if not GUARDIAN_CMD or DRY_RUN:
+        return True
+    return drop_file(GUARDIAN_SPOOL_NAME, {"ts": time.time(), "key": key, "title": title, "msg": msg})
 
 
 def flush_guardian() -> bool:
-    """Send the queued alerts to RESOURCE_WATCH_GUARDIAN_CMD (run with bash, report on stdin), whoever acts on
-    this machine's alerts (e.g. `t3 thread send <thread> -`), at most once per GUARDIAN_REPING_S per key.
-    Called after a run's own actions, so a slow guardian never delays relief. The ledger lock keeps the main
-    run and the test guard (which skips the main lock) from sending the same key twice.
+    """Send spooled pings to RESOURCE_WATCH_GUARDIAN_CMD (run with bash, report on stdin), whoever acts on this
+    machine's alerts (e.g. `t3 thread send <thread> -`), at most once per GUARDIAN_REPING_S per key. Only the
+    main run calls this, under its lock, so the ledger has one writer. A ping leaves the spool when it is
+    sent or already covered; a failed send stays and is retried next run, up to GUARDIAN_MAX_AGE_S.
     -> False when a send failed or could not be recorded."""
-    queue = GUARDIAN_QUEUE[:]
-    GUARDIAN_QUEUE.clear()
-    if not queue:
+    files = sorted((LOG_DIR / GUARDIAN_SPOOL_NAME).glob("*.json"))
+    if not files:
         return True
-    path = LOG_DIR / "guardian-pings.jsonl"
+    path, ok = LOG_DIR / "guardian-pings.jsonl", True
     try:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        lock = (LOG_DIR / ".guardian.lock").open("a")
-    except OSError as e:
-        print(f"guardian: cannot lock {LOG_DIR}, {len(queue)} alerts not sent: {why(e)}", file=sys.stderr)
-        return False
-    ok = True
-    with lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        sent = read_jsonl(path, PING_SHAPE)
+    except OSError as e:  # send anyway (a duplicate beats a lost alert); the ledger write below fails too
+        print(f"guardian: cannot read {path}: {why(e)}", file=sys.stderr)
+        sent, ok = [], False
+    for f in files:
         try:
-            sent = read_jsonl(path, PING_SHAPE)
-        except OSError as e:  # send anyway (a duplicate beats a lost alert); the write below will fail too
-            print(f"guardian: cannot read {path}: {why(e)}", file=sys.stderr)
-            sent, ok = [], False
-        for key, title, msg in queue:
-            sent = [r for r in sent if time.time() - r["ts"] < GUARDIAN_REPING_S]
-            if any(r["title"] == key for r in sent):
-                print(f"guardian already pinged about '{key}' within {GUARDIAN_REPING_S // 60} min")
-                continue
-            body = (f"MACHINE ALERT from resource-watch on {os.uname().nodename}: {title}: {msg}\n"
-                    f"Find and fix the root cause, then add the protection that stops it recurring. Logs: {LOG_DIR}\n")
-            try:
-                run(["/bin/bash", "-c", GUARDIAN_CMD], 60, stdin=body)
-            except (subprocess.SubprocessError, OSError) as e:
-                print(f"guardian command failed for '{key}': {why(e)}", file=sys.stderr)
-                ok = False
-                continue
-            sent.append({"ts": time.time(), "title": key})  # stamped after delivery, so the window starts then
-            try:
-                write_jsonl(path, sent)
-            except OSError as e:  # sent, so the run still fails loudly; the next run may ping again
-                print(f"guardian ping for '{key}' sent but not recorded in {path}: {why(e)}", file=sys.stderr)
-                ok = False
+            row = json.loads(f.read_text(errors="replace"))
+        except (OSError, json.JSONDecodeError) as e:
+            row = None
+            print(f"guardian: unreadable spooled ping {f}: {why(e)}", file=sys.stderr)
+        if not has_shape(row, SPOOL_SHAPE):
+            print(f"guardian: dropping malformed spooled ping {f}", file=sys.stderr)
+            f.unlink(missing_ok=True)
+            ok = False
+            continue
+        key = row["key"]
+        if time.time() - row["ts"] > GUARDIAN_MAX_AGE_S:
+            print(f"guardian: giving up on '{key}', undelivered for {GUARDIAN_MAX_AGE_S // 3600} h", file=sys.stderr)
+            f.unlink(missing_ok=True)
+            continue
+        sent = [r for r in sent if time.time() - r["ts"] < GUARDIAN_REPING_S]
+        if any(r["title"] == key for r in sent):
+            print(f"guardian already pinged about '{key}' within {GUARDIAN_REPING_S // 60} min")
+            f.unlink(missing_ok=True)
+            continue
+        body = (f"MACHINE ALERT from resource-watch on {os.uname().nodename}: {row['title']}: {row['msg']}\n"
+                f"Find and fix the root cause, then add the protection that stops it recurring. Logs: {LOG_DIR}\n")
+        try:
+            run(["/bin/bash", "-c", GUARDIAN_CMD], 60, stdin=body)
+        except (subprocess.SubprocessError, OSError) as e:
+            print(f"guardian command failed for '{key}', retrying next run: {why(e)}", file=sys.stderr)
+            ok = False
+            continue
+        sent.append({"ts": time.time(), "title": key})  # stamped after delivery, so the window starts then
+        f.unlink(missing_ok=True)
+        try:
+            write_jsonl(path, sent)
+        except OSError as e:  # sent, so the run still fails loudly; the next run may ping again
+            print(f"guardian ping for '{key}' sent but not recorded in {path}: {why(e)}", file=sys.stderr)
+            ok = False
     return ok
 
 
@@ -605,6 +616,8 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> T
         notify("resource-watch", f"'{key}' recurred {count}x in 7d; escalation failed, see {LOG_DIR}",
                key=f"recurring:{key}")
         return False, False
+    # spooled before recording, so a failed log append still reaches the guardian
+    ok = queue_guardian(f"recurring:{key}", "resource-watch", body)
     # at-least-once: recorded only after the command succeeds, so a crash in between can send it
     # twice; a duplicate report beats a lost one
     try:
@@ -612,8 +625,7 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> T
     except OSError as e:  # sent, so still recorded (the escalated: marker stops a resend); the run fails
         print(f"{key} was sent but could not be written to {log}: {why(e)}", file=sys.stderr)
         return True, False
-    queue_guardian(f"recurring:{key}", "resource-watch", f"'{key}' recurred {count}x in 7d; reported via RESOURCE_WATCH_ESCALATE_CMD")
-    return True, True
+    return True, ok
 
 
 def thread_alert(thread_id: str, mb: float, biggest: str) -> bool:
@@ -631,9 +643,7 @@ def thread_alert(thread_id: str, mb: float, biggest: str) -> bool:
     try:
         run(["/bin/bash", "-c", THREAD_ALERT_CMD], 60, stdin=body,
             env={**os.environ, "RESOURCE_WATCH_THREAD_ID": thread_id})
-        queue_guardian(f"thread:{thread_id}", "Agent thread memory",
-                       f"{thread_id} uses {mb / 1024:.1f} GiB; reported via RESOURCE_WATCH_THREAD_ALERT_CMD")
-        return True
+        return queue_guardian(f"thread:{thread_id}", "Agent thread memory", body)
     except (subprocess.SubprocessError, OSError) as e:
         print(f"thread alert command failed for {thread_id}: {why(e)}", file=sys.stderr)
         notify("Agent thread memory", f"{thread_id} uses {mb / 1024:.1f} GiB; alert command failed",
@@ -786,7 +796,7 @@ def run_once() -> int:
         write_jsonl(SAMPLES, samples)
         for path, _ in pending:
             path.unlink(missing_ok=True)  # merged above; a vanished file was merged by an earlier run
-    ok &= flush_guardian()  # last, after the logs are saved, so a slow guardian delays nothing
+    ok &= flush_guardian()  # last, after the logs are saved, so a slow guardian delays nothing; the guard only spools
     return 0 if ok else 1
 
 
@@ -866,11 +876,11 @@ def run_cwd(pid: int) -> str:
         return f"cwd unknown ({why(e)})"
 
 
-def drop_event(row: dict) -> bool:
-    """Write one event as its own file in test-guard-events/, for the main run to merge.
+def drop_file(dir_name: str, row: dict) -> bool:
+    """Write one row as its own file in LOG_DIR/dir_name, for the main run to pick up.
 
     No lock: the main run can hold its lock for minutes, and the guard must never wait on it."""
-    pending = LOG_DIR / PENDING_DIR_NAME
+    pending = LOG_DIR / dir_name
     try:
         pending.mkdir(parents=True, exist_ok=True)
         path = pending / f"{time.time_ns()}-{os.getpid()}.json"
@@ -880,8 +890,12 @@ def drop_event(row: dict) -> bool:
         os.replace(tmp, path)
         return True
     except OSError as e:
-        print(f"test-guard: cannot record event {row}: {e}", file=sys.stderr)
+        print(f"cannot record {row} in {pending}: {e}", file=sys.stderr)
         return False
+
+
+def drop_event(row: dict) -> bool:
+    return drop_file(PENDING_DIR_NAME, row)
 
 
 def read_pending_events() -> List[Tuple[Path, dict]]:
@@ -938,7 +952,6 @@ def test_guard() -> int:
                           "detail": f"{mb:.0f} MB in {where}" + ("" if stopped else ", stop failed")})
         ok &= notify("Test run stopped" if stopped else "Test run would not stop",
                      f"{mb / 1024:.1f} GiB test run in {where}: all test runs were over {TEST_BUDGET_MB / 1024:.0f} GiB")
-    ok &= flush_guardian()  # after every stop, so a slow guardian never delays relief
     return 0 if ok else 1
 
 

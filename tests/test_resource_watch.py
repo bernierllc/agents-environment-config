@@ -104,7 +104,6 @@ def machine(tmp_path, monkeypatch):
     monkeypatch.setattr(rw, "RESTART_PREFIXES", ())
     monkeypatch.setattr(rw, "ESCALATE_CMD", "")
     monkeypatch.setattr(rw, "GUARDIAN_CMD", "")
-    monkeypatch.setattr(rw, "GUARDIAN_QUEUE", [])
     monkeypatch.setattr(rw, "DRY_RUN", False)
     return calls, logs
 
@@ -841,7 +840,7 @@ def test_a_sent_alert_forwarded_by_its_own_command_still_reaches_the_guardian(ma
     monkeypatch.setattr(rw, "run", lambda cmd, *a, **k: "" if cmd[2:] == ["alert-cmd"] else inner(cmd, *a, **k))
     monkeypatch.setattr(rw, "THREAD_ALERT_CMD", "alert-cmd")
     assert rw.thread_alert("thread:a", 9000, "vitest") and rw.flush_guardian()
-    assert len(sent) == 1 and "THREAD_ALERT_CMD" in sent[0]
+    assert len(sent) == 1 and "biggest: vitest" in sent[0]  # the evidence travels with the ping
 
 
 def test_unreadable_ledger_still_sends_and_fails_the_run(machine, monkeypatch):
@@ -871,15 +870,47 @@ def test_ping_window_starts_when_the_send_finishes(machine, monkeypatch):
 
 
 def test_the_ledger_is_reread_at_send_time(machine, monkeypatch):
-    """A record the test guard wrote while this run was working survives this run's write."""
+    """Records already in the ledger survive the write that adds a new one."""
     _, logs = machine
     sent = guardian(machine, monkeypatch)
     rw.queue_guardian("Memory pressure", "Memory pressure", "m")
-    logs.mkdir(parents=True)
     rw.write_jsonl(logs / "guardian-pings.jsonl", [{"ts": rw.time.time(), "title": "Test run stopped"}])
     assert rw.flush_guardian() and len(sent) == 1
     titles = [r["title"] for r in rw.read_jsonl(logs / "guardian-pings.jsonl", rw.PING_SHAPE)]
     assert titles == ["Test run stopped", "Memory pressure"]
+
+
+def test_failed_ping_is_retried_next_run(machine, monkeypatch):
+    _, logs = machine
+    guardian(machine, monkeypatch, fail=True)
+    assert rw.main() == 1
+    assert len(list((logs / rw.GUARDIAN_SPOOL_NAME).glob("*.json"))) == 1  # kept for the retry
+    sent = guardian(machine, monkeypatch)
+    assert rw.main() == 0
+    assert any("Memory pressure" in b for b in sent)
+    assert not list((logs / rw.GUARDIAN_SPOOL_NAME).glob("*.json"))
+
+
+def test_escalation_reaches_the_guardian_with_evidence_even_if_the_log_append_fails(machine, monkeypatch):
+    _, logs = machine
+    sent = guardian(machine, monkeypatch)
+    inner = rw.run
+    monkeypatch.setattr(rw, "run", lambda cmd, *a, **k: "" if cmd[2:] == ["esc-cmd"] else inner(cmd, *a, **k))
+    monkeypatch.setattr(rw, "ESCALATE_CMD", "esc-cmd")
+    logs.mkdir(parents=True)
+    (logs / "recurring.log").write_text("")
+    (logs / "recurring.log").chmod(0o444)  # the append fails
+    assert rw.escalate("pressure", 4, [{"ts": rw.time.time(), "key": "pressure", "detail": "swap 96%"}], []) == (True, False)
+    assert rw.flush_guardian()
+    assert len(sent) == 1 and "swap 96%" in sent[0]
+
+
+def test_stale_pings_are_dropped(machine, monkeypatch):
+    _, logs = machine
+    sent = guardian(machine, monkeypatch)
+    rw.drop_file(rw.GUARDIAN_SPOOL_NAME, {"ts": rw.time.time() - rw.GUARDIAN_MAX_AGE_S - 1, "key": "k", "title": "t", "msg": "m"})
+    assert rw.flush_guardian() and sent == []
+    assert not list((logs / rw.GUARDIAN_SPOOL_NAME).glob("*.json"))
 
 
 def sandboxd_top(mem):

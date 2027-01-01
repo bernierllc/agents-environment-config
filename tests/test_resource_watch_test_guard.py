@@ -211,7 +211,6 @@ def guard(tmp_path, monkeypatch):
     monkeypatch.setattr(rw, "LOG_DIR", logs)
     monkeypatch.setattr(rw, "DRY_RUN", False)
     monkeypatch.setattr(rw, "TEST_BUDGET_MB", 5000)
-    monkeypatch.setattr(rw, "GUARDIAN_QUEUE", [])
     return calls, stopped, outputs, logs
 
 
@@ -385,21 +384,12 @@ def test_start_time_of_a_missing_pid_is_none():
     assert rw.start_time(gone.pid) is None
 
 
-def test_every_stop_happens_before_the_guardian_is_called(guard, monkeypatch):
-    calls, stopped, outputs, _ = guard
-    order = []
+def test_the_guard_spools_guardian_pings_and_never_sends_them(guard, monkeypatch):
+    calls, _, outputs, logs = guard
     outputs["osascript"] = ""
-    inner = rw.run
-
-    def recording(cmd, *a, **k):
-        if cmd[:2] == ["/bin/bash", "-c"]:
-            order.append("guardian")
-            return ""
-        return inner(cmd, *a, **k)
-
-    monkeypatch.setattr(rw, "run", recording)
     monkeypatch.setattr(rw, "notify", REAL_NOTIFY)
     monkeypatch.setattr(rw, "GUARDIAN_CMD", "guardian-cmd")
-    monkeypatch.setattr(rw, "stop_pids", lambda members: order.append("stop") or True)
     assert rw.test_guard() == 0
-    assert order == ["stop", "stop", "guardian"]  # one ping: both stops share the subject
+    assert not [c for c in calls if c[:2] == ["/bin/bash", "-c"]]  # the main run sends; the guard never waits
+    rows = [json.loads(p.read_text()) for p in (logs / rw.GUARDIAN_SPOOL_NAME).glob("*.json")]
+    assert len(rows) == 2 and all(r["key"] == "Test run stopped" for r in rows)
