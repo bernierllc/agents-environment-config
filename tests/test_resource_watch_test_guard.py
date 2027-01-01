@@ -74,8 +74,10 @@ REAL_PROC_ARGV = rw.proc_argv  # the autouse fixture below replaces it in every 
 
 @pytest.fixture(autouse=True)
 def fixture_argv(monkeypatch):
-    """The fixture's processes are not real: their argv is their ps line split on spaces."""
-    argv = {pid: args.split() for pid, (_, _, args) in rw.parse_ps_args(PS).items()}
+    """The fixture's processes are not real: their argv is their ps line split on spaces, and a vitest
+    title is a retitled argv (the title, then the emptied rest)."""
+    argv = {pid: [args.strip(), ""] if rw.VITEST_TITLE.fullmatch(args.strip()) else args.split()
+            for pid, (_, _, args) in rw.parse_ps_args(PS).items()}
     monkeypatch.setattr(rw, "proc_argv", argv.get)
 
 
@@ -109,6 +111,12 @@ def fixture_argv(monkeypatch):
     ("grep vitest", False),
     ("pnpm test", False),  # the script's own node vitest child is the runner
     ("bun test", False),  # bun's own runner: not covered (see the shortcut in the script)
+    ("node --redirect-warnings node_modules/jest/warnings.log server.js", False),  # option value, not entry
+    ("node --inspect-port 9230 node_modules/jest/bin/jest.js --runInBand", True),
+    ("node --some-future-flag node_modules/jest/bin/jest.js", False),  # unknown option: leave it alone
+    ("node --inspect --max-old-space-size=4096 node_modules/.bin/vitest", True),
+    ("node node_modules/jest/../../server.js", False),
+    (["", "node", "node_modules/jest/bin/jest.js"], False),  # empty argv[0]: the script named 'node' runs
     ([], False),
 ])
 def test_a_runner_is_node_or_bun_whose_entry_script_is_vitest_or_jest(argv, expected):
@@ -116,18 +124,44 @@ def test_a_runner_is_node_or_bun_whose_entry_script_is_vitest_or_jest(argv, expe
 
 
 @pytest.mark.parametrize("args,expected", [
-    ("node (vitest)", True),  # Vitest 3+ CLI after it retitles itself
-    ("node (vitest 1)", True),  # a worker: groups under its runner, or stands alone once orphaned
-    ("node (vitest) --inspect", False),
+    (["node (vitest)", "", ""], True),  # Vitest 3+ CLI after it retitles itself
+    (["node (vitest 1)", ""], True),  # a worker: groups under its runner, or stands alone once orphaned
+    (["node (vitest)"], True),
+    (["node", "(vitest)"], False),  # a script file named '(vitest)' has the same ps line
+    (["node (vitest)", "--inspect"], False),
 ])
-def test_vitest_titles_are_roots_without_reading_argv(monkeypatch, args, expected):
-    monkeypatch.setattr(rw, "proc_argv", lambda pid: None)
-    assert rw.is_test_root(1234, args) is expected
+def test_a_vitest_title_counts_only_as_a_retitled_argv(monkeypatch, args, expected):
+    monkeypatch.setattr(rw, "proc_argv", lambda pid: args)
+    assert rw.is_test_root(1234, " ".join(args)) is expected
 
 
 def test_a_process_whose_argv_cannot_be_read_is_not_a_root(monkeypatch):
     monkeypatch.setattr(rw, "proc_argv", lambda pid: None)
     assert rw.is_test_root(1234, "node /repo/node_modules/.bin/vitest") is False
+
+
+def test_argv_of_an_exited_process_is_none():
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    assert REAL_PROC_ARGV(proc.pid) is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Linux lets any user read /proc/1/cmdline")
+def test_argv_of_another_users_process_is_none():
+    assert REAL_PROC_ARGV(1) is None  # launchd, root's: EPERM
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the KERN_PROCARGS2 padding is macOS only")
+def test_real_argv_keeps_an_empty_argv0():
+    proc = subprocess.Popen(["", "30"], executable="/bin/sleep")
+    try:
+        deadline = time.time() + 5
+        while REAL_PROC_ARGV(proc.pid) != ["", "30"] and time.time() < deadline:
+            time.sleep(0.05)
+        assert REAL_PROC_ARGV(proc.pid) == ["", "30"]
+    finally:
+        proc.kill()
+        proc.wait(5)
 
 
 def test_real_argv_keeps_spaces_and_dashes_in_a_path(tmp_path):
@@ -302,7 +336,8 @@ def test_zombies_count_as_stopped():
     assert rw.parse_live_starts(text) == {11: START, 12: START}
 
 
-def test_an_orphaned_worker_is_a_run_of_its_own():
+def test_an_orphaned_worker_is_a_run_of_its_own(monkeypatch):
+    monkeypatch.setattr(rw, "proc_argv", {700: ["node (vitest 3)", ""]}.get)
     procs = rw.parse_ps_args(ps("700 1 node (vitest 3)\n701 700 node /repo/tool.js"))
     top = rw.parse_top("PID    MEM   COMMAND\n700    6G    node\n701    1G    node\n")
     assert [(root, sorted(m)) for root, _, m in rw.test_runs(top, procs)] == [(700, [700, 701])]

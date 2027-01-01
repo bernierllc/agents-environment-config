@@ -85,18 +85,22 @@ TEST_BUDGET_RAW = os.environ.get("RESOURCE_WATCH_TEST_BUDGET_MB", "12288")
 _b = TEST_BUDGET_RAW.strip()
 TEST_BUDGET_MB = int(_b) if _b.isascii() and _b.isdecimal() and int(_b) > 0 else None  # None: exit 1
 TEST_LAUNCHERS = {"node", "bun"}
-# node options whose value is the next argument, so that value is never taken for the entry script.
-# An unknown one only makes a run go unseen, never makes a non-test process look like one.
+# node options before the entry script: those taking the next argument as their value, and those taking
+# none. Any other bare option means the next argument's role is unknown, so the process is not a run: an
+# unlisted option can only make a run go unseen, never make a non-test process look like one.
 NODE_VALUE_FLAGS = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
-                    "--env-file", "--title", "--input-type"}
-# node runs inline code or stdin instead of a script: -e, -p and clusters such as -pe, --eval, --print, '-'
+                    "--env-file", "--title", "--input-type", "--inspect-port", "--redirect-warnings"}
+NODE_BARE_FLAGS = {"--inspect", "--inspect-brk", "--inspect-wait", "--expose-gc", "--no-warnings",
+                   "--no-deprecation", "--trace-warnings", "--trace-deprecation", "--trace-uncaught",
+                   "--enable-source-maps", "--experimental-vm-modules", "--preserve-symlinks",
+                   "--experimental-strip-types", "--no-experimental-strip-types", "--frozen-intrinsics"}
 NODE_EVAL_FLAG = re.compile(r"-[a-zA-Z]*[ep][a-zA-Z]*|--(?:eval|print)(?:=.*)?|-")
 # the entry script is vitest's or jest's own, from node_modules, absolute or relative
 # shortcut: vitest and jest only (what has filled this machine); `bun test`, playwright and mocha are not
 # covered, add them here when one does
 TEST_ENTRY = re.compile(r"(?:^|/)node_modules/(?:\.bin/(?:vitest|jest)$|(?:vitest|jest|jest-cli)/)")
 VITEST_TITLE = re.compile(r"node \(vitest(?: \d+)?\)")  # vitest 3 retitles its CLI and each worker
-KERN_PROCARGS2 = 49  # macOS sysctl: argc, then the exec path, then each argument NUL-terminated
+KERN_PROCARGS2 = 49  # macOS sysctl: argc, the exec path NUL-padded to 8 bytes, then each argument
 C_LOCALE = {**os.environ, "LC_ALL": "C"}  # lstart is five words only in the C locale
 TERM_GRACE_S = 5
 PENDING_DIR_NAME = "test-guard-events"
@@ -265,9 +269,12 @@ def proc_argv(pid: int) -> Optional[List[str]]:
         return None
     raw = buf.raw[:size.value]
     argc = int.from_bytes(raw[:4], sys.byteorder)
-    rest = raw[4:]
-    rest = rest[rest.find(b"\0"):].lstrip(b"\0")  # skip the exec path and its padding
-    return [a.decode(errors="replace") for a in rest.split(b"\0")[:argc]]
+    path_len = raw.find(b"\0", 4) - 4
+    if path_len < 0:
+        return None
+    # argv starts at the exact padded offset, so an empty argv[0] is kept, not skipped as padding
+    args = raw[4 + (path_len + 1 + 7) // 8 * 8:].split(b"\0")
+    return [a.decode(errors="replace") for a in args[:argc]] if len(args) > argc else None
 
 
 def is_test_runner(argv: List[str]) -> bool:
@@ -280,12 +287,13 @@ def is_test_runner(argv: List[str]) -> bool:
     while i < len(argv):
         w = argv[i]
         if w == "--":
-            return i + 1 < len(argv) and bool(TEST_ENTRY.search(argv[i + 1]))
-        if NODE_EVAL_FLAG.fullmatch(w):
+            return i + 1 < len(argv) and bool(TEST_ENTRY.search(os.path.normpath(argv[i + 1])))
+        if not w.startswith("-"):
+            return bool(TEST_ENTRY.search(os.path.normpath(w)))  # normpath: node_modules/jest/../../x.js is x.js
+        if NODE_EVAL_FLAG.fullmatch(w) or not (w in NODE_VALUE_FLAGS or w in NODE_BARE_FLAGS
+                                               or w.startswith("--") and "=" in w):
             return False
         i += 2 if w in NODE_VALUE_FLAGS else 1
-        if not w.startswith("-"):
-            return bool(TEST_ENTRY.search(w))
     return False
 
 
@@ -293,12 +301,15 @@ def is_test_root(pid: int, args: str) -> bool:
     """A process vitest 3 retitled ('node (vitest)', 'node (vitest 1)'), or a runner by its real argv.
     A worker groups under its runner; one orphaned by a stopped runner is a run of its own, so it cannot
     outlive the sweep."""
-    if VITEST_TITLE.fullmatch(args.strip()):
-        return True
     if "vitest" not in args and "jest" not in args:  # skip reading argv for the other few hundred processes
         return False
     argv = proc_argv(pid)
-    return argv is not None and is_test_runner(argv)
+    if not argv:
+        return False
+    # a real retitle overwrites the whole argv area: the title, then empty strings (not node '(vitest)')
+    if VITEST_TITLE.fullmatch(argv[0]) and not any(argv[1:]):
+        return True
+    return is_test_runner(argv)
 
 
 def test_runs(top: Dict[int, Tuple[float, str]],
