@@ -45,6 +45,7 @@ sampled, a setting is invalid, or the lock holder looks wedged.
 
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import json
 import math
@@ -84,14 +85,18 @@ TEST_BUDGET_RAW = os.environ.get("RESOURCE_WATCH_TEST_BUDGET_MB", "12288")
 _b = TEST_BUDGET_RAW.strip()
 TEST_BUDGET_MB = int(_b) if _b.isascii() and _b.isdecimal() and int(_b) > 0 else None  # None: exit 1
 TEST_LAUNCHERS = {"node", "bun"}
-# The runner's own script inside node_modules, found anywhere in the command line, so a project path with
-# spaces still matches. npx, npm exec and pnpm exec start this same script as a child, so that child is the run.
+# node options whose value is the next argument, so that value is never taken for the entry script.
+# An unknown one only makes a run go unseen, never makes a non-test process look like one.
+NODE_VALUE_FLAGS = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions",
+                    "--env-file", "--title", "--input-type"}
+# node runs inline code or stdin instead of a script: -e, -p and clusters such as -pe, --eval, --print, '-'
+NODE_EVAL_FLAG = re.compile(r"-[a-zA-Z]*[ep][a-zA-Z]*|--(?:eval|print)(?:=.*)?|-")
+# the entry script is vitest's or jest's own, from node_modules, absolute or relative
 # shortcut: vitest and jest only (what has filled this machine); `bun test`, playwright and mocha are not
 # covered, add them here when one does
-TEST_ENTRY = re.compile(r"/node_modules/(?:\.bin/(?:vitest|jest)(?=\s|$)|(?:vitest|jest|jest-cli)/)")
-# node runs inline code or stdin: -e, -p and clusters such as -pe, --eval, --print, or a bare '-'
-NODE_EVAL_FLAG = re.compile(r"(?:^|\s)(?:-[a-zA-Z]*[ep][a-zA-Z]*|--eval|--print|-)(?:=|\s|$)")
+TEST_ENTRY = re.compile(r"(?:^|/)node_modules/(?:\.bin/(?:vitest|jest)$|(?:vitest|jest|jest-cli)/)")
 VITEST_TITLE = re.compile(r"node \(vitest(?: \d+)?\)")  # vitest 3 retitles its CLI and each worker
+KERN_PROCARGS2 = 49  # macOS sysctl: argc, then the exec path, then each argument NUL-terminated
 C_LOCALE = {**os.environ, "LC_ALL": "C"}  # lstart is five words only in the C locale
 TERM_GRACE_S = 5
 PENDING_DIR_NAME = "test-guard-events"
@@ -240,18 +245,60 @@ def parse_ps_args(text: str) -> Dict[int, Tuple[int, str, str]]:
     return out
 
 
-def is_test_runner(args: str) -> bool:
-    """node or bun running vitest's or jest's own script from node_modules, or a process vitest 3 retitled
-    ('node (vitest)', 'node (vitest 1)'). An argument that merely names one (a config file, a shell's
-    command line, inline or stdin code that mentions it) is not. A worker groups under its runner; a
-    worker orphaned by a stopped runner is a run of its own, so it cannot outlive the sweep."""
+def proc_argv(pid: int) -> Optional[List[str]]:
+    """pid's real argument list, or None when it cannot be read (gone, or another user's).
+
+    ps joins the arguments with spaces, which loses where one ends and the next begins: a path with a
+    space or a ' - ' in it, or an argument that merely names a runner, reads like something else."""
+    if sys.platform.startswith("linux"):
+        try:
+            return [a.decode(errors="replace") for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]]
+        except OSError:
+            return None
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, KERN_PROCARGS2, pid)  # CTL_KERN
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+        return None
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+        return None
+    raw = buf.raw[:size.value]
+    argc = int.from_bytes(raw[:4], sys.byteorder)
+    rest = raw[4:]
+    rest = rest[rest.find(b"\0"):].lstrip(b"\0")  # skip the exec path and its padding
+    return [a.decode(errors="replace") for a in rest.split(b"\0")[:argc]]
+
+
+def is_test_runner(argv: List[str]) -> bool:
+    """node or bun whose entry script is vitest's or jest's own from node_modules. A script that only
+    passes one along (a server given --runner .../jest.js), inline or stdin code, and a shell's command
+    line are not."""
+    if not argv or os.path.basename(argv[0]) not in TEST_LAUNCHERS:
+        return False
+    i = 1
+    while i < len(argv):
+        w = argv[i]
+        if w == "--":
+            return i + 1 < len(argv) and bool(TEST_ENTRY.search(argv[i + 1]))
+        if NODE_EVAL_FLAG.fullmatch(w):
+            return False
+        i += 2 if w in NODE_VALUE_FLAGS else 1
+        if not w.startswith("-"):
+            return bool(TEST_ENTRY.search(w))
+    return False
+
+
+def is_test_root(pid: int, args: str) -> bool:
+    """A process vitest 3 retitled ('node (vitest)', 'node (vitest 1)'), or a runner by its real argv.
+    A worker groups under its runner; one orphaned by a stopped runner is a run of its own, so it cannot
+    outlive the sweep."""
     if VITEST_TITLE.fullmatch(args.strip()):
         return True
-    words = args.split(None, 1)
-    m = TEST_ENTRY.search(args)
-    if not words or os.path.basename(words[0]) not in TEST_LAUNCHERS or not m:
+    if "vitest" not in args and "jest" not in args:  # skip reading argv for the other few hundred processes
         return False
-    return not NODE_EVAL_FLAG.search(args[len(words[0]):m.start()])
+    argv = proc_argv(pid)
+    return argv is not None and is_test_runner(argv)
 
 
 def test_runs(top: Dict[int, Tuple[float, str]],
@@ -261,7 +308,7 @@ def test_runs(top: Dict[int, Tuple[float, str]],
     A run is its topmost runner (e.g. `npx vitest` over `node vitest`) plus every process under it, so
     workers, shells and child tools count and are stopped together. A process top did not list (born
     since) counts 0 MB until the next run."""
-    roots = {pid for pid, (_, _, args) in procs.items() if is_test_runner(args)}
+    roots = {pid for pid, (_, _, args) in procs.items() if is_test_root(pid, args)}
     runs: Dict[int, Dict[int, str]] = {}
     for pid in procs:
         top_root, cur, seen = None, pid, set()

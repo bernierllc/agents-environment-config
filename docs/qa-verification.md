@@ -240,9 +240,9 @@ Use a throwaway `HOME` (for example `HOME=$(mktemp -d)`) so your real links are 
 
 ## Test-run memory guard (`scripts/resource-watch.py --test-guard`)
 
-Use a temporary `RESOURCE_WATCH_DIR` and never point it at the real log folder. The fake runner below is a plain node script, so nothing real is stopped.
+Use a temporary `RESOURCE_WATCH_DIR` and never point it at the real log folder. The budget below applies to every test run on the machine, not only the fake one, so first run `RESOURCE_WATCH_DRY_RUN=1 RESOURCE_WATCH_TEST_BUDGET_MB=1 python3 scripts/resource-watch.py --test-guard` before starting the fakes: if it prints any `DRY-RUN would:` line, another test run is going, so wait for it to finish before step 3.
 
-1. Make `"$TMP/Project With Spaces/node_modules/.bin/vitest"` containing `setTimeout(()=>{},60000)` and start it with `node`. Also start `node -pe 'vitest = 0; setTimeout(()=>{},60000)'` and `node server.js --config vitest.config.ts` (any long-running script).
+1. Make `"$TMP/Project With Spaces/node_modules/.bin/vitest"` containing `setTimeout(()=>{},60000)` and start it with `node`. Also start `node -pe 'vitest = 0; setTimeout(()=>{},60000)'` and a long-running `node server.js --runner node_modules/jest/bin/jest.js`.
 2. Run `RESOURCE_WATCH_DRY_RUN=1 RESOURCE_WATCH_TEST_BUDGET_MB=1 python3 scripts/resource-watch.py --test-guard`. It prints one `DRY-RUN would:` line for the fake vitest, names its folder, exits 0, writes no files and lists neither of the other two processes.
 3. Without `RESOURCE_WATCH_DRY_RUN`, the same command stops the fake vitest (SIGTERM, then SIGKILL after 5 seconds), shows a "Test run stopped" notification and leaves one `.json` file in `test-guard-events/`. The other two keep running.
 4. Run the memory watch (`python3 scripts/resource-watch.py`) with the same log dir: the event appears once in `events.jsonl` and the `test-guard-events/` file is gone.

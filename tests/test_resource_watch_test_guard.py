@@ -69,37 +69,80 @@ TOP = """PID    MEM   COMMAND
 """
 
 
-@pytest.mark.parametrize("args,expected", [
+REAL_PROC_ARGV = rw.proc_argv  # the autouse fixture below replaces it in every test
+
+
+@pytest.fixture(autouse=True)
+def fixture_argv(monkeypatch):
+    """The fixture's processes are not real: their argv is their ps line split on spaces."""
+    argv = {pid: args.split() for pid, (_, _, args) in rw.parse_ps_args(PS).items()}
+    monkeypatch.setattr(rw, "proc_argv", argv.get)
+
+
+@pytest.mark.parametrize("argv,expected", [
     ("node /repo/node_modules/.bin/vitest run", True),
     ("/opt/homebrew/bin/node /repo/node_modules/vitest/vitest.mjs", True),
+    ("node node_modules/jest/bin/jest.js --runInBand", True),  # relative, as Jest's troubleshooting docs run it
+    ("node node_modules/.bin/vitest", True),
+    ("node -- /repo/node_modules/.bin/vitest", True),
     ("npx vitest", False),  # its node child running node_modules/.bin/vitest is the run
     ("npm exec --yes -- vitest run", False),
     ("pnpm exec jest --ci", False),
     ("bun /repo/node_modules/.bin/vitest", True),
     ("node -r ts-node/register /repo/node_modules/.bin/jest", True),
+    ("node --env-file .env /repo/node_modules/.bin/vitest", True),
     ("node --max-old-space-size=4096 /repo/node_modules/jest-cli/bin/jest.js", True),
     ("node /repo/server.js --config /repo/vitest.config.ts", False),
+    ("node /repo/server.js --runner /repo/node_modules/jest/bin/jest.js", False),  # only passes a runner along
     ("node /repo/server.js --name vitest-dashboard", False),
-    ("node (vitest)", True),  # Vitest 3+ CLI after it retitles itself
-    ("node (vitest 1)", True),  # a worker: groups under its runner, or stands alone once orphaned
-    ("node (vitest) --inspect", False),
     ("node - vitest", False),  # stdin program given 'vitest' as an argument
     ("node -e 0 /repo/node_modules/.bin/vitest", False),
     ("node --eval=0 vitest", False),
     ("node -p 1 jest", False),
-    ("node -pe 'vitest = 0' /repo/node_modules/.bin/vitest", False),
+    (["node", "-pe", "vitest = 0", "/repo/node_modules/.bin/vitest"], False),
     ("node -r ts-node/register -pe 0 /repo/node_modules/jest/bin/jest.js", False),
-    ("node /work/Project With Spaces/node_modules/.bin/vitest run", True),
-    ("node /work/Project With Spaces/node_modules/vitest/dist/workers/forks.js", True),
+    (["node", "/work/Project With Spaces/node_modules/.bin/vitest", "run"], True),
+    (["node", "/tmp/Project - Copy/node_modules/vitest/vitest.mjs"], True),  # ' - ' inside a path is not stdin
     ("node /repo/node_modules/.bin/vitest-dashboard", False),
     ("node /repo/node_modules/jest-worker/build/processChild.js", False),
-    ("/bin/bash -c npx vitest run", False),
+    (["/bin/bash", "-c", "npx vitest run"], False),
     ("grep vitest", False),
     ("pnpm test", False),  # the script's own node vitest child is the runner
     ("bun test", False),  # bun's own runner: not covered (see the shortcut in the script)
+    ([], False),
 ])
-def test_a_runner_is_a_launcher_whose_entry_point_is_vitest_or_jest(args, expected):
-    assert rw.is_test_runner(args) is expected
+def test_a_runner_is_node_or_bun_whose_entry_script_is_vitest_or_jest(argv, expected):
+    assert rw.is_test_runner(argv.split() if isinstance(argv, str) else argv) is expected
+
+
+@pytest.mark.parametrize("args,expected", [
+    ("node (vitest)", True),  # Vitest 3+ CLI after it retitles itself
+    ("node (vitest 1)", True),  # a worker: groups under its runner, or stands alone once orphaned
+    ("node (vitest) --inspect", False),
+])
+def test_vitest_titles_are_roots_without_reading_argv(monkeypatch, args, expected):
+    monkeypatch.setattr(rw, "proc_argv", lambda pid: None)
+    assert rw.is_test_root(1234, args) is expected
+
+
+def test_a_process_whose_argv_cannot_be_read_is_not_a_root(monkeypatch):
+    monkeypatch.setattr(rw, "proc_argv", lambda pid: None)
+    assert rw.is_test_root(1234, "node /repo/node_modules/.bin/vitest") is False
+
+
+def test_real_argv_keeps_spaces_and_dashes_in_a_path(tmp_path):
+    script = tmp_path / "Project - Copy With Spaces" / "node_modules" / ".bin" / "vitest"
+    script.parent.mkdir(parents=True)
+    script.write_text("import time\ntime.sleep(30)\n")
+    proc = subprocess.Popen([sys.executable, str(script), "run"])
+    try:
+        deadline = time.time() + 5
+        while REAL_PROC_ARGV(proc.pid) != [sys.executable, str(script), "run"] and time.time() < deadline:
+            time.sleep(0.05)  # the child has forked but not exec'd yet
+        assert REAL_PROC_ARGV(proc.pid) == [sys.executable, str(script), "run"]
+    finally:
+        proc.kill()
+        proc.wait(5)
 
 
 def test_runs_hold_every_descendant_of_their_topmost_runner_biggest_first():
