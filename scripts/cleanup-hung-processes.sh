@@ -2,7 +2,7 @@
 # Cleanup hung processes and Docker resources.
 # Only kills actually hung/unresponsive processes, not active ones.
 # Safe to run from Raycast or CLI.
-# Exit codes: 0 ok; 1 a Colima restart failed; 3 free space is still under
+# Exit codes: 0 ok; 1 a Colima restart failed or a setting such as CLEANUP_TMP_DAYS is invalid; 3 free space is still under
 # CLEANUP_MIN_FREE_PERCENT (default 15) after cleanup. See low_disk_check.
 
 
@@ -182,6 +182,7 @@ low_disk_check() {
 # interrupted run still brings Colima back.
 COLIMA_STOPPED_BY_US=0
 RESTART_FAILED=0
+CONFIG_FAILED=0  # a setting such as CLEANUP_TMP_DAYS was invalid
 LOW_DISK=0
 
 # Start Colima again. Containers are not started here: the daemon restarts
@@ -271,6 +272,120 @@ prune_updater_staging() {
             rm -rf "$staged" || echo "    (could not remove $staged)"
         done
     done
+}
+
+# Start times (epoch seconds) of running Google Chrome browser processes, one per
+# line. Helpers have other names, so this matches only the browser. Computed as now
+# minus elapsed time, so time zones, DST and locale can't shift it. Fails when ps
+# fails or an elapsed time can't be read, so a broken read never looks like "no
+# Chrome running".
+chrome_start_epochs() {
+    local out now
+    now=$(date +%s)
+    out=$(LC_ALL=C ps -axo etime=,comm=) || return 1
+    awk -v now="$now" '{e=$1; $1=""; sub(/^ /, "")} $0 ~ /\/Google Chrome$/ {
+        d=0; if (e ~ /-/) {split(e, a, "-"); d=a[1]; e=a[2]}
+        n=split(e, f, ":"); if (n < 2 || n > 3 || e !~ /^[0-9:]+$/) {bad=1; next}
+        s=f[n] + 60*f[n-1] + (n == 3 ? 3600*f[1] : 0) + 86400*d
+        print now - s
+    } END {exit bad}' <<<"$out"
+}
+
+# Chrome copies itself into code_sign_clone.XXXXXX (~1.5GB, an APFS clone that
+# stops sharing blocks once Chrome updates) at every launch, including a launch
+# that only hands off to a running Chrome, and a Chrome that is killed instead of
+# quit leaves its copy behind: 129GB of them once. Each browser process makes its
+# copy once, as it starts (Chromium code_sign_clone_manager.mm). The copy's main
+# executable is a hard link to the installed app, so lsof can't tell copies apart;
+# a copy is live when a running Chrome started up to 5 minutes before it was made.
+# Copies younger than 10 minutes are left for a Chrome that is still starting.
+# Usage: prune_chrome_code_sign_clones DIR
+prune_chrome_code_sign_clones() {
+    local root="$1" starts clone birth s live now
+    [ -d "$root" ] || return 0
+    starts=$(chrome_start_epochs) || { echo "  Skipping Chrome copies: could not list running Chrome processes"; return 0; }
+    now=$(date +%s)
+    for clone in "$root"/code_sign_clone.*; do
+        [ -d "$clone" ] || continue
+        birth=$(stat -f %B "$clone" 2>/dev/null) || { echo "  (could not read the creation time of $clone)"; continue; }
+        [ $((now - birth)) -ge 600 ] || continue
+        live=0
+        for s in $starts; do
+            [ "$birth" -ge "$s" ] && [ "$birth" -le $((s + 300)) ] && live=1
+        done
+        if [ "$live" = 1 ]; then
+            echo "  Keeping Chrome copy $clone (its Chrome is running)"; continue
+        fi
+        echo "  Removing leftover Chrome copy $clone ($(du -sh "$clone" 2>/dev/null | awk '{print $1}'))"
+        rm -rf "$clone" || echo "    (could not remove $clone)"
+    done
+}
+
+# Days a temp dir must sit untouched before it counts as stale: CLEANUP_TMP_DAYS
+# (default 7), raised to one more than the age in days of the longest-running
+# agent session, so nothing a live session made can qualify.
+stale_tmp_days() {
+    local days="${CLEANUP_TMP_DAYS:-7}" pid etime d
+    case "$days" in ''|*[!0-9]*) echo "CLEANUP_TMP_DAYS must be a whole number (got '$days')" >&2; return 1 ;; esac
+    days=$((10#$days))
+    [ "$days" -ge 1 ] || { echo "CLEANUP_TMP_DAYS must be at least 1 (got '$days')" >&2; return 1; }
+    while read -r pid; do
+        etime=$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ')
+        [[ "$etime" =~ ^([0-9]+)- ]] || continue
+        d=$((10#${BASH_REMATCH[1]} + 1))
+        [ "$d" -gt "$days" ] && days=$d
+    done < <(pgrep -a -x claude 2>/dev/null || true)  # -a: include the session running this script
+    echo "$days"
+}
+
+# True when DIR may still be in use by recency: anything under it (the dir itself
+# included) was modified or had its inode changed within DAYS days, or find could
+# not read all of it. ctime catches copies that keep old mtimes (cp -p, tar, rsync -a).
+tmp_dir_recent() {
+    local out
+    out=$(find "$1" \( -mtime "-$2" -o -ctime "-$2" \) -print -quit 2>/dev/null) || return 0
+    [ -n "$out" ]
+}
+
+# Reports top-level dirs in the user temp dir with nothing modified in
+# stale_tmp_days days, no open file under them and no process working in them.
+# Report-only: they can belong to any app or hold unpushed git work, and deletion
+# belongs to the single gate in plans/2026-12-26-scratch-dir-sweep.md.
+# Returns 1 when CLEANUP_TMP_DAYS is invalid.
+# Usage: report_stale_tmp DIR
+report_stale_tmp() {
+    local root="${1%/}" days cwds dir
+    [ -d "$root" ] || return 0
+    days=$(stale_tmp_days) || return 1
+    if ! lsof -t -p $$ 2>/dev/null | grep -qx "$$"; then
+        echo "  Skipping temp dirs: lsof is missing or cannot list open files"; return 0
+    fi
+    cwds=$(lsof -a -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')
+    for dir in "$root"/*/; do
+        dir="${dir%/}"
+        [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+        tmp_dir_recent "$dir" "$days" && continue
+        # a listening unix socket shows up in neither lsof +D nor a cwd
+        if find "$dir" -type s -print -quit 2>/dev/null | grep -q .; then
+            echo "  Keeping temp dir $dir (holds a socket)"; continue
+        fi
+        # cwds come from lsof as /private/var/...; compare with and without the prefix
+        if awk -v d="${dir#/private}" '{p=$0; sub(/^\/private/, "", p)} p == d || index(p, d "/") == 1 {f=1} END {exit !f}' <<<"$cwds"; then
+            echo "  Keeping temp dir $dir (a process is working in it)"; continue
+        fi
+        if lsof -t +D "$dir" 2>/dev/null | grep -q .; then  # exit code is unreliable on macOS
+            echo "  Keeping temp dir $dir (in use)"; continue
+        fi
+        echo "  [REPORT] stale temp dir $dir ($(du -sh "$dir" 2>/dev/null | awk '{print $1}'), untouched ${days}d+)"
+    done
+}
+
+# Usage: user_temp_cleanup USER_TMP   (the .../T dir from getconf DARWIN_USER_TEMP_DIR)
+user_temp_cleanup() {
+    local tmp="${1%/}"
+    # Chrome keeps its launch copies in the sibling X dir, not in T
+    prune_chrome_code_sign_clones "${CLEANUP_CHROME_CLONE_DIR:-${tmp%/T}/X/com.google.Chrome.code_sign_clone}"
+    report_stale_tmp "$tmp"
 }
 
 on_exit() {
@@ -567,6 +682,14 @@ done
 echo ""
 echo "  Claude cleanup: $CLAUDE_CLEANED items cleaned"
 
+# User temp dirs (macOS only: they live under /var/folders)
+if USER_TMP=$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null) && [ -n "$USER_TMP" ]; then
+    echo ""
+    echo "Starting temp directory cleanup..."
+    echo "================================="
+    user_temp_cleanup "$USER_TMP" || CONFIG_FAILED=1
+fi
+
 # Package manager and system cache cleanup
 echo ""
 echo "Starting package manager cache cleanup..."
@@ -634,7 +757,7 @@ echo "All cleanup tasks complete"
 echo "Free space: $((FREE_AFTER_KB / GIB)) GiB (was $((FREE_BEFORE_KB / GIB)) GiB, change $(((FREE_AFTER_KB - FREE_BEFORE_KB) / GIB)) GiB)"
 echo "================================="
 
-if [ "$RESTART_FAILED" != 0 ]; then
+if [ "$RESTART_FAILED" != 0 ] || [ "$CONFIG_FAILED" != 0 ]; then
     exit 1
 fi
 # Exit 3: cleanup finished but the disk is still under the free-space threshold.
