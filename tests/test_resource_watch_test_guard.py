@@ -81,7 +81,12 @@ TOP = """PID    MEM   COMMAND
     ("node /repo/server.js --config /repo/vitest.config.ts", False),
     ("node /repo/server.js --name vitest-dashboard", False),
     ("node (vitest)", True),  # Vitest 3+ CLI after it retitles itself
-    ("node (vitest 1)", False),  # a worker: found as a descendant of its runner, never as a root
+    ("node (vitest 1)", True),  # a worker: groups under its runner, or stands alone once orphaned
+    ("node (vitest) --inspect", False),
+    ("node - vitest", False),  # stdin program given 'vitest' as an argument
+    ("node -e 0 /repo/node_modules/.bin/vitest", False),
+    ("node --eval=0 vitest", False),
+    ("node -p 1 jest", False),
     ("/bin/bash -c npx vitest run", False),
     ("grep vitest", False),
     ("pnpm test", False),  # the script's own node vitest child is the runner
@@ -246,3 +251,42 @@ def test_stop_pids_keeps_going_past_a_pid_it_may_not_signal(monkeypatch):
 def test_zombies_count_as_stopped():
     text = f"  10 Z    {START}\n  11 S+   {START}\n  12 R    {START}\n"
     assert rw.parse_live_starts(text) == {11: START, 12: START}
+
+
+def test_an_orphaned_worker_is_a_run_of_its_own():
+    procs = rw.parse_ps_args(ps("700 1 node (vitest 3)\n701 700 node /repo/tool.js"))
+    top = rw.parse_top("PID    MEM   COMMAND\n700    6G    node\n701    1G    node\n")
+    assert [(root, sorted(m)) for root, _, m in rw.test_runs(top, procs)] == [(700, [700, 701])]
+
+
+def test_the_guard_reads_ps_in_the_c_locale(monkeypatch):
+    envs = []
+
+    def fake_run(cmd, timeout=60, stdin=None, env=None):
+        envs.append((cmd[0], (env or {}).get("LC_ALL")))
+        return ""
+
+    monkeypatch.setattr(rw, "run", fake_run)
+    monkeypatch.setattr(rw, "TEST_BUDGET_MB", 1)
+    rw.start_times()
+    rw.start_time(1)
+    assert rw.test_guard() == 0
+    assert envs == [("ps", "C")] * 3
+
+
+def test_stop_pids_rechecks_each_pid_right_before_signalling_it(monkeypatch):
+    """pid 20 passes the batch check, then is freed and reused after pid 10's signal."""
+    monkeypatch.setattr(rw, "TERM_GRACE_S", 0)
+    monkeypatch.setattr(rw.time, "sleep", lambda s: None)
+    monkeypatch.setattr(rw, "start_times", lambda: {10: START, 20: START})
+    monkeypatch.setattr(rw, "start_time", lambda pid: START if pid == 10 else "Mon Jan  1 00:00:00 2001")
+    sent = []
+    monkeypatch.setattr(rw.os, "kill", lambda pid, sig: sent.append(pid))
+    assert rw.stop_pids({10: START, 20: START}) is False  # the fake start_times still lists both
+    assert 20 not in sent and sent == [10, 10]
+
+
+def test_start_time_of_a_missing_pid_is_none():
+    gone = subprocess.Popen(["true"])
+    gone.wait(5)
+    assert rw.start_time(gone.pid) is None

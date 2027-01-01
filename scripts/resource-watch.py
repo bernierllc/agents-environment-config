@@ -90,7 +90,10 @@ NODE_VALUE_FLAGS = {"-r", "--require", "--import", "--loader", "--experimental-l
 # covered, add them here when one does
 TEST_ENTRY = re.compile(r"(?:^|/)(?:vitest|jest)(?:\.[cm]?js)?$|/node_modules/(?:vitest|jest|jest-cli)/")
 # Vitest 3+ retitles its CLI process to this (its workers to "node (vitest N)"), and ps shows the new title
-VITEST_CLI_TITLE = "node (vitest)"
+VITEST_TITLE = re.compile(r"node \(vitest(?: \d+)?\)")  # vitest 3 retitles its CLI and each worker
+# node runs stdin or inline code here, so a later word is that program's argument, not an entry point
+NODE_EVAL_FLAGS = {"-", "-e", "--eval", "-p", "--print"}
+C_LOCALE = {**os.environ, "LC_ALL": "C"}  # lstart is five words only in the C locale
 TERM_GRACE_S = 5
 PENDING_DIR_NAME = "test-guard-events"
 
@@ -239,10 +242,11 @@ def parse_ps_args(text: str) -> Dict[int, Tuple[int, str, str]]:
 
 
 def is_test_runner(args: str) -> bool:
-    """A launcher whose entry point is vitest or jest. An argument that merely names one (a config file,
-    a shell's command line, a worker's title like 'node (vitest 1)') is not; workers are found as
-    descendants of their runner instead."""
-    if args.strip() == VITEST_CLI_TITLE:
+    """A launcher whose entry point is vitest or jest, or a process vitest 3 retitled ('node (vitest)',
+    'node (vitest 1)'). An argument that merely names one (a config file, a shell's command line, stdin
+    or --eval code given 'vitest' as an argument) is not. A worker groups under its runner; a worker
+    orphaned by a stopped runner is a run of its own, so it cannot outlive the sweep."""
+    if VITEST_TITLE.fullmatch(args.strip()):
         return True
     words = args.split()
     if not words or os.path.basename(words[0]) not in TEST_LAUNCHERS:
@@ -250,6 +254,8 @@ def is_test_runner(args: str) -> bool:
     i = 1
     while i < len(words):
         w = words[i]
+        if w in NODE_EVAL_FLAGS or w.startswith(("--eval=", "--print=")):
+            return False
         if w in NODE_VALUE_FLAGS:
             i += 2
         elif w.startswith("-") or w in TEST_SUBCOMMANDS:
@@ -653,7 +659,15 @@ def parse_live_starts(text: str) -> Dict[int, str]:
 
 def start_times() -> Dict[int, str]:
     """{pid: start time} for every live process now."""
-    return parse_live_starts(run(["ps", "-axo", "pid=,stat=,lstart="]))
+    return parse_live_starts(run(["ps", "-axo", "pid=,stat=,lstart="], env=C_LOCALE))
+
+
+def start_time(pid: int) -> Optional[str]:
+    """pid's start time now, or None when it is gone (ps -p exits 1 for a missing pid)."""
+    try:
+        return parse_live_starts(run(["ps", "-o", "pid=,stat=,lstart=", "-p", str(pid)], env=C_LOCALE)).get(pid)
+    except subprocess.CalledProcessError:
+        return None
 
 
 def stop_pids(members: Dict[int, str]) -> bool:
@@ -669,6 +683,11 @@ def stop_pids(members: Dict[int, str]) -> bool:
     def signal_all(pids: List[int], sig: int) -> None:
         nonlocal ok
         for pid in pids:
+            # re-checked per pid: an earlier signal can free a pid that a batch check passed.
+            # shortcut: a gap of one ps call remains, since macOS has no pidfd; a launcher that owns
+            # its test run and signals its own children would close it.
+            if start_time(pid) != members[pid]:
+                continue
             try:
                 os.kill(pid, sig)
             except ProcessLookupError:  # exited since the check: nothing to stop
@@ -712,7 +731,8 @@ def drop_event(row: dict) -> bool:
         pending.mkdir(parents=True, exist_ok=True)
         path = pending / f"{time.time_ns()}-{os.getpid()}.json"
         tmp = path.with_suffix(".tmp")  # the main run reads only *.json, so it never sees half a file
-        tmp.write_text(json.dumps(row))
+        # the id keeps two same-second stops of equal size apart when the main run de-duplicates
+        tmp.write_text(json.dumps({**row, "id": path.stem}))
         os.replace(tmp, path)
         return True
     except OSError as e:
@@ -743,10 +763,10 @@ def test_guard() -> int:
         return 1
     ps = ["ps", "-axo", "pid=,ppid=,lstart=,args="]
     try:
-        if not test_runs({}, parse_ps_args(run(ps))):
+        if not test_runs({}, parse_ps_args(run(ps, env=C_LOCALE))):
             return 0  # the common case: no top call, so a 60 s interval costs next to nothing
         top = parse_top(run(["top", "-l", "1", "-o", "mem", "-stats", "pid,mem,command"]))
-        procs = parse_ps_args(run(ps))  # after top: the tree is at least as new as the measurement
+        procs = parse_ps_args(run(ps, env=C_LOCALE))  # after top: the tree is at least as new as the measurement
     except (subprocess.SubprocessError, OSError, ValueError) as e:
         print(f"test-guard: cannot sample the machine, nothing done: {why(e)}", file=sys.stderr)
         return 1
