@@ -523,9 +523,13 @@ def flush_guardian() -> bool:
         body = (f"MACHINE ALERT from resource-watch on {os.uname().nodename}: {row['title']}: {row['msg']}\n"
                 f"Find and fix the root cause, then add the protection that stops it recurring. Logs: {LOG_DIR}\n")
         try:
-            run(["/bin/bash", "-c", GUARDIAN_CMD], 60, stdin=body)
+            run(["/bin/bash", "-c", GUARDIAN_CMD], max(1, min(60, int(deadline - time.monotonic()))), stdin=body)
         except (subprocess.SubprocessError, OSError) as e:
             print(f"guardian command failed for '{key}'; it and the rest retry next run: {why(e)}", file=sys.stderr)
+            try:  # to the back of the queue (the name orders it; its ts still ages it out)
+                f.rename(f.with_name(f"{time.time_ns()}-{os.getpid()}.json"))
+            except OSError as e2:
+                print(f"guardian: cannot requeue {f}: {why(e2)}", file=sys.stderr)
             return False
         sent.append({"ts": time.time(), "title": key})  # stamped after delivery, so the window starts then
         f.unlink(missing_ok=True)
@@ -714,9 +718,11 @@ def run_once() -> int:
         disk_used, disk_avail = int(df[2]), int(df[3])
     except (subprocess.SubprocessError, OSError, ValueError, IndexError) as e:
         print(f"resource-watch: cannot sample the machine, nothing done: {why(e)}", file=sys.stderr)
+        flush_guardian()  # pings the test guard queued still go out
         return 1
     if disk_used + disk_avail <= 0:
         print(f"resource-watch: df reported no blocks for {Path.home()}; cannot sample disk", file=sys.stderr)
+        flush_guardian()
         return 1
     disk_free_pct = int(disk_avail * 100 / (disk_used + disk_avail))
     by_label = label_footprints(top, ppids, labels)  # over every process; only the display is capped

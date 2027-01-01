@@ -942,7 +942,7 @@ def test_the_flush_stops_at_its_time_budget(machine, monkeypatch):
     sent = guardian(machine, monkeypatch)
     for i in range(3):
         rw.queue_guardian(f"k{i}", "t", "m")
-    clock = iter([0, 0, rw.GUARDIAN_FLUSH_BUDGET_S + 1])
+    clock = iter([0, 0, 0, rw.GUARDIAN_FLUSH_BUDGET_S + 1])  # deadline, check, timeout, check
     monkeypatch.setattr(rw.time, "monotonic", lambda: next(clock))
     assert not rw.flush_guardian()
     assert len(sent) == 1 and len(list((logs / rw.GUARDIAN_SPOOL_NAME).glob("*.json"))) == 2
@@ -975,6 +975,55 @@ def test_failed_primary_routes_still_forward_the_evidence(machine, monkeypatch):
     rw.thread_alert("t-1", 9000, "vitest 4000MB")
     assert rw.flush_guardian()
     assert any("swap 96%" in b for b in sent) and any("biggest: vitest" in b for b in sent)
+
+
+def test_no_send_outlives_the_flush_budget(machine, monkeypatch):
+    timeouts = []
+    inner = rw.run
+
+    def record(cmd, timeout=None, *a, **k):
+        if cmd[:2] == ["/bin/bash", "-c"]:
+            timeouts.append(timeout)
+            return ""
+        return inner(cmd, timeout, *a, **k)
+    monkeypatch.setattr(rw, "GUARDIAN_CMD", "guardian-cmd")
+    monkeypatch.setattr(rw, "run", record)
+    rw.queue_guardian("k", "t", "m")
+    clock = iter([0, rw.GUARDIAN_FLUSH_BUDGET_S - 10, rw.GUARDIAN_FLUSH_BUDGET_S - 10])
+    monkeypatch.setattr(rw.time, "monotonic", lambda: next(clock))
+    assert rw.flush_guardian()
+    assert timeouts == [10]
+
+
+def test_a_failing_ping_goes_to_the_back_so_the_next_one_gets_its_turn(machine, monkeypatch):
+    _, logs = machine
+    sent = []
+    inner = rw.run
+
+    def reject_big(cmd, *a, stdin="", **k):
+        if cmd[:2] == ["/bin/bash", "-c"]:
+            if "big" in stdin:
+                raise rw.subprocess.CalledProcessError(1, cmd)
+            sent.append(stdin)
+            return ""
+        return inner(cmd, *a, stdin=stdin, **k)
+    monkeypatch.setattr(rw, "GUARDIAN_CMD", "guardian-cmd")
+    monkeypatch.setattr(rw, "run", reject_big)
+    rw.queue_guardian("big", "t", "big report")
+    rw.queue_guardian("sandboxd", "t", "stall")
+    assert not rw.flush_guardian()
+    assert rw.flush_guardian() is False  # big is back in front only after sandboxd went out
+    assert any("stall" in b for b in sent)
+
+
+def test_a_failed_sample_still_delivers_queued_pings(machine, monkeypatch):
+    sent = guardian(machine, monkeypatch)
+    rw.queue_guardian("Test run stopped", "Test run stopped", "vitest")
+    inner = rw.run
+    monkeypatch.setattr(rw, "run", lambda cmd, *a, **k: (_ for _ in ()).throw(rw.subprocess.TimeoutExpired(cmd, 1))
+                        if cmd[0] == "top" else inner(cmd, *a, **k))
+    assert rw.main() == 1
+    assert any("vitest" in b for b in sent)
 
 
 def test_stale_pings_are_dropped(machine, monkeypatch):
