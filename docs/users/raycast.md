@@ -84,6 +84,31 @@ Idle time is tracked across runs in `STOP_IDLE_STATE` (default `~/.local/state/a
 
 It only reports what it would stop unless `STOP_IDLE_CONTAINERS=1` is set. Schedule it every 10 minutes (launchd `StartInterval 600` or cron `*/10`) with a `PATH` that includes `docker`, `lsof` and, for Supabase stacks, `supabase`; without the Supabase CLI those stacks are skipped. Exit code 0 means fine (including Docker not running); 1 means a stop failed, `STOP_IDLE_HOURS` is invalid, the Docker endpoint could not be resolved, Docker is up but did not answer `docker ps`, the container list, connections or state file could not be read (nothing is stopped), or a group could not be re-checked before its stop (that group is kept; groups stopped earlier in the run stay stopped). 130 means the run was interrupted; the clocks it had already updated are saved.
 
+### Docker disk guard
+
+`scripts/docker-disk-guard.py` keeps a local Docker VM (Colima or Docker Desktop) from filling its disk without anyone noticing. Schedule it daily (cron or launchd) with a `PATH` that finds `docker` and `colima`, and alert on a non-zero exit.
+
+Each run removes:
+
+- containers that stopped at least `DOCKER_PRUNE_MIN_AGE_HOURS` (default 24) ago, including whatever is in their writable layer;
+- dangling images and build cache older than the same age.
+
+It keeps volumes. To let it delete some, name them exactly (no patterns) in `DOCKER_GUARD_VOLUME_ALLOWLIST` (comma or space separated) or in the file at `DOCKER_GUARD_VOLUME_ALLOWLIST_FILE` (one name per line, `#` comments). An allowlisted volume that no container uses is then only reported; with `DOCKER_GUARD_DELETE_VOLUMES=1` it is deleted, data included. `DOCKER_GUARD_DRY_RUN=1` removes nothing at all. A Docker CLI pointed at a non-local endpoint is left alone.
+
+On Colima it then reads the free space inside the VM and, under `DOCKER_MIN_FREE_GB` (default 10, in GiB), prints `LOW DISK` on stderr and exits 3. Docker Desktop's VM disk cannot be read this way, so the check is skipped with a message. Exit 1 means a step or setting failed.
+
+### Growing the Colima disk
+
+`colima stop; colima start --disk N` (N in GiB) enlarges the disk image, but the filesystem inside can keep its old size. Check with `colima ssh -- df -h /var/lib/docker`. If it did not grow, resize it offline. This stops every container, so back up anything you cannot recreate first, and check with `colima ssh -- lsblk` that the data disk is `/dev/vdb1`.
+
+```bash
+colima stop
+colima start --disk N
+colima ssh -- sudo bash -c 'systemctl stop docker.socket docker containerd; umount -l /var/lib/docker /var/lib/containerd /var/lib/rancher /var/lib/cni /var/lib/ramalama /mnt/lima-colima; e2fsck -fy /dev/vdb1; resize2fs /dev/vdb1'
+colima stop
+colima start
+```
+
 ### Disk reclaim
 
 Beyond processes and Docker, the macOS/Linux script frees disk that builds up silently:
