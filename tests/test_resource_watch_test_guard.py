@@ -393,3 +393,11 @@ def test_the_guard_spools_guardian_pings_and_never_sends_them(guard, monkeypatch
     assert not [c for c in calls if c[:2] == ["/bin/bash", "-c"]]  # the main run sends; the guard never waits
     rows = [json.loads(p.read_text()) for p in (logs / rw.GUARDIAN_SPOOL_NAME).glob("*.json")]
     assert len(rows) == 2 and all(r["key"] == "Test run stopped" for r in rows)
+
+
+def test_the_guard_says_when_the_guardian_is_not_told(guard, monkeypatch, capsys):
+    _, _, outputs, _ = guard
+    outputs["osascript"] = ""
+    monkeypatch.setattr(rw, "GUARDIAN_CMD", "")
+    assert rw.test_guard() == 0
+    assert "RESOURCE_WATCH_GUARDIAN_CMD is not set" in capsys.readouterr().err

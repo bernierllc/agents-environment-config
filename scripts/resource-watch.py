@@ -91,8 +91,8 @@ THREAD_REALERT_S = 3600
 GUARDIAN_CMD = os.environ.get("RESOURCE_WATCH_GUARDIAN_CMD", "")
 GUARDIAN_SPOOL_NAME = "guardian-spool"
 GUARDIAN_MAX_AGE_S = 86400  # a ping the guardian could not take for a day is stale; the banner already showed
-GUARDIAN_REPING_S = 1800
-GUARDIAN_FLUSH_BUDGET_S = 120  # 15-min run; leaves its tick intact even with 60 s sends  # a standing problem pings the guardian at most every 30 min per alert title
+GUARDIAN_REPING_S = 1800  # a standing problem pings the guardian at most every 30 min per key (what it is about)
+GUARDIAN_FLUSH_BUDGET_S = 120  # 15-min run; leaves its tick intact even with 60 s sends
 SANDBOXD_CEILING_MB = 150  # sandboxd's own jetsam limit; it idles near 3 MB
 THREAD_ENV = re.compile(r"(?:^|\s)T3CODE_THREAD_ID=(\S+)")
 RECURRING_MAX_BYTES = 1048576  # recurring.log rotates to a single recurring.log.1 past this
@@ -459,9 +459,13 @@ def notify(title: str, msg: str, key: str = "", report: str = "") -> bool:
     if DRY_RUN:
         return True
     spooled = queue_guardian(key or title, title, f"{msg}\n{report}" if report else msg)
+    return banner(title, msg) and spooled
+
+
+def banner(title: str, msg: str) -> bool:
     try:
         run(["osascript", *NOTIFY_SCRIPT, msg, title], 15)
-        return spooled
+        return True
     except (subprocess.SubprocessError, OSError) as e:
         print(f"notification failed: {why(e)}", file=sys.stderr)
         return False
@@ -659,9 +663,12 @@ def thread_alert(thread_id: str, mb: float, biggest: str) -> Tuple[bool, bool]:
     if DRY_RUN:
         return True, True
     if not THREAD_ALERT_CMD:
-        shown = notify("Agent thread memory", f"{thread_id} uses {mb / 1024:.1f} GiB; biggest: {biggest}",
-                      key=f"thread:{thread_id}", report=body)
-        return shown, shown
+        # a shown banner is delivered even if the spool fails, so the hourly cooldown starts either way
+        msg = f"{thread_id} uses {mb / 1024:.1f} GiB; biggest: {biggest}"
+        print(f"NOTIFY Agent thread memory: {msg}")
+        spooled = queue_guardian(f"thread:{thread_id}", "Agent thread memory", f"{msg}\n{body}")
+        shown = banner("Agent thread memory", msg)
+        return shown, shown and spooled
     try:
         run(["/bin/bash", "-c", THREAD_ALERT_CMD], 60, stdin=body,
             env={**os.environ, "RESOURCE_WATCH_THREAD_ID": thread_id})
@@ -962,6 +969,9 @@ def test_guard() -> int:
     ok, remaining, now = True, total, time.time()
     print(f"== {time.strftime('%F %T')} test-guard{' (dry run)' if DRY_RUN else ''}: "
           f"{len(runs)} test runs use {total:.0f} MB, budget {TEST_BUDGET_MB} MB")
+    if not GUARDIAN_CMD and not DRY_RUN:  # its own LaunchAgent: the memory watch's setting does not reach it
+        print("test-guard: RESOURCE_WATCH_GUARDIAN_CMD is not set for the test guard, so these stops reach "
+              "only the banner and events.jsonl; set it in this LaunchAgent too", file=sys.stderr)
     for root, mb, members in runs:
         if remaining <= TEST_BUDGET_MB:
             break

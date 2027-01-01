@@ -1066,6 +1066,12 @@ def test_a_spool_failure_still_records_a_delivered_thread_alert(machine, monkeyp
     assert rw.thread_alert("t-1", 9000, "vitest") == (True, False)
 
 
+def test_a_shown_banner_is_delivered_even_if_the_spool_fails(machine, monkeypatch):
+    monkeypatch.setattr(rw, "GUARDIAN_CMD", "guardian-cmd")
+    monkeypatch.setattr(rw, "THREAD_ALERT_CMD", "")
+    monkeypatch.setattr(rw, "drop_file", lambda *a: False)
+    assert rw.thread_alert("t-1", 9000, "vitest") == (True, False)  # cooldown starts; the run still fails
+
 def test_stale_pings_are_dropped(machine, monkeypatch):
     _, logs = machine
     sent = guardian(machine, monkeypatch)
