@@ -88,26 +88,33 @@ It only reports what it would stop unless `STOP_IDLE_CONTAINERS=1` is set. Sched
 
 `scripts/docker-disk-guard.py` keeps a local Docker VM (Colima or Docker Desktop) from filling its disk without anyone noticing. Schedule it daily (cron or launchd) with a `PATH` that finds `docker` and `colima`, and alert on a non-zero exit.
 
-Each run removes:
+Each run removes dangling images and build cache older than `DOCKER_PRUNE_MIN_AGE_HOURS` (default 24). It only reports containers that stopped at least that long ago; `DOCKER_GUARD_REMOVE_CONTAINERS=1` removes them, including whatever is in their writable layer.
 
-- containers that stopped at least `DOCKER_PRUNE_MIN_AGE_HOURS` (default 24) ago, including whatever is in their writable layer;
-- dangling images and build cache older than the same age.
+Removal is opt-in because it makes a reversible stop permanent. With it on, a project that `stop-idle-containers.py` stopped with `docker compose stop` loses its containers after the age limit, and `docker compose up -d` has to recreate them. `cleanup-hung-processes.sh` already removes every stopped container with no age limit, so if you schedule it too, the age limit here protects nothing.
 
-It keeps volumes. To let it delete some, name them exactly (no patterns) in `DOCKER_GUARD_VOLUME_ALLOWLIST` (comma or space separated) or in the file at `DOCKER_GUARD_VOLUME_ALLOWLIST_FILE` (one name per line, `#` comments). An allowlisted volume that no container uses is then only reported; with `DOCKER_GUARD_DELETE_VOLUMES=1` it is deleted, data included. `DOCKER_GUARD_DRY_RUN=1` removes nothing at all. A Docker CLI pointed at a non-local endpoint is left alone.
+It keeps volumes. To let it delete some, name them exactly (no patterns) in `DOCKER_GUARD_VOLUME_ALLOWLIST` (comma or space separated) or in the file at `DOCKER_GUARD_VOLUME_ALLOWLIST_FILE` (one name per line, `#` comments). An allowlisted volume that no container uses is then only reported; with `DOCKER_GUARD_DELETE_VOLUMES=1` it is deleted, data included. With container removal also on, one run removes a stopped container and then deletes the allowlisted volume it held. `DOCKER_GUARD_DRY_RUN=1` (or `true`, `yes`) removes nothing and lists those volumes too. A Docker CLI pointed at a non-local endpoint is left alone.
 
-On Colima it then reads the free space inside the VM and, under `DOCKER_MIN_FREE_GB` (default 10, in GiB), prints `LOW DISK` on stderr and exits 3. Docker Desktop's VM disk cannot be read this way, so the check is skipped with a message. Exit 1 means a step or setting failed.
+On Colima it then reads the free space inside the VM and, under `DOCKER_MIN_FREE_GB` (default 10, in GiB), prints `LOW DISK` on stderr and exits 3. Docker Desktop's VM disk cannot be read this way, so the check is skipped with a message. Exit 0 with Docker down means it is confirmed stopped (`colima status` says so, or the daemon socket refuses the connection on other runtimes). Exit 1 means a step or setting failed, `docker` is not on `PATH`, or Docker is not answering and is not confirmed stopped.
 
 ### Growing the Colima disk
 
-`colima stop; colima start --disk N` (N in GiB) enlarges the disk image, but the filesystem inside can keep its old size. Check with `colima ssh -- df -h /var/lib/docker`. If it did not grow, resize it offline. This stops every container, so back up anything you cannot recreate first, and check with `colima ssh -- lsblk` that the data disk is `/dev/vdb1`.
+`colima stop; colima start --disk N` (N in GiB) enlarges the disk image, but the filesystem inside can keep its old size. `<profile>` below is the one the `LOW DISK` message names (usually `default`). Check with `colima ssh -p <profile> -- df -h /var/lib/docker`. If it did not grow, resize it offline. This stops every container, so back up anything you cannot recreate first, and check with `colima ssh -p <profile> -- lsblk` that the data disk is `/dev/vdb1`.
 
 ```bash
-colima stop
-colima start --disk N
-colima ssh -- sudo bash -c 'systemctl stop docker.socket docker containerd; umount -l /var/lib/docker /var/lib/containerd /var/lib/rancher /var/lib/cni /var/lib/ramalama /mnt/lima-colima; e2fsck -fy /dev/vdb1; resize2fs /dev/vdb1'
-colima stop
-colima start
+colima stop -p <profile>
+colima start -p <profile> --disk N
+colima ssh -p <profile> -- sudo bash -c 'set -e
+systemctl stop docker.socket docker containerd
+for m in /var/lib/docker /var/lib/containerd /var/lib/rancher /var/lib/cni /var/lib/ramalama /mnt/lima-colima; do
+  if mountpoint -q "$m"; then umount "$m"; fi
+done
+e2fsck -fy /dev/vdb1 || [ $? -eq 1 ]  # 1 means errors were found and fixed
+resize2fs /dev/vdb1'
+colima stop -p <profile>
+colima start -p <profile>
 ```
+
+If the resize command fails, for example because a mount is busy, it stops before checking or resizing the filesystem. Run the last two commands to bring Docker back.
 
 ### Disk reclaim
 

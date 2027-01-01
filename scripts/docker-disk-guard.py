@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Keep a local Docker VM (Colima, Docker Desktop) from filling its disk silently.
 
-Each run removes containers stopped for DOCKER_PRUNE_MIN_AGE_HOURS (default 24), plus dangling
-images and build cache older than that. Volumes are never touched unless named in
+Each run removes dangling images and build cache older than DOCKER_PRUNE_MIN_AGE_HOURS (default
+24). Containers stopped at least that long are only reported until DOCKER_GUARD_REMOVE_CONTAINERS=1,
+because removing one makes a reversible stop permanent. Volumes are never touched unless named in
 DOCKER_GUARD_VOLUME_ALLOWLIST (comma or space separated) or DOCKER_GUARD_VOLUME_ALLOWLIST_FILE
 (one per line, # comments), and even then an unused one is only reported until
-DOCKER_GUARD_DELETE_VOLUMES=1. DOCKER_GUARD_DRY_RUN=1 removes nothing at all.
+DOCKER_GUARD_DELETE_VOLUMES=1. With both set, one run can remove a container and then delete the
+allowlisted volume it held. DOCKER_GUARD_DRY_RUN=1 removes nothing at all.
 
 On Colima it then reads free space inside the VM and complains when it is under
 DOCKER_MIN_FREE_GB (default 10). Other runtimes skip that check.
 
-Exit codes: 0 fine; 1 a step or setting failed; 3 the VM is low on disk.
+Exit codes: 0 fine, or the runtime is confirmed stopped; 1 a step or setting failed, or the
+runtime's state is unknown or broken; 3 the VM is low on disk.
 """
 
 import calendar
@@ -29,7 +32,12 @@ def say(msg: str, err: bool = False) -> None:
     print(f"docker-disk-guard: {msg}", file=sys.stderr if err else sys.stdout, flush=True)
 
 
-def run(cmd: List[str], env: Optional[dict] = None, timeout: int = 300) -> str:
+NOT_RUNNING = re.compile(r"Cannot connect to the Docker daemon|failed to connect to the docker API")
+GONE_OR_RESTARTED = re.compile(r"No such (container|object)|is running|running container|already in progress",
+                               re.IGNORECASE)
+
+
+def run(cmd: List[str], env: Optional[dict] = None, timeout: int = 60) -> str:
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=True, env=env).stdout
 
 
@@ -56,15 +64,21 @@ def allowlist() -> Set[str]:
     return names - {""}
 
 
+def gone_or_restarted(e: Exception) -> bool:
+    return bool(GONE_OR_RESTARTED.search(getattr(e, "stderr", None) or ""))
+
+
 def stopped_before(env: dict, cutoff: float) -> List[str]:
     """Ids of containers that stopped before `cutoff`. Docker's own `until` filter goes by
     creation time, which would remove an old container stopped a minute ago."""
-    ids = run(["docker", "ps", "-aq", "--no-trunc", "-f", "status=exited", "-f", "status=dead"], env).split()
-    if not ids:
-        return []
     old = []
-    for line in run(["docker", "inspect", "--format", "{{.Id}} {{.State.FinishedAt}}", *ids], env).splitlines():
-        cid, finished = line.split()
+    for cid in run(["docker", "ps", "-aq", "--no-trunc", "-f", "status=exited", "-f", "status=dead"], env).split():
+        try:  # one at a time: a container that vanished must not fail the others
+            finished = run(["docker", "inspect", "--format", "{{.State.FinishedAt}}", cid], env).strip()
+        except subprocess.CalledProcessError as e:
+            if gone_or_restarted(e):
+                continue
+            raise
         stamp = calendar.timegm(time.strptime(finished[:19], "%Y-%m-%dT%H:%M:%S"))  # daemon reports UTC
         if not finished.startswith("0001-") and stamp <= cutoff:
             old.append(cid)
@@ -73,6 +87,8 @@ def stopped_before(env: dict, cutoff: float) -> List[str]:
 
 def prune(env: dict, hours: float, names: Set[str], dry: bool) -> bool:
     ok = True
+    remove = os.environ.get("DOCKER_GUARD_REMOVE_CONTAINERS") == "1"
+    delete = os.environ.get("DOCKER_GUARD_DELETE_VOLUMES") == "1"
 
     def step(cmd: List[str]) -> None:
         nonlocal ok
@@ -80,23 +96,33 @@ def prune(env: dict, hours: float, names: Set[str], dry: bool) -> bool:
             say(f"would run: {' '.join(cmd)}")
             return
         try:
-            lines = run(cmd, env).strip().splitlines()
-            say(f"ran {' '.join(cmd[:3])}: {lines[-1] if lines else 'done'}")
+            lines = run(cmd, env, 300).strip().splitlines()
+            say(f"ran {' '.join(cmd)}: {lines[-1] if lines else 'done'}")
         except (subprocess.SubprocessError, OSError) as e:
-            say(f"FAILED {' '.join(cmd[:3])}: {why(e)}", err=True)
+            if cmd[1] == "rm" and gone_or_restarted(e):
+                say(f"kept {cmd[-1]}: it restarted or is already gone")
+                return
+            say(f"FAILED {' '.join(cmd)}: {why(e)}", err=True)
             ok = False
 
     try:
         old = stopped_before(env, time.time() - hours * 3600)
-        if old:
-            step(["docker", "rm", *old])  # no -f (a restarted one survives), no -v (volumes stay)
+        for cid in old:
+            if remove:
+                step(["docker", "rm", cid])  # no -f (a restarted one survives), no -v (volumes stay)
+            else:
+                say(f"would remove stopped container {cid}  [set DOCKER_GUARD_REMOVE_CONTAINERS=1]")
         until = f"until={math.ceil(hours)}h"  # round up: never prune younger than asked
         step(["docker", "image", "prune", "-f", "--filter", until])  # no -a: dangling only
         step(["docker", "builder", "prune", "-f", "--filter", until])
         if names:
-            unused = run(["docker", "volume", "ls", "-q", "-f", "dangling=true"], env).split()
-            delete = os.environ.get("DOCKER_GUARD_DELETE_VOLUMES") == "1"
-            for name in sorted(names.intersection(unused)):
+            unused = set(run(["docker", "volume", "ls", "-q", "-f", "dangling=true"], env).split())
+            if dry and remove:  # volumes that become unused once the containers above are gone
+                for name in names - unused:
+                    users = run(["docker", "ps", "-aq", "--no-trunc", "-f", f"volume={name}"], env).split()
+                    if users and set(users) <= set(old):
+                        unused.add(name)
+            for name in sorted(names & unused):
                 if delete:
                     step(["docker", "volume", "rm", name])
                 else:
@@ -119,6 +145,17 @@ def free_gb(profile: str) -> float:
     return int(out.strip().splitlines()[-1].split()[3]) / 1024 / 1024
 
 
+def colima_stopped(profile: str) -> bool:
+    """True only when Colima itself says so; a hang or any other error is not "stopped"."""
+    try:
+        run(["colima", "status", "-p", profile], timeout=30)
+    except subprocess.CalledProcessError as e:
+        return "is not running" in (e.stderr or "")
+    except (subprocess.SubprocessError, OSError):
+        pass
+    return False
+
+
 def main() -> int:
     try:
         hours = number("DOCKER_PRUNE_MIN_AGE_HOURS", 24)
@@ -128,8 +165,8 @@ def main() -> int:
         say(f"bad setting, nothing removed: {e}", err=True)
         return 1
     if not shutil.which("docker"):
-        say("docker not installed, nothing to do")
-        return 0
+        say("docker is not on PATH, nothing checked", err=True)
+        return 1
     endpoint = os.environ.get("DOCKER_HOST", "")
     if not endpoint or os.environ.get("DOCKER_CONTEXT"):
         try:
@@ -144,28 +181,35 @@ def main() -> int:
     env = {**os.environ, "DOCKER_HOST": endpoint}  # every later docker call hits this socket
     env.pop("DOCKER_CONTEXT", None)
 
+    profile = colima_profile(endpoint)
     ok = True
-    try:
-        run(["docker", "info"], env, 30)
-        up = True
+    down = ""
+    try:  # `version` fails when the daemon is unreachable; some `info` versions exit 0
+        run(["docker", "version", "--format", "{{.Server.Version}}"], env, 30)
     except (subprocess.SubprocessError, OSError) as e:
-        up = False
-        say(f"Docker is not answering, nothing pruned: {why(e)}")
-    if up:
-        ok = prune(env, hours, names, os.environ.get("DOCKER_GUARD_DRY_RUN") == "1")
+        down = why(e)
+    if not down:
+        ok = prune(env, hours, names, os.environ.get("DOCKER_GUARD_DRY_RUN", "").lower() in ("1", "true", "yes"))
+    else:
+        # A refused Colima socket also means "VM up, daemon dead", so only Colima can say it is stopped.
+        stopped = colima_stopped(profile) if profile else bool(NOT_RUNNING.search(down))
+        if stopped:
+            say("Docker is stopped, nothing to do")
+            return 0
+        say(f"Docker is not answering and is not confirmed stopped, nothing pruned: {down}", err=True)
+        ok = False
 
     # Checked even when Docker is down: a full disk is one reason the daemon stops answering.
-    profile = colima_profile(endpoint)
     if profile is None:
         say("free-space check skipped: only Colima's VM disk can be read")
         return 0 if ok else 1
     try:
         free = free_gb(profile)
     except (subprocess.SubprocessError, OSError, ValueError, IndexError) as e:
-        say(f"cannot read free space in the Colima VM: {why(e)}", err=up)
-        return 1 if up else 0  # both down: Colima is simply stopped
+        say(f"cannot read free space in the Colima VM (profile {profile}): {why(e)}", err=True)
+        return 1
     if free < min_free:
-        say(f"LOW DISK: {free:.1f} GiB free in the Colima VM (threshold {min_free:g}). "
+        say(f"LOW DISK: {free:.1f} GiB free in the Colima VM, profile {profile} (threshold {min_free:g}). "
             "Free space or grow the disk: docs/users/raycast.md, 'Growing the Colima disk'.", err=True)
         return 3
     say(f"{free:.1f} GiB free in the Colima VM")
