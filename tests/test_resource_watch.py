@@ -1,4 +1,4 @@
-"""Parsers and decision rules in scripts/resource-watch.py (the hourly memory/disk watch)."""
+"""Parsers and decision rules in scripts/resource-watch.py (the memory/disk watch)."""
 
 from __future__ import annotations
 
@@ -637,3 +637,126 @@ def test_events_are_written_before_samples(machine, monkeypatch):
     monkeypatch.setattr(rw, "write_jsonl", lambda path, rows: (order.append(path.name), inner(path, rows)))
     assert rw.main() == 0
     assert order == ["events.jsonl", "samples.jsonl"]
+
+
+# ---------- agent threads over the memory ceiling ----------
+
+def test_parse_session_threads_reads_only_the_thread_id():
+    text = ("2037 claude --model x HOME=/h T3CODE_THREAD_ID=thread:abc PATH=/bin\n"
+            "2040 claude --model y HOME=/h\n"
+            "junk line\n")
+    assert rw.parse_session_threads(text) == {2037: "thread:abc"}
+
+
+@pytest.fixture
+def agent_machine(machine, monkeypatch):
+    """The pressure machine plus one agent session whose tsc child pushes it over the ceiling."""
+    calls, logs = machine
+    inner = rw.run
+    top = TOP.replace("900    959K  tiny\n", "900    959K  tiny\n2037   200M  claude\n2100   4.5G  node\n")
+    ps = ("2037 68413 /usr/local/bin/claude\n2100 2050 /usr/local/bin/node\n2050 2037 /bin/bash\n"
+          "2200 68413 /usr/local/bin/claude\n")
+
+    def fake(cmd, timeout=60, stdin=None, env=None):
+        if cmd[0] == "top":
+            calls.append(cmd)
+            return top
+        if cmd[:2] == ["ps", "-Eww"]:
+            calls.append(cmd)
+            return "2037 claude T3CODE_THREAD_ID=thread:heavy\n2200 claude T3CODE_THREAD_ID=thread:light\n"
+        if cmd[0] == "ps":
+            calls.append(cmd)
+            return inner(cmd, timeout, stdin, env) + ps
+        return inner(cmd, timeout, stdin, env)
+
+    monkeypatch.setattr(rw, "run", fake)
+    monkeypatch.setattr(rw, "THREAD_ALERT_CMD", "")
+    monkeypatch.setattr(rw, "THREAD_CEILING_MB", 4096)
+    return calls, logs
+
+
+def test_heavy_thread_is_reported_once_an_hour_and_never_stopped(agent_machine, capsys):
+    calls, logs = agent_machine
+    assert rw.main() == 0
+    out = capsys.readouterr().out
+    assert "thread=thread:heavy" in out and "node 4.5G" in out
+    assert "thread:light" not in out
+    assert any(c[0] == "osascript" and "thread:heavy uses 4.7 GiB" in " ".join(c) for c in calls)
+    assert not [c for c in calls if c[0] in ("kill", "pkill") or c[:2] == ["launchctl", "kickstart"]]
+    assert rw.main() == 0  # same hour: recorded, not reported again
+    keys = [e["key"] for e in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
+    assert keys.count("thread:thread:heavy") == 1
+    assert not [k for k in keys if k.startswith("escalated:thread")]
+
+
+def test_thread_alert_command_gets_the_report_and_thread_id(agent_machine, monkeypatch):
+    calls, _ = agent_machine
+    seen = {}
+    inner = rw.run
+
+    def bash(cmd, timeout=60, stdin=None, env=None):
+        if cmd[0] == "/bin/bash":
+            seen.update(cmd=cmd[2], stdin=stdin, tid=env["RESOURCE_WATCH_THREAD_ID"])
+            return ""
+        return inner(cmd, timeout, stdin, env)
+
+    monkeypatch.setattr(rw, "run", bash)
+    monkeypatch.setattr(rw, "THREAD_ALERT_CMD", "wake-the-manager")
+    assert rw.main() == 0
+    assert seen["cmd"] == "wake-the-manager" and seen["tid"] == "thread:heavy"
+    assert seen["stdin"].startswith("MEMORY ALERT work:thread-memory | thread=thread:heavy")
+
+
+def test_failed_thread_alert_fails_the_run_and_retries(agent_machine, monkeypatch, capsys):
+    _, logs = agent_machine
+    inner = rw.run
+
+    def broken(cmd, timeout=60, stdin=None, env=None):
+        if cmd[0] == "/bin/bash":
+            raise rw.subprocess.CalledProcessError(7, cmd)
+        return inner(cmd, timeout, stdin, env)
+
+    monkeypatch.setattr(rw, "run", broken)
+    monkeypatch.setattr(rw, "THREAD_ALERT_CMD", "wake-the-manager")
+    assert rw.main() == 1
+    assert "thread alert command failed for thread:heavy" in capsys.readouterr().err
+    keys = [e["key"] for e in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
+    assert "thread:thread:heavy" not in keys  # not recorded, so the next run tries again
+
+
+def test_invalid_thread_ceiling_exits_1(monkeypatch, capsys):
+    monkeypatch.setattr(rw, "THREAD_CEILING_MB", None)
+    assert rw.main() == 1
+    assert "RESOURCE_WATCH_THREAD_CEILING_MB" in capsys.readouterr().err
+
+
+def test_parse_session_threads_takes_the_environment_not_prompt_text():
+    text = "2037 claude -p fix T3CODE_THREAD_ID=abc; please HOME=/h T3CODE_THREAD_ID=thread:real\n"
+    assert rw.parse_session_threads(text) == {2037: "thread:real"}
+
+
+def test_label_top_counts_every_session_of_a_thread():
+    # a nested claude (same thread) under the session: the parent's tsc must still be listed
+    top = {200: (200.0, "claude"), 300: (4500.0, "tsc"), 400: (200.0, "claude"), 500: (900.0, "node")}
+    ppids = {300: 200, 400: 200, 500: 400}
+    labels = {200: "thread:x", 400: "thread:x"}
+    names = {200: "claude", 300: "tsc", 400: "claude", 500: "node"}
+    assert rw.label_top(top, ppids, labels, names, n=2) == {"thread:x": "tsc 4.4G, node 0.9G"}
+    assert rw.label_footprints(top, ppids, labels) == {"thread:x": 5800.0}
+
+
+def test_thread_alerts_never_escalate():
+    now = 1_000_000.0
+    events = [{"ts": now - i * 7200, "key": "thread:thread:heavy", "detail": "5000 MB"} for i in range(5)]
+    assert rw.due_escalations(events, now) == []
+
+
+def test_heavy_thread_is_reported_again_after_an_hour(agent_machine, capsys):
+    _, logs = agent_machine
+    assert rw.main() == 0
+    path = logs / "events.jsonl"
+    rows = rw.read_jsonl(path, rw.EVENT_SHAPE)
+    rw.write_jsonl(path, [dict(r, ts=r["ts"] - rw.THREAD_REALERT_S - 60) for r in rows])
+    assert rw.main() == 0
+    keys = [e["key"] for e in rw.read_jsonl(path, rw.EVENT_SHAPE)]
+    assert keys.count("thread:thread:heavy") == 2

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hourly memory/disk watch for a Mac dev machine (run it from a LaunchAgent with StartInterval 3600).
+"""Memory/disk watch for a Mac dev machine (run it from a LaunchAgent, StartInterval 900 to 3600).
 
 Each run:
 1. Samples every process's memory footprint (top's MEM, which includes compressed pages; ps RSS
@@ -12,6 +12,12 @@ Each run:
    process. Motivating incident: a local MCP server grew to ~6 GB in 12 days and exhausted swap.
 3. Under memory pressure, notifies with the top consumers (the Colima/Docker VM included). It
    reports; it never kills or stops anything else.
+3a. Sums each agent session's process tree (a `claude` process whose environment names its thread in
+   T3CODE_THREAD_ID, plus everything it started: shells, tsc, test runners, MCP servers). A thread
+   at or over RESOURCE_WATCH_THREAD_CEILING_MB (default 4096) is reported, at most once an hour per
+   thread, to RESOURCE_WATCH_THREAD_ALERT_CMD (run with bash, report on stdin, thread id in
+   $RESOURCE_WATCH_THREAD_ID; e.g. a webhook that wakes whoever manages the agents), else to a
+   notification. It reports; it never stops the session.
 4. Records every action in events.jsonl. When one event key recurs ESCALATE_AFTER times within
    7 days, the cleanup is treating a symptom: it reports the key with its evidence, once per key per
    7 days, so someone fixes the root cause. The report goes to RESOURCE_WATCH_ESCALATE_CMD (run with
@@ -53,6 +59,12 @@ FREE_PRESSURE_PCT = 20
 ESCALATE_AFTER = 3
 WINDOW_S = 7 * 86400
 ESCALATE_CMD = os.environ.get("RESOURCE_WATCH_ESCALATE_CMD", "")
+THREAD_CEILING_RAW = os.environ.get("RESOURCE_WATCH_THREAD_CEILING_MB", "4096")
+_t = THREAD_CEILING_RAW.strip()
+THREAD_CEILING_MB = int(_t) if _t.isascii() and _t.isdecimal() and int(_t) > 0 else None  # None: exit 1
+THREAD_ALERT_CMD = os.environ.get("RESOURCE_WATCH_THREAD_ALERT_CMD", "")
+THREAD_REALERT_S = 3600
+THREAD_ENV = re.compile(r"(?:^|\s)T3CODE_THREAD_ID=(\S+)")
 RECURRING_MAX_BYTES = 1048576  # recurring.log rotates to a single recurring.log.1 past this
 WEDGED_S = 3 * 3600  # three hourly runs
 DRY_RUN = os.environ.get("RESOURCE_WATCH_DRY_RUN") == "1"
@@ -109,17 +121,49 @@ def parse_ps(text: str) -> Tuple[Dict[int, int], Dict[int, str]]:
     return ppids, names
 
 
+def owner_of(pid: int, ppids: Dict[int, int], labels: Dict[int, str]) -> Optional[int]:
+    """The nearest ancestor of pid (pid itself included) that has a label, or None."""
+    cur, seen = pid, set()
+    while cur and cur not in labels and cur not in seen and cur != 1:
+        seen.add(cur)
+        cur = ppids.get(cur, 0)
+    return cur if cur in labels else None
+
+
 def label_footprints(top: Dict[int, Tuple[float, str]], ppids: Dict[int, int],
                      labels: Dict[int, str]) -> Dict[str, float]:
     """Sum each launchd job's footprint over its whole process tree (e.g. a job that runs npm -> node)."""
     out: Dict[str, float] = {}
     for pid, (mb, _cmd) in top.items():
-        cur, seen = pid, set()
-        while cur and cur not in labels and cur not in seen and cur != 1:
-            seen.add(cur)
-            cur = ppids.get(cur, 0)
-        if cur in labels:
-            out[labels[cur]] = out.get(labels[cur], 0.0) + mb
+        owner = owner_of(pid, ppids, labels)
+        if owner is not None:
+            out[labels[owner]] = out.get(labels[owner], 0.0) + mb
+    return out
+
+
+def label_top(top: Dict[int, Tuple[float, str]], ppids: Dict[int, int], labels: Dict[int, str],
+              names: Dict[int, str], n: int = 3) -> Dict[str, str]:
+    """The n biggest processes counted toward each label, for the alert ('tsc 1.7G, node 0.5G')."""
+    rows: Dict[str, List[Tuple[float, str]]] = {}
+    for pid, (mb, cmd) in top.items():
+        owner = owner_of(pid, ppids, labels)
+        if owner is not None:
+            rows.setdefault(labels[owner], []).append((mb, names.get(pid, cmd)))
+    return {k: ", ".join(f"{name} {mb / 1024:.1f}G" for mb, name in sorted(v, reverse=True)[:n])
+            for k, v in rows.items()}
+
+
+def parse_session_threads(text: str) -> Dict[int, str]:
+    """`ps -Eww -o pid=,command= -p <claude pids>` -> {pid: T3 thread id} for sessions that name one.
+
+    -E appends the environment to the command line; only the T3CODE_THREAD_ID name is read."""
+    out: Dict[int, str] = {}
+    for row in text.splitlines():
+        parts = row.split(None, 1)
+        # the environment follows argv, so the last match is the real variable, not prompt text
+        found = THREAD_ENV.findall(parts[1]) if len(parts) == 2 and parts[0].isdigit() else []
+        if found:
+            out[int(parts[0])] = found[-1]
     return out
 
 
@@ -150,8 +194,8 @@ def due_escalations(events: List[dict], now: float) -> List[Tuple[str, int]]:
     recent = [e for e in events if now - e["ts"] <= WINDOW_S]
     escalated = {e["key"][len("escalated:"):] for e in recent if e["key"].startswith("escalated:")}
     counts: Dict[str, int] = {}
-    for e in recent:
-        if not e["key"].startswith("escalated:"):
+    for e in recent:  # thread alerts already went to whoever manages that thread; no second report
+        if not e["key"].startswith(("escalated:", "thread:")):
             counts[e["key"]] = counts.get(e["key"], 0) + 1
     return sorted((k, n) for k, n in counts.items() if n >= ESCALATE_AFTER and k not in escalated)
 
@@ -356,10 +400,35 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> T
     return True, True
 
 
+def thread_alert(thread_id: str, mb: float, biggest: str) -> bool:
+    """Report one thread over the ceiling. -> True when the report reached its destination."""
+    body = (f"MEMORY ALERT work:thread-memory | thread={thread_id} | host={os.uname().nodename} | "
+            f"{mb / 1024:.1f} GiB across the session's process tree (ceiling {THREAD_CEILING_MB} MB) | "
+            f"biggest: {biggest or 'n/a'} | from=resource-watch. Ask the thread's project manager to have it "
+            f"stop or serialize the heavy work (parallel typechecks, test runners, servers); it was not stopped.\n")
+    print(("DRY-RUN would alert:\n" if DRY_RUN else "Thread alert:\n") + body)
+    if DRY_RUN:
+        return True
+    if not THREAD_ALERT_CMD:
+        return notify("Agent thread memory", f"{thread_id} uses {mb / 1024:.1f} GiB; biggest: {biggest}")
+    try:
+        run(["/bin/bash", "-c", THREAD_ALERT_CMD], 60, stdin=body,
+            env={**os.environ, "RESOURCE_WATCH_THREAD_ID": thread_id})
+        return True
+    except (subprocess.SubprocessError, OSError) as e:
+        print(f"thread alert command failed for {thread_id}: {why(e)}", file=sys.stderr)
+        notify("Agent thread memory", f"{thread_id} uses {mb / 1024:.1f} GiB; alert command failed")
+        return False
+
+
 def main() -> int:
     if RESTART_CEILING_MB is None:
         print(f"resource-watch: RESOURCE_WATCH_RESTART_CEILING_MB must be a whole number of MB above 0, got {CEILING_RAW!r}",
               file=sys.stderr)
+        return 1
+    if THREAD_CEILING_MB is None:
+        print("resource-watch: RESOURCE_WATCH_THREAD_CEILING_MB must be a whole number of MB above 0, "
+              f"got {THREAD_CEILING_RAW!r}", file=sys.stderr)
         return 1
     if DRY_RUN:
         return run_once()
@@ -442,8 +511,31 @@ def run_once() -> int:
         tops = ", ".join(f"{c} {m / 1024:.1f}G" for c, m in sample["top"][:4])
         ok &= notify("Memory pressure", f"swap {swap_pct:.0f}%, free {free_pct}%. Biggest: {tops}")
 
-    # 4. recurrence -> route the root cause to its owner
     history = [e for e in read_jsonl(EVENTS, EVENT_SHAPE) if now - e.get("ts", 0) <= WINDOW_S]
+
+    # 3a. agent threads over the ceiling: report to whoever manages them, never stop the session
+    sessions = [pid for pid, name in names.items() if name == "claude"]
+    if sessions:
+        try:
+            threads = parse_session_threads(run(["ps", "-Eww", "-o", "pid=,command=", "-p",
+                                                 ",".join(map(str, sessions))]))
+        except (subprocess.SubprocessError, OSError, ValueError) as e:  # ValueError: undecodable bytes
+            print(f"resource-watch: cannot read agent session threads: {why(e)}", file=sys.stderr)
+            threads, ok = {}, False
+        alerted = {e["key"] for e in history if e["key"].startswith("thread:") and now - e["ts"] < THREAD_REALERT_S}
+        thread_labels = {pid: f"thread:{tid}" for pid, tid in threads.items()}
+        by_thread = label_footprints(top, ppids, thread_labels)
+        biggest = label_top(top, ppids, thread_labels, names)
+        for key, mb in sorted(by_thread.items()):
+            if mb < THREAD_CEILING_MB or key in alerted:
+                continue
+            tid = key.split(":", 1)[1]
+            if thread_alert(tid, mb, biggest[key]):
+                event(key, f"{mb:.0f} MB")
+            else:
+                ok = False
+
+    # 4. recurrence -> route the root cause to its owner
     samples = [r for r in read_jsonl(SAMPLES, SAMPLE_SHAPE) if now - r.get("ts", 0) <= WINDOW_S] + [sample]
     events = history + new_events
     for key, count in due_escalations(events, now):
