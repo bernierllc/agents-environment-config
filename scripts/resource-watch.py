@@ -803,10 +803,10 @@ def run_once() -> int:
             if mb < THREAD_CEILING_MB or key in alerted:
                 continue
             tid = key.split(":", 1)[1]
-            delivered, alerted = thread_alert(tid, mb, biggest[key])
+            delivered, alert_ok = thread_alert(tid, mb, biggest[key])
             if delivered:
                 event(key, f"{mb:.0f} MB")
-            ok &= alerted
+            ok &= alert_ok
 
     # 4. recurrence -> route the root cause to its owner
     samples = [r for r in read_jsonl(SAMPLES, SAMPLE_SHAPE) if now - r.get("ts", 0) <= WINDOW_S] + [sample]

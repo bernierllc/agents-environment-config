@@ -714,6 +714,17 @@ def test_heavy_thread_is_reported_once_an_hour_and_never_stopped(agent_machine, 
     assert not [k for k in keys if k.startswith("escalated:thread")]
 
 
+def test_two_heavy_threads_are_each_reported_once(agent_machine, monkeypatch, capsys):
+    _, logs = agent_machine
+    inner = rw.run
+    monkeypatch.setattr(rw, "run", lambda cmd, *a, **k: inner(cmd, *a, **k) + ("2200   300M  claude\n" if cmd[0] == "top" else ""))
+    monkeypatch.setattr(rw, "THREAD_CEILING_MB", 100)  # both sessions are over it
+    assert rw.main() == 0
+    assert rw.main() == 0
+    keys = [e["key"] for e in rw.read_jsonl(logs / "events.jsonl", rw.EVENT_SHAPE)]
+    assert keys.count("thread:thread:heavy") == 1 and keys.count("thread:thread:light") == 1
+
+
 def test_thread_alert_command_gets_the_report_and_thread_id(agent_machine, monkeypatch):
     calls, _ = agent_machine
     seen = {}
