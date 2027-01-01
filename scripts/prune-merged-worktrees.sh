@@ -1,8 +1,8 @@
 #!/bin/bash
 # Reclaims disk from linked git worktrees under $PROJECTS_ROOT (default ~/projects), one and two levels deep.
 #
-# Removes a worktree (and its local branch) when it is clean, holds no ignored .env* that differs
-# from the primary checkout's, and either:
+# Removes a worktree (and its local branch) when it is clean (on the merged proofs, untracked files under the installer
+# folders in INSTALLER_DIRS_RE do not count), holds no ignored .env* that differs from the primary checkout's, and either:
 #   - merged: its branch has a merged PR and HEAD is exactly the commit GitHub merged, or
 #   - pushed: HEAD is the exact tip of a branch a remote advertises right now (ls-remote), no open PR uses the branch name, no process has
 #     its cwd inside it, and git has not touched it for PRUNE_IDLE_HOURS (default 24). This covers
@@ -617,9 +617,14 @@ env_data_reason() { # worktree primary -> returns 0 and prints why when the tree
   return 1
 }
 
+# Top-level folders AEC's installers write into a checkout. Untracked files there do not keep a worktree whose PR merged.
+INSTALLER_DIRS_RE='\.aec|\.gemini'
+
+# <path> [installer-ok: ignore untracked files under INSTALLER_DIRS_RE]
 tree_clean() { # fails closed: a failing git status (corrupt index, dubious ownership) keeps the tree
   # --untracked-files=all overrides a user's status.showUntrackedFiles=no, which would hide new files
   local out; out="$(git -C "$1" status --porcelain --untracked-files=all 2>/dev/null)" || return 1
+  [ -z "${2:-}" ] || out="$(grep -vE "^\?\? \"?($INSTALLER_DIRS_RE)/" <<<"$out")"
   [ -z "$out" ]
 }
 
@@ -647,11 +652,12 @@ fresh_age_hours() { # path idle
   if [ "$h" -lt "$2" ]; then echo "$h"; else echo "$2"; fi
 }
 
-remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules]
+remove_worktree() { # repo path branch reason [--force: submodules cleared by nested_checkout_reason, or installer files]
+  local installer_ok=""; case "$4" in merged*) installer_ok=1 ;; esac
   local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
   if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
   # --force also skips git's own dirty check, so re-prove the tree clean at the last moment
-  if [ -n "${5:-}" ] && ! tree_clean "$2"; then echo "keep    $2  ($3: changed while it was being checked)"; return; fi
+  if [ -n "${5:-}" ] && ! tree_clean "$2" "$installer_ok"; then echo "keep    $2  ($3: changed while it was being checked)"; return; fi
   if git -C "$1" worktree remove ${5:+"$5"} "$2"; then
     echo "removed $2  ($3, $4, ${mb}M)"
     if [ -n "$3" ]; then
@@ -770,7 +776,7 @@ scan_repo() { # main checkout of a repo or submodule
         keepwhy=""
         if [ "$can_remove" != 1 ]; then
           keepwhy="no PR state (gh missing, or gh could not list PRs or name the default branch)"
-        elif ! tree_clean "$path"; then
+        elif ! tree_clean "$path" 1; then
           keepwhy="uncommitted changes or untracked files (or git status failed)"
         else
           head="$(git -C "$path" rev-parse HEAD)"
@@ -803,13 +809,21 @@ scan_repo() { # main checkout of a repo or submodule
           if [ -n "$reason" ] && [ -z "$branch" ] && ! detached_history_held "$path"; then
             keepwhy="its HEAD reflog holds a commit that no ref contains (or could not be read)"; reason=""
           fi
+          # installer files are disposable only on a merged proof; any other reason needs a fully clean tree
+          force=""
+          if ! tree_clean "$path"; then
+            case "$reason" in
+              merged*) force=--force ;; # git refuses to remove a worktree with untracked files without it
+              *) keepwhy="uncommitted changes or untracked files (or git status failed)"; reason="" ;;
+            esac
+          fi
           if [ -n "$reason" ]; then
             if why="$(env_data_reason "$path" "$repo")"; then
               echo "keep    $path  ($label: $why)"
             elif nested_checkout_reason "$path"; then
               echo "keep    $path  ($label: $NESTED_WHY)"
             else
-              remove_worktree "$repo" "$path" "$branch" "$reason" "$NESTED_FORCE"; removed=1
+              remove_worktree "$repo" "$path" "$branch" "$reason" "${NESTED_FORCE:-$force}"; removed=1
             fi
           fi
         fi
