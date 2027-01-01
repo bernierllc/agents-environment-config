@@ -11,7 +11,15 @@ Each run:
    `launchctl kickstart -k` is the service's own restart path: reversible, no state lost beyond the
    process. Motivating incident: a local MCP server grew to ~6 GB in 12 days and exhausted swap.
 3. Under memory pressure, notifies with the top consumers (the Colima/Docker VM included). It
-   reports; it never kills or stops anything else.
+   reports; it never kills or stops anything else. Every notification (from any step, the test guard
+   included) also goes to RESOURCE_WATCH_GUARDIAN_CMD when set (run with bash, report on stdin; e.g.
+   `t3 thread send <thread> -`, so an agent acts on it), at most once per 30 min per title.
+3b. Reports sandboxd over SANDBOXD_CEILING_MB. It grows when a privacy (TCC) prompt sits unanswered:
+   sandboxd waits on tccd for the answer, so every file open it gates queues behind the prompt.
+   Motivating incident: 2027-01-01, a headless Chromium on an external volume prompted at 23:57
+   while nobody was at the screen; sandboxd reached 2.5 GB and its 64-thread limit, and apps whose
+   files live on that volume hung until a reboot. An app hung that way cannot take the guardian
+   ping, so the banner is the fallback.
 3a. Sums each agent session's process tree (a `claude` process whose environment names its thread in
    T3CODE_THREAD_ID, plus everything it started: shells, tsc, test runners, MCP servers). A thread
    at or over RESOURCE_WATCH_THREAD_CEILING_MB (default 4096) is reported, at most once an hour per
@@ -77,6 +85,9 @@ _t = THREAD_CEILING_RAW.strip()
 THREAD_CEILING_MB = int(_t) if _t.isascii() and _t.isdecimal() and int(_t) > 0 else None  # None: exit 1
 THREAD_ALERT_CMD = os.environ.get("RESOURCE_WATCH_THREAD_ALERT_CMD", "")
 THREAD_REALERT_S = 3600
+GUARDIAN_CMD = os.environ.get("RESOURCE_WATCH_GUARDIAN_CMD", "")
+GUARDIAN_REPING_S = 1800  # a standing problem pings the guardian at most every 30 min per alert title
+SANDBOXD_CEILING_MB = 150  # sandboxd's own jetsam limit; it idles near 3 MB
 THREAD_ENV = re.compile(r"(?:^|\s)T3CODE_THREAD_ID=(\S+)")
 RECURRING_MAX_BYTES = 1048576  # recurring.log rotates to a single recurring.log.1 past this
 WEDGED_S = 3 * 3600  # three hourly runs
@@ -383,6 +394,7 @@ def is_ts(v) -> bool:
 
 
 EVENT_SHAPE: Dict[str, Callable[[object], bool]] = {"ts": is_ts, "key": lambda v: isinstance(v, str)}
+PING_SHAPE: Dict[str, Callable[[object], bool]] = {"ts": is_ts, "title": lambda v: isinstance(v, str)}
 SAMPLE_SHAPE: Dict[str, Callable[[object], bool]] = {
     "ts": is_ts,
     "labels": lambda v: isinstance(v, dict) and all(isinstance(k, str) and is_num(n) and n >= 0
@@ -433,15 +445,47 @@ NOTIFY_SCRIPT = ["-e", "on run argv", "-e", "display notification (item 1 of arg
 
 
 def notify(title: str, msg: str) -> bool:
+    """A banner, plus a ping to the guardian when one is set. -> False when either failed."""
     print(f"NOTIFY {title}: {msg}")
     if DRY_RUN:
         return True
+    shown = True
     try:
         run(["osascript", *NOTIFY_SCRIPT, msg, title], 15)
-        return True
     except (subprocess.SubprocessError, OSError) as e:
         print(f"notification failed: {why(e)}", file=sys.stderr)
+        shown = False
+    return guardian_ping(title, msg) and shown
+
+
+def guardian_ping(title: str, msg: str) -> bool:
+    """Send the alert to RESOURCE_WATCH_GUARDIAN_CMD (run with bash, report on stdin), whoever acts on this
+    machine's alerts (e.g. `t3 thread send <thread> -`), at most once per GUARDIAN_REPING_S per title.
+    -> False when the command failed or the send could not be recorded."""
+    if not GUARDIAN_CMD:
+        return True
+    path = LOG_DIR / "guardian-pings.jsonl"
+    now = time.time()
+    # shortcut: the test guard does not take the main run's lock, so two runs writing this at once can
+    # lose one record (a duplicate ping next time, or a failed rename that fails the run); add a lock if that shows up
+    sent = [r for r in read_jsonl(path, PING_SHAPE) if now - r["ts"] < GUARDIAN_REPING_S]
+    if any(r["title"] == title for r in sent):
+        print(f"guardian already pinged about '{title}' within {GUARDIAN_REPING_S // 60} min")
+        return True
+    body = (f"MACHINE ALERT from resource-watch on {os.uname().nodename}: {title}: {msg}\n"
+            f"Find and fix the root cause, then add the protection that stops it recurring. Logs: {LOG_DIR}\n")
+    try:
+        run(["/bin/bash", "-c", GUARDIAN_CMD], 60, stdin=body)
+    except (subprocess.SubprocessError, OSError) as e:
+        print(f"guardian command failed for '{title}': {why(e)}", file=sys.stderr)
         return False
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        write_jsonl(path, sent + [{"ts": now, "title": title}])
+    except OSError as e:  # sent, so the run still fails loudly; the next run may ping again
+        print(f"guardian ping for '{title}' sent but not recorded in {path}: {why(e)}", file=sys.stderr)
+        return False
+    return True
 
 
 def act(desc: str, cmd: List[str]) -> bool:
@@ -475,6 +519,9 @@ BETTER = {
                "version, or give the job a launchd memory limit, so restarts stop being the fix",
     "pressure": "memory keeps running out; cut what runs by default (idle Supabase stacks, Colima VM size, "
                 "parallel sessions) instead of relying on cleanup",
+    "sandboxd": "something keeps raising privacy prompts nobody answers; find it (`log show --predicate "
+                "'process == \"tccd\"'`: an AUTHREQ_CTX with no AUTHREQ_RESULT) and move its binary off the "
+                "external volume, so it stops prompting",
 }
 
 
@@ -649,6 +696,16 @@ def run_once() -> int:
         event("pressure", f"swap {swap_pct:.0f}%, free {free_pct}%")
         tops = ", ".join(f"{c} {m / 1024:.1f}G" for c, m in sample["top"][:4])
         ok &= notify("Memory pressure", f"swap {swap_pct:.0f}%, free {free_pct}%. Biggest: {tops}")
+
+    # 3b. sandboxd stuck behind an unanswered privacy prompt: report, nothing to kill without root
+    sandboxd_mb = max((mb for pid, (mb, cmd) in top.items()
+                       if os.path.basename(names.get(pid, cmd)) == "sandboxd"), default=0)
+    if sandboxd_mb >= SANDBOXD_CEILING_MB:
+        event("sandboxd", f"{sandboxd_mb:.0f} MB")
+        ok &= notify("macOS permission stall",
+                     f"sandboxd at {sandboxd_mb:.0f} MB (idles near 3 MB): a privacy prompt is probably waiting "
+                     "unanswered, and every file open it gates (external volumes) hangs until someone answers it. "
+                     "Check the screen for a permission dialog.")
 
     history = [e for e in read_jsonl(EVENTS, EVENT_SHAPE) if now - e.get("ts", 0) <= WINDOW_S]
     # the test guard's events; a crash between writing events.jsonl and unlinking one leaves a copy already merged

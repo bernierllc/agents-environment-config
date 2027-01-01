@@ -103,6 +103,7 @@ def machine(tmp_path, monkeypatch):
     monkeypatch.setattr(rw, "EVENTS", logs / "events.jsonl")
     monkeypatch.setattr(rw, "RESTART_PREFIXES", ())
     monkeypatch.setattr(rw, "ESCALATE_CMD", "")
+    monkeypatch.setattr(rw, "GUARDIAN_CMD", "")
     monkeypatch.setattr(rw, "DRY_RUN", False)
     return calls, logs
 
@@ -784,3 +785,65 @@ def test_heavy_thread_is_reported_again_after_an_hour(agent_machine, capsys):
     assert rw.main() == 0
     keys = [e["key"] for e in rw.read_jsonl(path, rw.EVENT_SHAPE)]
     assert keys.count("thread:thread:heavy") == 2
+
+
+def guardian(machine, monkeypatch, fail=False):
+    """Route run() through a recorder that captures what the guardian command receives."""
+    inner, sent = rw.run, []
+
+    def recording(cmd, timeout=60, stdin=None, env=None):
+        if cmd[:2] == ["/bin/bash", "-c"] and cmd[2] == "guardian-cmd":
+            if fail:
+                raise rw.subprocess.CalledProcessError(1, cmd, stderr="server down\n")
+            sent.append(stdin)
+            return ""
+        return inner(cmd, timeout, stdin, env)
+
+    monkeypatch.setattr(rw, "run", recording)
+    monkeypatch.setattr(rw, "GUARDIAN_CMD", "guardian-cmd")
+    return sent
+
+
+def test_guardian_gets_each_alert_once_per_window(machine, monkeypatch):
+    sent = guardian(machine, monkeypatch)
+    assert rw.main() == 0
+    assert len(sent) == 1 and "Memory pressure" in sent[0] and "MACHINE ALERT" in sent[0]
+    assert rw.main() == 0  # pressure persists: no second ping within 30 min
+    assert len(sent) == 1
+
+
+def test_failed_guardian_ping_fails_the_run_but_the_banner_shows(machine, monkeypatch):
+    calls, _ = machine
+    guardian(machine, monkeypatch, fail=True)
+    assert rw.main() == 1
+    assert any(c[0] == "osascript" for c in calls)
+
+
+def test_no_guardian_cmd_means_banner_only(machine):
+    calls, logs = machine
+    assert rw.main() == 0
+    assert not [c for c in calls if c[:2] == ["/bin/bash", "-c"]]
+    assert not (logs / "guardian-pings.jsonl").exists()
+
+
+def sandboxd_top(mem):
+    return TOP.replace("900    959K  tiny", f"900    959K  tiny\n429    {mem}  sandboxd")
+
+
+def test_stalled_sandboxd_is_reported(machine, monkeypatch):
+    calls, logs = machine
+    monkeypatch.setattr(rw, "parse_ps", lambda text: ({429: 1}, {429: "/usr/libexec/sandboxd"}))
+    inner = rw.run
+    monkeypatch.setattr(rw, "run", lambda cmd, *a, **k: sandboxd_top("2509M") if cmd[0] == "top" else inner(cmd, *a, **k))
+    assert rw.main() == 0
+    assert '"sandboxd"' in (logs / "events.jsonl").read_text()
+    assert any(c[0] == "osascript" and "macOS permission stall" in c for c in calls)
+
+
+def test_idle_sandboxd_is_quiet(machine, monkeypatch):
+    calls, logs = machine
+    monkeypatch.setattr(rw, "parse_ps", lambda text: ({429: 1}, {429: "/usr/libexec/sandboxd"}))
+    inner = rw.run
+    monkeypatch.setattr(rw, "run", lambda cmd, *a, **k: sandboxd_top("3248K") if cmd[0] == "top" else inner(cmd, *a, **k))
+    assert rw.main() == 0
+    assert '"sandboxd"' not in (logs / "events.jsonl").read_text()
