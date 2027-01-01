@@ -106,13 +106,17 @@ needs_lsof = pytest.mark.skipif(shutil.which("lsof") is None, reason="temp-dir p
 
 def _repo_with_unpushed_commit(p: Path) -> Path:
     p.mkdir(parents=True)
-    git = ["git", "-C", str(p), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    git = ["git", "-C", str(p), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+           "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "core.fsmonitor=false"]
     subprocess.run(git[:3] + ["init", "-q"], check=True)
     (p / "work.txt").write_text("unpushed")
     subprocess.run(git + ["add", "."], check=True)
     subprocess.run(git + ["commit", "-qm", "unpushed"], check=True)
     for q in [p, *p.rglob("*")]:
-        os.utime(q, (OLD, OLD), follow_symlinks=False)
+        try:
+            os.utime(q, (OLD, OLD), follow_symlinks=False)
+        except FileNotFoundError:  # a transient git lock/temp file removed after the listing (seen on CI runners)
+            continue
     return p
 
 
