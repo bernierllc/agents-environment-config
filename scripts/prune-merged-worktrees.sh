@@ -623,19 +623,31 @@ tree_clean() { # fails closed: a failing git status (corrupt index, dubious owne
   [ -z "$out" ]
 }
 
+# 0 only for a file in the shape aec's hook installer writes (aec/lib/hooks/state.py): a name alone proves nothing.
+# Anything else, including no python3 or a field this script does not know, is not.
+hook_state_file() { # worktree relpath
+  python3 -I - "$1/$2" "$2" >/dev/null 2>&1 <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+known = {"schema_version", "item_type", "item_key", "item_version", "hooks_file_hash", "hooks_installed",
+         "hooks_skipped", "agents_targeted", "skipped_versions", "allow_custom_check", "hooks_enabled", "source_scope"}
+need = {"schema_version", "item_type", "item_key", "hooks_installed"}
+sys.exit(not (need <= set(d) <= known
+              and sys.argv[2] == ".aec/installed-hooks/%s.%s.json" % (d["item_type"], d["item_key"])))
+PY
+}
+
 # 0 when removing the tree loses nothing: every status entry is an untracked file that is either AEC's own hook install
-# state (.aec/installed-hooks/<type>.<name>.json) or a file under .aec/ or .gemini/ that the primary checkout holds
-# byte for byte (settings there are also written by hand). For the merged proofs only. Fails closed, as env_data_reason:
-# a failing git status ends the list with an empty record.
+# state or a file under .aec/ or .gemini/ that the primary checkout holds byte for byte (settings there are also
+# written by hand). For the merged proofs only. Fails closed, as env_data_reason: a failing git status ends the list
+# with an empty record.
 installer_only() { # worktree primary
   local e f
   while IFS= read -r -d '' e; do
     case "$e" in "?? "*) f="${e#"?? "}" ;; *) return 1 ;; esac
     [ ! -L "$1/$f" ] || return 1
     case "$f" in
-      .aec/installed-hooks/*/*) independent_copy "$1" "$2" "$f" || return 1 ;;
-      .aec/installed-hooks/*.*.json) ;;
-      .aec/*|.gemini/*) independent_copy "$1" "$2" "$f" || return 1 ;;
+      .aec/*|.gemini/*) hook_state_file "$1" "$f" || independent_copy "$1" "$2" "$f" || return 1 ;;
       *) return 1 ;;
     esac
   done < <(git -C "$1" status --porcelain -z --untracked-files=all 2>/dev/null || printf '\0\0')

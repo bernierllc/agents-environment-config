@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from aec.lib.hooks.state import ItemHookState, save_state
 from tests.test_prune_merged_worktrees_script import add_worktree, age, env, git, run  # noqa: F401
 
 STATE = ".aec/installed-hooks/skill.x.json"  # written only by the hook installer
@@ -21,7 +22,7 @@ def write(root: Path, rel: str, text: str = "{}") -> Path:
 
 
 def install(env, wt: Path) -> None:
-    write(wt, STATE)
+    save_state(wt, ItemHookState(item_type="skill", item_key="x"))  # the real writer pins the accepted shape
     write(wt, SHARED)
     write(env["repo"], SHARED)
 
@@ -142,13 +143,55 @@ def test_failing_status_read_keeps_the_worktree(env):
     assert DIRTY in out
 
 
-def test_failing_grep_filter_keeps_a_dirty_tracked_file(env):
-    wt = merged_worktree(env, "nogrep")
-    install(env, wt)
-    (wt / "nogrep.txt").write_text("edited")
-    fail_when(env, "grep", "-vE*")
+def test_failing_compare_keeps_the_worktree(env):
+    wt = merged_worktree(env, "nocmp")
+    install(env, wt)  # would be removed if the compare succeeded
+    fail_when(env, "cmp", "*")
     out = run(env)
-    assert (wt / "nogrep.txt").read_text() == "edited", out
+    assert (wt / SHARED).exists(), out
+    assert DIRTY in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"mine": true}',
+        "not json",
+        "[]",
+        '{"schema_version": 1, "item_type": "skill", "item_key": "other", "hooks_installed": []}',
+        '{"schema_version": 1, "item_type": "my", "item_key": "notes", "hooks_installed": [], "mine": 1}',
+    ],
+)
+def test_hand_written_file_named_like_hook_state_keeps_the_worktree(env, text):
+    wt = merged_worktree(env, "notes")
+    install(env, wt)
+    mine = write(wt, ".aec/installed-hooks/my.notes.json", text)
+    out = run(env)
+    assert mine.exists() and mine.read_text() == text, out
+    assert DIRTY in out
+
+
+@pytest.mark.parametrize("rel", [STATE, SHARED])
+def test_untracked_symlink_keeps_the_worktree(env, tmp_path, rel):
+    wt = merged_worktree(env, "linked")
+    install(env, wt)
+    target = tmp_path / "target.json"
+    target.write_bytes((wt / rel).read_bytes())  # same content: the link itself is the only reason to keep
+    (wt / rel).unlink()
+    (wt / rel).symlink_to(target)
+    out = run(env)
+    assert (wt / rel).is_symlink(), out
+    assert DIRTY in out
+
+
+def test_idle_merged_pr_head_with_installer_files_is_removed(env):
+    wt = add_worktree(env["repo"], "renamed", push=True)
+    env["merged"].write_text(f"original-name {git(wt, 'rev-parse', 'HEAD')}\n")
+    install(env, wt)
+    age(wt)
+    out = run(env)
+    assert not wt.exists(), out
+    assert "merged PR head, idle" in out
 
 
 def test_worktree_under_t3_worktrees_is_scanned_and_removed(env):
