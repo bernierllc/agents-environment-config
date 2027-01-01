@@ -14,7 +14,8 @@
 # notification on macOS. With LOW_DISK_CLEANUP=1 it also runs cleanup-hung-processes.sh from this
 # directory (kills hung processes and prunes Docker, including anonymous volumes), so that is opt-in.
 # Works on macOS and Linux. Needs gh to remove worktrees (without it, only node_modules is stripped)
-# and lsof or /proc to see busy worktrees (without either, nothing is touched).
+# and lsof or /proc to see busy worktrees (without either, nothing is touched). Recognising AEC's hook state files
+# needs python3; without it such a file keeps its worktree unless the primary checkout holds an identical copy.
 # Kept and reported: dirty worktrees, unpushed commits, open-PR branches, busy or recent worktrees.
 # Busy = a process whose cwd is inside the tree; the refusal line names it (command and pid). VM daemons
 # (limactl, colima, qemu-system-*, and ssh run against a Lima/Colima instance directory) hold a cwd but run no work, so they are ignored.
@@ -632,7 +633,11 @@ d = json.load(open(sys.argv[1], encoding="utf-8"))
 known = {"schema_version", "item_type", "item_key", "item_version", "hooks_file_hash", "hooks_installed",
          "hooks_skipped", "agents_targeted", "skipped_versions", "allow_custom_check", "hooks_enabled", "source_scope"}
 need = {"schema_version", "item_type", "item_key", "hooks_installed"}
+def identifier(n):  # state.py's _validate_identifier
+    return isinstance(n, str) and n not in ("", ".", "..") and "/" not in n and "\\" not in n
 sys.exit(not (need <= set(d) <= known
+              and type(d["schema_version"]) is int and d["schema_version"] == 1
+              and identifier(d["item_type"]) and identifier(d["item_key"])
               and sys.argv[2] == ".aec/installed-hooks/%s.%s.json" % (d["item_type"], d["item_key"])))
 PY
 }

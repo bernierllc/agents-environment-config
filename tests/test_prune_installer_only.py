@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -192,6 +193,44 @@ def test_idle_merged_pr_head_with_installer_files_is_removed(env):
     out = run(env)
     assert not wt.exists(), out
     assert "merged PR head, idle" in out
+
+
+@pytest.mark.parametrize(
+    "item_type, item_key, schema",
+    [
+        ("sub/skill", "x", 1),
+        ("a\\b", "x", 1),
+        ("..", "x", 1),
+        ("", "x", 1),
+        ("skill", "a\\b", 1),
+        ("skill", "y", 2),
+        ("skill", "y", "1"),
+        ("skill", "y", True),
+    ],
+)
+def test_state_the_installer_would_not_write_keeps_the_worktree(env, item_type, item_key, schema):
+    wt = merged_worktree(env, "badstate")
+    install(env, wt)
+    state = {"schema_version": schema, "item_type": item_type, "item_key": item_key, "hooks_installed": []}
+    mine = write(wt, f".aec/installed-hooks/{item_type}.{item_key}.json", json.dumps(state))
+    out = run(env)
+    assert mine.exists(), out
+    assert DIRTY in out
+
+
+def test_file_added_after_the_check_is_caught_before_forced_removal(env):
+    wt = merged_worktree(env, "late")
+    install(env, wt)  # installer files make the removal use --force, which skips git's own dirty check
+    # `du` runs between the first check and the removal: write a file at that moment
+    shim = Path(env["env"]["FAKE_GH_MERGED"]).parent / "bin" / "du"
+    shim.write_text(
+        f'#!/bin/bash\ncase "$*" in *"/.worktrees/late") echo mine > "{wt}/late.txt" ;; esac\n'
+        f'exec "{shutil.which("du")}" "$@"\n'
+    )
+    shim.chmod(0o755)
+    out = run(env)
+    assert (wt / "late.txt").exists(), out
+    assert "changed while it was being checked" in out
 
 
 def test_worktree_under_t3_worktrees_is_scanned_and_removed(env):
