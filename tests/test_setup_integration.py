@@ -1,6 +1,7 @@
 """Integration tests for setup flow: aec_json, test detection, ports, and prune."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -423,3 +424,95 @@ class TestSyncInstalledSection:
 
         assert "code-review" in result["installed"]["skills"]
         assert "typescript" in result["installed"]["rules"]
+
+
+def _enable_port_registry(monkeypatch):
+    monkeypatch.setattr(
+        "aec.lib.preferences.get_preference",
+        lambda key: True if key == "port_registry_enabled" else None,
+    )
+
+
+class TestPortRegistryOptOut:
+    """The repo's .aec.json can decline the Port Registry block."""
+
+    @pytest.mark.parametrize("raw", [
+        b'{"port_registry": false,}',
+        b'\xef\xbb\xbf{"port_registry": false}',
+        b'<<<<<<< HEAD\n{"port_registry": false}\n',
+        b"[1]",
+        b"true",
+        b"\xff\xfe",
+        None,  # .aec.json is a directory
+    ])
+    def test_unreadable_config_leaves_instructions_alone(self, tmp_path, monkeypatch, capsys, raw):
+        from aec.commands.repo import _inject_port_registry
+
+        _enable_port_registry(monkeypatch)
+        (tmp_path / "AGENTS.md").write_text("# my-app\n")
+        if raw is None:
+            (tmp_path / ".aec.json").mkdir()
+        else:
+            (tmp_path / ".aec.json").write_bytes(raw)
+
+        _inject_port_registry(tmp_path)
+
+        assert (tmp_path / "AGENTS.md").read_text() == "# my-app\n"
+        assert "cannot read .aec.json" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("value, warns", [("false", True), (0, True), (None, False), (True, False)])
+    def test_only_boolean_false_opts_out(self, tmp_path, monkeypatch, capsys, value, warns):
+        from aec.commands.repo import _PORT_START, _inject_port_registry
+
+        _enable_port_registry(monkeypatch)
+        (tmp_path / "AGENTS.md").write_text("# my-app\n")
+        (tmp_path / ".aec.json").write_text(json.dumps({"port_registry": value}))
+
+        _inject_port_registry(tmp_path)
+
+        assert _PORT_START in (tmp_path / "AGENTS.md").read_text()
+        assert ('Ignoring "port_registry"' in capsys.readouterr().out) is warns
+
+    @pytest.mark.parametrize("declined, sections", [(True, 0), (False, 1)])
+    def test_new_instructions_file_follows_the_opt_out(self, tmp_path, monkeypatch, declined, sections):
+        from aec.commands.repo import _copy_agent_files, _inject_port_registry
+
+        _enable_port_registry(monkeypatch)
+        monkeypatch.setattr("aec.lib.preferences.get_setting", lambda key: None)
+        if declined:
+            (tmp_path / ".aec.json").write_text('{"port_registry": false}')
+
+        _copy_agent_files(tmp_path, Path(__file__).resolve().parents[1])
+        _inject_port_registry(tmp_path)
+
+        assert (tmp_path / "AGENTS.md").read_text().count("## Port Registry") == sections
+
+    def test_setup_keeps_a_corrupt_config(self, tmp_path, monkeypatch, capsys):
+        from aec.commands.repo import setup
+
+        _enable_port_registry(monkeypatch)
+        monkeypatch.setattr("aec.lib.preferences.AEC_PREFERENCES", tmp_path / "prefs.json")
+        monkeypatch.setattr("aec.lib.preferences.AEC_HOME", tmp_path)
+        monkeypatch.setattr("aec.commands.repo.get_repo_root", lambda: Path(__file__).resolve().parents[1])
+        (tmp_path / "tools" / "rules" / "agents-environment-config").mkdir(parents=True)
+        monkeypatch.setattr("aec.commands.repo.AGENT_TOOLS_DIR", tmp_path / "tools")
+        monkeypatch.setattr("aec.commands.repo.is_logged", lambda p: False)
+        monkeypatch.setattr("aec.commands.repo.log_setup", lambda p, dry_run=False: None)
+        monkeypatch.setattr(
+            "builtins.input", lambda text: "n" if re.search(r"\[[yY]/[nN]", text) else ""
+        )
+        project = tmp_path / "my-project"
+        project.mkdir()
+        corrupt = '{"port_registry": false,}\n'
+        (project / ".aec.json").write_text(corrupt)
+
+        (project / "package.json").write_text('{"scripts": {"test": "jest"}}')
+
+        setup(str(project), skip_raycast=True)
+
+        out = capsys.readouterr().out
+        assert "Found existing .aec.json" not in out
+        assert "test suite(s)" not in out
+        assert "Leaving .aec.json unchanged" in out
+        assert (project / ".aec.json").read_text() == corrupt
+        assert "## Port Registry" not in (project / "AGENTS.md").read_text()

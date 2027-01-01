@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -96,14 +97,37 @@ def gh_deadline(deadline: float | None) -> Iterator[None]:
         _GH_DEADLINE.reset(token)
 
 
+# GitHub's wording for the primary limit, on gh's stderr. A secondary limit is left to block at once: GitHub asks
+# for a wait of 60 s or more, which no hook budget holds. The primary one is retried although its reset can be far
+# off, because the GraphQL endpoint has been seen to refuse one call and serve the next a few seconds later.
+RATE_LIMITED = re.compile(r"API rate limit (already )?exceeded", re.I)
+RATE_LIMIT_BACKOFF_S = 2.0
+
+
+def retry_rate_limit(attempt: Any, deadline: float | None) -> subprocess.CompletedProcess:
+    """attempt() once more, after a jittered backoff, only when it failed on a rate limit and the deadline has
+    room. Otherwise the first result is returned, and the caller blocks on it as before."""
+    proc = attempt()
+    if proc.returncode == 0 or not RATE_LIMITED.search(proc.stderr or ""):
+        return proc
+    wait = RATE_LIMIT_BACKOFF_S * (1 + random.random())  # jitter: a fleet of guards must not retry in step
+    if deadline is not None and deadline - time.monotonic() < wait + 1:
+        return proc
+    time.sleep(wait)
+    return attempt()
+
+
 def run_by_deadline(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess:
     """subprocess.run cut off at the gh_deadline in force (none outside one); raises TimeoutExpired when spent.
     Every gh subprocess on the merge-guard path goes through here, so one budget covers them all."""
     deadline = _GH_DEADLINE.get()
-    timeout = None if deadline is None else deadline - time.monotonic()
-    if timeout is not None and timeout <= 0:
-        raise subprocess.TimeoutExpired(cmd, 0)
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+
+    def attempt() -> subprocess.CompletedProcess:
+        timeout = None if deadline is None else deadline - time.monotonic()
+        if timeout is not None and timeout <= 0:
+            raise subprocess.TimeoutExpired(cmd, 0)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+    return retry_rate_limit(attempt, deadline)
 
 
 def _describe_call(args: list[str]) -> str:
@@ -274,10 +298,40 @@ def _all_nodes(conn: Any, what: str, next_page: Any) -> list[dict[str, Any]]:
         conn = next_page(page["endCursor"])
 
 
+_UNSET: Any = object()
+# One query carries the PR's scalars and page 1 of every connection (the merge guard's call burst tripped
+# GitHub's secondary rate limit while the primary bucket was far from empty). Later pages, which only a PR
+# with more than 50 of a kind needs, come from _pr_connection one page at a time.
+_LABEL_FIELDS = "name"
+_REVIEW_FIELDS = "state body commit { oid } author { login }"
+_ISSUE_COMMENT_FIELDS = "author { login } body"  # Codex keeps one summary comment updated: every comment is read
+_THREAD_FIELDS = f"id comments(first: 50) {{ {_COMMENT_FIELDS} }}"
+_PR_PAYLOAD_Q = """
+query($owner:String!, $name:String!, $number:Int!) {
+  repository(owner:$owner, name:$name) {
+    pullRequest(number:$number) {
+      number
+      body
+      baseRefName
+      headRefOid
+      labels(first: 50) { pageInfo { hasNextPage endCursor } nodes { %s } }
+      reviews(first: 50) { pageInfo { hasNextPage endCursor } nodes { %s } }
+      comments(first: 50) { pageInfo { hasNextPage endCursor } nodes { %s } }
+      reviewThreads(first: 50) { pageInfo { hasNextPage endCursor } nodes { %s } }
+    }
+  }
+}
+""" % (_LABEL_FIELDS, _REVIEW_FIELDS, _ISSUE_COMMENT_FIELDS, _THREAD_FIELDS)
+
+
 def _pr_connection(
-    owner: str, name: str, number: int, field: str, fields: str, hostname: str | None = None
+    owner: str, name: str, number: int, field: str, fields: str, hostname: str | None = None,
+    first_page: Any = _UNSET,
 ) -> list[dict[str, Any]]:
-    """Every node of pullRequest.<field> (reviews, labels, comments, reviewThreads)."""
+    """Every node of pullRequest.<field> (reviews, labels, comments, reviewThreads).
+
+    first_page is page 1 when the caller already has it (its absence still fails closed in _all_nodes);
+    without it page 1 is fetched too."""
     q = _PR_CONNECTION_Q % (field, fields)
 
     def fetch(cursor: str | None) -> Any:
@@ -287,14 +341,17 @@ def _pr_connection(
         data = _graphql(q, hostname=hostname, **variables)
         return ((data.get("repository") or {}).get("pullRequest") or {}).get(field)
 
-    return _all_nodes(fetch(None), f"pullRequest.{field} for {owner}/{name}#{number}", fetch)
+    conn = fetch(None) if first_page is _UNSET else first_page
+    return _all_nodes(conn, f"pullRequest.{field} for {owner}/{name}#{number}", fetch)
 
 
-def _review_threads(owner: str, name: str, number: int, hostname: str | None = None) -> list[dict[str, Any]]:
-    """Every review thread with every comment; comments past the first 50 are fetched per thread."""
+def _review_threads(owner: str, name: str, number: int, hostname: str | None = None,
+                    first_page: Any = _UNSET) -> list[dict[str, Any]]:
+    """Every review thread with every comment. Page 1 of each thread's comments arrives inside the
+    reviewThreads query; a thread with more than 50 comments costs one extra call per further page,
+    so the call count does not grow with the number of threads."""
     threads = []
-    for node in _pr_connection(owner, name, number, "reviewThreads",
-                               f"id comments(first: 50) {{ {_COMMENT_FIELDS} }}", hostname):
+    for node in _pr_connection(owner, name, number, "reviewThreads", _THREAD_FIELDS, hostname, first_page):
         thread_id = node.get("id")
 
         def more(cursor: str, _id: Any = thread_id) -> Any:
@@ -348,28 +405,16 @@ def codex_stale_state_shas(pr: dict[str, Any]) -> list[str]:
 def pr_payload(
     owner: str, name: str, number: int, hostname: str | None = None
 ) -> dict[str, Any]:
-    q = """
-    query($owner:String!, $name:String!, $number:Int!) {
-      repository(owner:$owner, name:$name) {
-        pullRequest(number:$number) {
-          number
-          body
-          baseRefName
-          headRefOid
-        }
-      }
-    }
-    """
-    data = _graphql(q, hostname=hostname, owner=owner, name=name, number=number)
+    data = _graphql(_PR_PAYLOAD_Q, hostname=hostname, owner=owner, name=name, number=number)
     pr = (data.get("repository") or {}).get("pullRequest")
     if not pr:
         raise RuntimeError(f"PR #{number} not found in {owner}/{name}")
-    pr["labels"] = {"nodes": _pr_connection(owner, name, number, "labels", "name", hostname)}
-    pr["reviews"] = {"nodes": _pr_connection(owner, name, number, "reviews",
-                                             "state body commit { oid } author { login }", hostname)}
-    # Codex keeps one summary comment updated: every PR conversation comment is read.
-    pr["comments"] = {"nodes": _pr_connection(owner, name, number, "comments", "author { login } body", hostname)}
-    pr["reviewThreads"] = {"nodes": _review_threads(owner, name, number, hostname)}
+    # .get: a connection the response lacks reads as None and fails closed in _all_nodes
+    pr["labels"] = {"nodes": _pr_connection(owner, name, number, "labels", _LABEL_FIELDS, hostname, pr.get("labels"))}
+    pr["reviews"] = {"nodes": _pr_connection(owner, name, number, "reviews", _REVIEW_FIELDS, hostname, pr.get("reviews"))}
+    pr["comments"] = {"nodes": _pr_connection(owner, name, number, "comments", _ISSUE_COMMENT_FIELDS, hostname,
+                                              pr.get("comments"))}
+    pr["reviewThreads"] = {"nodes": _review_threads(owner, name, number, hostname, pr.get("reviewThreads"))}
     pr["closerPermissions"] = closer_permissions(owner, name, pr, hostname)
     return pr
 
