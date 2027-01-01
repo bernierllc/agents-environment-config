@@ -2,17 +2,28 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import pytest
 
 from tests.test_prune_merged_worktrees_script import add_worktree, age, env, git, run  # noqa: F401
 
+STATE = ".aec/installed-hooks/skill.x.json"  # written only by the hook installer
+SHARED = ".gemini/settings.json"  # written by the installer and by hand
+DIRTY = "uncommitted changes or untracked files"
 
-def install(wt: Path) -> None:
-    for rel in (".aec/installed-hooks/skill.x.json", ".gemini/settings.json"):
-        (wt / rel).parent.mkdir(parents=True, exist_ok=True)
-        (wt / rel).write_text("{}")
+
+def write(root: Path, rel: str, text: str = "{}") -> Path:
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).write_text(text)
+    return root / rel
+
+
+def install(env, wt: Path) -> None:
+    write(wt, STATE)
+    write(wt, SHARED)
+    write(env["repo"], SHARED)
 
 
 def merged_worktree(env, name: str) -> Path:
@@ -21,54 +32,132 @@ def merged_worktree(env, name: str) -> Path:
     return wt
 
 
-def test_merged_worktree_with_only_installer_folders_is_removed(env):
+def test_merged_worktree_with_only_installer_files_is_removed(env):
     wt = merged_worktree(env, "inst")
-    install(wt)
+    install(env, wt)
     out = run(env)
     assert not wt.exists(), out
     assert not git(env["repo"], "branch", "--list", "inst")
 
 
 # a bare `.aec` is a file of that name, not the installer folder
-@pytest.mark.parametrize("rel", ["notes.txt", ".aecx/a", "src/.gemini/a", ".claude/skills/x/test_x.py", ".aec"])
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "notes.txt",
+        ".aecx/a",
+        "src/.gemini/a",
+        ".claude/skills/x/test_x.py",
+        ".aec",
+        ".gemini/styleguide.md",
+        ".gemini/commands/release.toml",
+        ".aec/my notes.md",
+        ".aec/directories.json",
+        ".aec/installed-hooks/notes.md",
+        ".aec/installed-hooks/sub/skill.x.json",
+    ],
+)
 def test_any_other_untracked_file_keeps_the_worktree(env, rel):
     wt = merged_worktree(env, "mixed")
     if rel != ".aec":
-        install(wt)
-    (wt / rel).parent.mkdir(parents=True, exist_ok=True)
-    (wt / rel).write_text("mine")
+        install(env, wt)
+    write(wt, rel, "mine")
     out = run(env)
     assert (wt / rel).exists() and (wt / rel).read_text() == "mine", out
-    assert "uncommitted changes or untracked files" in out
+    assert DIRTY in out
+
+
+def test_shared_file_that_differs_from_the_primary_keeps_the_worktree(env):
+    wt = merged_worktree(env, "differs")
+    install(env, wt)
+    (wt / SHARED).write_text("edited here")
+    out = run(env)
+    assert (wt / SHARED).read_text() == "edited here", out
+    assert DIRTY in out
 
 
 def test_modified_tracked_file_in_an_installer_folder_keeps_the_worktree(env):
     wt = add_worktree(env["repo"], "tracked", push=True)
-    install(wt)
+    write(wt, SHARED)
     git(wt, "add", ".gemini")
     git(wt, "commit", "-qm", "gemini")
     env["merged"].write_text(f"tracked {git(wt, 'rev-parse', 'HEAD')}\n")
-    (wt / ".gemini/settings.json").write_text("edited")
+    (wt / SHARED).write_text("edited")
     out = run(env)
-    assert (wt / ".gemini/settings.json").read_text() == "edited", out
+    assert (wt / SHARED).read_text() == "edited", out
 
 
-def test_installer_folders_still_keep_a_worktree_without_a_merged_pr(env):
+def test_staged_file_with_installer_files_keeps_the_worktree(env):
+    wt = merged_worktree(env, "staged")
+    install(env, wt)
+    write(wt, "new.txt", "mine")
+    git(wt, "add", "new.txt")
+    out = run(env)
+    assert (wt / "new.txt").exists(), out
+    assert DIRTY in out
+
+
+def test_open_pr_with_installer_files_is_kept_and_says_why(env):
+    wt = merged_worktree(env, "reopened")
+    env["open"].write_text(f"reopened {git(wt, 'rev-parse', 'HEAD')}\n")
+    install(env, wt)
+    out = run(env)
+    assert wt.exists(), out
+    assert "an open PR uses the branch name" in out and DIRTY not in out
+
+
+def test_unpushed_commit_with_installer_files_is_kept_and_says_why(env):
+    wt = merged_worktree(env, "ahead")
+    write(wt, "more.txt", "more")
+    git(wt, "add", "more.txt")
+    git(wt, "commit", "-qm", "more")
+    install(env, wt)
+    out = run(env)
+    assert wt.exists(), out
+    assert "HEAD is not the commit GitHub merged" in out and DIRTY not in out
+
+
+def test_installer_files_still_keep_a_worktree_without_a_merged_pr(env):
     wt = add_worktree(env["repo"], "pushed-only", push=True)
-    install(wt)
+    install(env, wt)
     age(wt)
     out = run(env)
     assert wt.exists(), out
-    assert "uncommitted changes or untracked files" in out
+    assert DIRTY in out
+
+
+def fail_when(env, tool: str, pattern: str) -> None:
+    """Put a `tool` on the script's PATH that exits 2 when its arguments match the shell pattern."""
+    shim = Path(env["env"]["FAKE_GH_MERGED"]).parent / "bin" / tool
+    shim.write_text(f'#!/bin/bash\ncase "$*" in {pattern}) exit 2 ;; esac\nexec "{shutil.which(tool)}" "$@"\n')
+    shim.chmod(0o755)
+
+
+def test_failing_status_read_keeps_the_worktree(env):
+    wt = merged_worktree(env, "nostatus")
+    install(env, wt)  # would be removed if the read succeeded
+    fail_when(env, "git", '*"status --porcelain -z"*')
+    out = run(env)
+    assert wt.exists(), out
+    assert DIRTY in out
+
+
+def test_failing_grep_filter_keeps_a_dirty_tracked_file(env):
+    wt = merged_worktree(env, "nogrep")
+    install(env, wt)
+    (wt / "nogrep.txt").write_text("edited")
+    fail_when(env, "grep", "-vE*")
+    out = run(env)
+    assert (wt / "nogrep.txt").read_text() == "edited", out
 
 
 def test_worktree_under_t3_worktrees_is_scanned_and_removed(env):
     wt = Path(env["env"]["PROJECTS_ROOT"]) / ".t3-worktrees" / "app" / "t3-abc"
     git(env["repo"], "worktree", "add", "-q", "-b", "t3-abc", str(wt), "main")
-    (wt / "work.txt").write_text("w")
+    write(wt, "work.txt", "w")
     git(wt, "add", ".")
     git(wt, "commit", "-qm", "work")
     env["merged"].write_text(f"t3-abc {git(wt, 'rev-parse', 'HEAD')}\n")
-    install(wt)
+    install(env, wt)
     out = run(env)
     assert not wt.exists(), out

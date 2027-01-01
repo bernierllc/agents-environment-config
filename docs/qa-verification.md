@@ -237,7 +237,7 @@ Use a throwaway `HOME` (for example `HOME=$(mktemp -d)`) so your real links are 
 3. Put the backup branch name in `PRUNE_HOLD_FILE`: it is kept as `held`.
 4. Add a worktree with a new branch (no commits of its own) on a commit that a merged PR reports as its head. `DRY_RUN=1` keeps it with `no commits of its own` until it is `PRUNE_IDLE_HOURS` old, also when `LOW_DISK_GB` is high enough to shorten the idle rules.
 5. Add an idle worktree on `production` (or the repo's default branch) at a commit a merged PR reports as its head: it is kept as `long-lived branch`. In an idle detached worktree at a merged head, commit, then check the merged head out again: it is kept because no ref contains that commit.
-6. In a clean worktree whose PR merged at its HEAD, add only untracked files under `.aec/` and `.gemini/`: `DRY_RUN=1` lists it as `would`. Add one untracked file anywhere else: it is kept.
+6. In a clean worktree whose PR merged at its HEAD, add an untracked `.aec/installed-hooks/skill.x.json` and an untracked `.gemini/settings.json` identical to the primary checkout's: `DRY_RUN=1` lists it as `would`. Change `settings.json`, or add `.gemini/notes.md` or any other untracked file: it is kept.
 
 ## Test-run memory guard (`scripts/resource-watch.py --test-guard`)
 
