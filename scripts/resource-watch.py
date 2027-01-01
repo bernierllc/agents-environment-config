@@ -25,10 +25,12 @@ Each run:
    notification and recurring.log in the log dir.
 
 5. With --test-guard (its own LaunchAgent, StartInterval 60) it does only this: sums the memory of each
-   test run (a node/npm/npx process running vitest or jest, plus its vitest/jest child processes) and,
-   when all test runs together are over RESOURCE_WATCH_TEST_BUDGET_MB (default 12288), stops the
-   biggest runs (SIGTERM, then SIGKILL after 5 s) until the rest fit, then notifies and records a
-   test-guard event (so repeats escalate through step 4). A test run is always safe to re-run, and it
+   test run (a node/npm/npx/pnpm/yarn/bun process whose entry point is vitest or jest, plus every
+   process under it: its workers, whatever their title) and, when all test runs together are over
+   RESOURCE_WATCH_TEST_BUDGET_MB (default 12288), stops the biggest runs (SIGTERM, then SIGKILL after
+   5 s, each signal only to the same process it measured) until the rest fit, then notifies and
+   drops a test-guard event in test-guard-events/, which the next main run merges into events.jsonl
+   (so repeats escalate through step 4; the guard never waits on the main run's lock). A test run is always safe to re-run, and it
    is what fills memory in minutes, faster than a 15-minute sample can report. Motivating incident:
    2026-12-31, one vitest run's 11 workers (cores - 1) at ~3.8 GB each took swap to 24.5 GB and the
    machine hit a watchdog panic.
@@ -81,10 +83,14 @@ DRY_RUN = os.environ.get("RESOURCE_WATCH_DRY_RUN") == "1"
 TEST_BUDGET_RAW = os.environ.get("RESOURCE_WATCH_TEST_BUDGET_MB", "12288")
 _b = TEST_BUDGET_RAW.strip()
 TEST_BUDGET_MB = int(_b) if _b.isascii() and _b.isdecimal() and int(_b) > 0 else None  # None: exit 1
-TEST_LAUNCHERS = {"node", "npm", "npx"}
-# shortcut: vitest and jest only (what has filled this machine); add playwright/mocha here when one does
-TEST_RUNNER = re.compile(r"(?:^|[\s/])(?:vitest|jest|jest-worker)(?:[\s/.]|$)")
+TEST_LAUNCHERS = {"node", "npm", "npx", "pnpm", "yarn", "bun", "bunx"}
+TEST_SUBCOMMANDS = {"exec", "x", "dlx"}  # `npm exec vitest`, `pnpm dlx jest`: the runner is the next word
+NODE_VALUE_FLAGS = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions"}
+# shortcut: vitest and jest only (what has filled this machine); `bun test`, playwright and mocha are not
+# covered, add them here when one does
+TEST_ENTRY = re.compile(r"(?:^|/)(?:vitest|jest)(?:\.[cm]?js)?$|/node_modules/(?:vitest|jest|jest-cli)/")
 TERM_GRACE_S = 5
+PENDING_DIR_NAME = "test-guard-events"
 
 
 # ---------- parsers (pure; covered by tests/test_resource_watch.py) ----------
@@ -217,50 +223,58 @@ def due_escalations(events: List[dict], now: float) -> List[Tuple[str, int]]:
     return sorted((k, n) for k, n in counts.items() if n >= ESCALATE_AFTER and k not in escalated)
 
 
-def parse_ps_args(text: str) -> Dict[int, Tuple[int, str]]:
-    """`ps -axo pid=,ppid=,args=` -> {pid: (ppid, args)}."""
-    out: Dict[int, Tuple[int, str]] = {}
+def parse_ps_args(text: str) -> Dict[int, Tuple[int, str, str]]:
+    """`ps -axo pid=,ppid=,lstart=,args=` -> {pid: (ppid, start time, args)}.
+
+    lstart is always five words ('Thu Jan  1 04:35:00 2027'); with the pid it names one process, so a
+    pid the kernel has reused since is told apart from the process that was measured."""
+    out: Dict[int, Tuple[int, str, str]] = {}
     for row in text.splitlines():
-        parts = row.split(None, 2)
-        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-            out[int(parts[0])] = (int(parts[1]), parts[2].strip() if len(parts) == 3 else "")
+        parts = row.split(None, 7)
+        if len(parts) >= 7 and parts[0].isdigit() and parts[1].isdigit():
+            out[int(parts[0])] = (int(parts[1]), " ".join(parts[2:7]), parts[7].strip() if len(parts) == 8 else "")
     return out
 
 
 def is_test_runner(args: str) -> bool:
-    """A vitest/jest process started by node/npm/npx; a shell whose command line merely names vitest is not."""
-    first, _, rest = args.partition(" ")
-    return os.path.basename(first) in TEST_LAUNCHERS and bool(TEST_RUNNER.search(rest))
+    """A launcher whose entry point is vitest or jest. An argument that merely names one (a config file,
+    a shell's command line, a worker's title like 'node (vitest 1)') is not; workers are found as
+    descendants of their runner instead."""
+    words = args.split()
+    if not words or os.path.basename(words[0]) not in TEST_LAUNCHERS:
+        return False
+    i = 1
+    while i < len(words):
+        w = words[i]
+        if w in NODE_VALUE_FLAGS:
+            i += 2
+        elif w.startswith("-") or w in TEST_SUBCOMMANDS:
+            i += 1
+        else:
+            return bool(TEST_ENTRY.search(w))
+    return False
 
 
 def test_runs(top: Dict[int, Tuple[float, str]],
-              procs: Dict[int, Tuple[int, str]]) -> List[Tuple[int, float, List[int]]]:
-    """Group test-runner processes into runs -> [(root pid, footprint MB, pids)], biggest first.
+              procs: Dict[int, Tuple[int, str, str]]) -> List[Tuple[int, float, Dict[int, str]]]:
+    """Group processes into test runs -> [(root pid, footprint MB, {pid: start time})], biggest first.
 
-    A run's root is its topmost test-runner ancestor (e.g. `npm exec vitest` over `node vitest` over
-    its workers), so one run's workers are stopped together."""
-    tests = {pid for pid, (_, args) in procs.items() if is_test_runner(args)}
-    runs: Dict[int, List[int]] = {}
-    for pid in tests:
-        root, seen = pid, set()
-        while procs[root][0] in tests and root not in seen:
-            seen.add(root)
-            root = procs[root][0]
-        runs.setdefault(root, []).append(pid)
-    out = [(root, sum(top.get(p, (0.0, ""))[0] for p in pids), sorted(pids)) for root, pids in runs.items()]
+    A run is its topmost runner (e.g. `npx vitest` over `node vitest`) plus every process under it, so
+    workers, shells and child tools count and are stopped together. A process top did not list (born
+    since) counts 0 MB until the next run."""
+    roots = {pid for pid, (_, _, args) in procs.items() if is_test_runner(args)}
+    runs: Dict[int, Dict[int, str]] = {}
+    for pid in procs:
+        top_root, cur, seen = None, pid, set()
+        while cur in procs and cur not in seen and cur > 1:
+            seen.add(cur)
+            if cur in roots:
+                top_root = cur
+            cur = procs[cur][0]
+        if top_root is not None:
+            runs.setdefault(top_root, {})[pid] = procs[pid][1]
+    out = [(root, sum(top.get(p, (0.0, ""))[0] for p in members), members) for root, members in runs.items()]
     return sorted(out, key=lambda r: (-r[1], r[0]))
-
-
-def runs_to_stop(runs: List[Tuple[int, float, List[int]]], budget_mb: int) -> List[Tuple[int, float, List[int]]]:
-    """The biggest runs, in order, whose stopping brings the total back to the budget or under."""
-    total = sum(mb for _, mb, _ in runs)
-    out = []
-    for run_ in runs:
-        if total <= budget_mb:
-            break
-        out.append(run_)
-        total -= run_[1]
-    return out
 
 
 # ---------- side effects ----------
@@ -575,6 +589,11 @@ def run_once() -> int:
         ok &= notify("Memory pressure", f"swap {swap_pct:.0f}%, free {free_pct}%. Biggest: {tops}")
 
     history = [e for e in read_jsonl(EVENTS, EVENT_SHAPE) if now - e.get("ts", 0) <= WINDOW_S]
+    # the test guard's events; a crash between writing events.jsonl and unlinking one leaves a copy already merged
+    pending = read_pending_events()
+    for _, row in pending:
+        if now - row["ts"] <= WINDOW_S and row not in history:
+            history.append(row)
 
     # 3a. agent threads over the ceiling: report to whoever manages them, never stop the session
     sessions = [pid for pid, name in names.items() if name == "claude"]
@@ -612,41 +631,64 @@ def run_once() -> int:
         # events first: a crash between the two writes drops one trend sample rather than this run's events
         write_jsonl(EVENTS, history + new_events)
         write_jsonl(SAMPLES, samples)
+        for path, _ in pending:
+            path.unlink(missing_ok=True)  # merged above; a vanished file was merged by an earlier run
     return 0 if ok else 1
 
 
-def stop_pids(pids: List[int]) -> bool:
-    """SIGTERM every pid, SIGKILL whatever is left after TERM_GRACE_S. True once all are gone."""
-    live = []
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-            live.append(pid)
-        except ProcessLookupError:  # already exited: nothing to stop
-            continue
-        except PermissionError as e:
-            print(f"test-guard: cannot signal pid {pid}: {e}", file=sys.stderr)
-            return False
-    deadline = time.time() + TERM_GRACE_S
-    while live and time.time() < deadline:
-        time.sleep(0.2)
-        live = [p for p in live if _alive(p)]
-    for pid in live:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:  # exited during the grace period's last tick
-            continue
-    return True
+def parse_live_starts(text: str) -> Dict[int, str]:
+    """`ps -axo pid=,stat=,lstart=` -> {pid: start time}, zombies left out: a stopped worker its parent has
+    not reaped yet holds no memory and cannot be signalled further."""
+    out: Dict[int, str] = {}
+    for row in text.splitlines():
+        parts = row.split()
+        if len(parts) == 7 and parts[0].isdigit() and not parts[1].startswith("Z"):
+            out[int(parts[0])] = " ".join(parts[2:7])
+    return out
 
 
-def _alive(pid: int) -> bool:
+def start_times() -> Dict[int, str]:
+    """{pid: start time} for every live process now."""
+    return parse_live_starts(run(["ps", "-axo", "pid=,stat=,lstart="]))
+
+
+def stop_pids(members: Dict[int, str]) -> bool:
+    """SIGTERM each process, SIGKILL what is left after TERM_GRACE_S, and check they are gone.
+
+    members is {pid: start time}; a pid whose start time no longer matches was reused by another
+    process and is never signalled. True once every measured process is gone."""
+    ok = True
+
+    def same(now: Dict[int, str]) -> List[int]:
+        return [pid for pid, start in members.items() if now.get(pid) == start]
+
+    def signal_all(pids: List[int], sig: int) -> None:
+        nonlocal ok
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:  # exited since the check: nothing to stop
+                continue
+            except PermissionError as e:  # keep going: the other processes still need stopping
+                print(f"test-guard: cannot signal pid {pid}: {e}", file=sys.stderr)
+                ok = False
+
     try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
+        signal_all(same(start_times()), signal.SIGTERM)
+        deadline = time.time() + TERM_GRACE_S
+        live = same(start_times())
+        while live and time.time() < deadline:
+            time.sleep(0.5)
+            live = same(start_times())
+        signal_all(live, signal.SIGKILL)
+        time.sleep(0.5)
+        left = same(start_times())
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
+        print(f"test-guard: cannot list processes while stopping: {why(e)}", file=sys.stderr)
         return False
-    except PermissionError:  # exists, owned by someone else
-        return True
+    if left:
+        print(f"test-guard: still running after SIGKILL: {left}", file=sys.stderr)
+    return ok and not left
 
 
 def run_cwd(pid: int) -> str:
@@ -657,22 +699,37 @@ def run_cwd(pid: int) -> str:
         return f"cwd unknown ({why(e)})"
 
 
-def record_events(rows: List[dict]) -> None:
-    """Append rows to events.jsonl under the main run's lock, so neither write drops the other's rows.
+def drop_event(row: dict) -> bool:
+    """Write one event as its own file in test-guard-events/, for the main run to merge.
 
-    Waits at most 30 s: a wedged main run must not stop the guard's next run from stopping tests."""
-    with (LOG_DIR / ".lock").open("a") as lock:
-        deadline = time.time() + 30
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.time() > deadline:
-                    print("test-guard: main run holds the lock for over 30s; event not recorded", file=sys.stderr)
-                    return
-                time.sleep(0.5)
-        write_jsonl(EVENTS, read_jsonl(EVENTS, EVENT_SHAPE) + rows)
+    No lock: the main run can hold its lock for minutes, and the guard must never wait on it."""
+    pending = LOG_DIR / PENDING_DIR_NAME
+    try:
+        pending.mkdir(parents=True, exist_ok=True)
+        path = pending / f"{time.time_ns()}-{os.getpid()}.json"
+        tmp = path.with_suffix(".tmp")  # the main run reads only *.json, so it never sees half a file
+        tmp.write_text(json.dumps(row))
+        os.replace(tmp, path)
+        return True
+    except OSError as e:
+        print(f"test-guard: cannot record event {row}: {e}", file=sys.stderr)
+        return False
+
+
+def read_pending_events() -> List[Tuple[Path, dict]]:
+    """The guard's dropped events; a bad file is logged and left for someone to look at."""
+    out = []
+    for path in sorted((LOG_DIR / PENDING_DIR_NAME).glob("*.json")):
+        try:
+            row = json.loads(path.read_text(errors="replace"))
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"skipping unreadable test-guard event {path}: {e}", file=sys.stderr)
+            continue
+        if has_shape(row, EVENT_SHAPE):
+            out.append((path, row))
+        else:
+            print(f"skipping malformed test-guard event {path}", file=sys.stderr)
+    return out
 
 
 def test_guard() -> int:
@@ -680,37 +737,39 @@ def test_guard() -> int:
         print(f"test-guard: RESOURCE_WATCH_TEST_BUDGET_MB must be a whole number of MB above 0, got {TEST_BUDGET_RAW!r}",
               file=sys.stderr)
         return 1
+    ps = ["ps", "-axo", "pid=,ppid=,lstart=,args="]
     try:
-        procs = parse_ps_args(run(["ps", "-axo", "pid=,ppid=,args="]))
-        runs = test_runs({}, procs)
-        if not runs:
+        if not test_runs({}, parse_ps_args(run(ps))):
             return 0  # the common case: no top call, so a 60 s interval costs next to nothing
         top = parse_top(run(["top", "-l", "1", "-o", "mem", "-stats", "pid,mem,command"]))
+        procs = parse_ps_args(run(ps))  # after top: the tree is at least as new as the measurement
     except (subprocess.SubprocessError, OSError, ValueError) as e:
         print(f"test-guard: cannot sample the machine, nothing done: {why(e)}", file=sys.stderr)
         return 1
     runs = test_runs(top, procs)
     total = sum(mb for _, mb, _ in runs)
-    doomed = runs_to_stop(runs, TEST_BUDGET_MB)
-    if not doomed:
+    if total <= TEST_BUDGET_MB:
         return 0
-    ok, rows, now = True, [], time.time()
+    ok, remaining, now = True, total, time.time()
     print(f"== {time.strftime('%F %T')} test-guard{' (dry run)' if DRY_RUN else ''}: "
           f"{len(runs)} test runs use {total:.0f} MB, budget {TEST_BUDGET_MB} MB")
-    for root, mb, pids in doomed:
+    for root, mb, members in runs:
+        if remaining <= TEST_BUDGET_MB:
+            break
         where = run_cwd(root)
-        desc = f"stop test run {root} ({len(pids)} processes, {mb:.0f} MB) in {where}"
+        desc = f"stop test run {root} ({len(members)} processes, {mb:.0f} MB) in {where}"
         print(("DRY-RUN would: " if DRY_RUN else "ACTION: ") + desc)
         if DRY_RUN:
+            remaining -= mb
             continue
-        stopped = stop_pids(pids)
+        stopped = stop_pids(members)
+        if stopped:
+            remaining -= mb  # a run that would not stop still holds its memory: the next biggest goes too
         ok &= stopped
-        rows.append({"ts": now, "key": "test-guard", "detail": f"{mb:.0f} MB in {where}" + ("" if stopped else ", stop failed")})
-        ok &= notify("Test run stopped", f"{mb / 1024:.1f} GiB test run in {where}: all test runs were over "
-                                         f"{TEST_BUDGET_MB / 1024:.0f} GiB")
-    if rows:
-        LOG_DIR.mkdir(parents=True, exist_ok=True)
-        record_events(rows)
+        ok &= drop_event({"ts": now, "key": "test-guard",
+                          "detail": f"{mb:.0f} MB in {where}" + ("" if stopped else ", stop failed")})
+        ok &= notify("Test run stopped" if stopped else "Test run would not stop",
+                     f"{mb / 1024:.1f} GiB test run in {where}: all test runs were over {TEST_BUDGET_MB / 1024:.0f} GiB")
     return 0 if ok else 1
 
 

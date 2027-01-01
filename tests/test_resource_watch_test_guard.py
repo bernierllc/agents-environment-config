@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import importlib.util
 import json
 import subprocess
@@ -16,54 +17,80 @@ spec = importlib.util.spec_from_file_location("resource_watch_guard", SCRIPT)
 rw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rw)
 
-# Two vitest runs (100 under an agent's bash, 200 via npm exec), a jest run, and look-alikes that are not tests.
-PS = """\
-  50     1 /bin/bash -c npx vitest run && echo done
- 100    50 node /repo/a/node_modules/.bin/vitest run
- 101   100 /opt/node/bin/node /repo/a/node_modules/vitest/dist/workers/forks.js
- 102   100 /opt/node/bin/node /repo/a/node_modules/vitest/dist/workers/forks.js
- 103   100 /repo/a/node_modules/@esbuild/darwin-arm64/bin/esbuild --service
- 200     1 npm exec vitest run apps/api/test/x.test.ts
- 201   200 node /repo/b/node_modules/.bin/vitest run apps/api/test/x.test.ts
- 202   201 node /repo/b/node_modules/vitest/dist/workers/forks.js
- 300     1 node /repo/c/node_modules/.bin/jest
- 301   300 node /repo/c/node_modules/jest-worker/build/processChild.js
- 400     1 node /repo/d/server.js --name vitest-dashboard
- 500     1 grep vitest
-"""
+START = "Fri Jan 15 04:00:00 2027"
+
+
+def ps(rows: str) -> str:
+    """'pid ppid args' rows -> `ps -axo pid=,ppid=,lstart=,args=` output, every process started at START."""
+    out = []
+    for row in rows.strip().splitlines():
+        pid, ppid, args = row.split(None, 2)
+        out.append(f"{pid:>5} {ppid:>5} {START}     {args}")
+    return "\n".join(out) + "\n"
+
+
+# A vitest run under an agent's bash with Vitest 3 worker titles and a shell between runner and tool, a
+# vitest run via npm exec, a jest run via pnpm, and look-alikes that are not tests.
+PS = ps("""
+50 1 /bin/bash -c npx vitest run && echo done
+100 50 node /repo/a/node_modules/.bin/vitest run
+101 100 node (vitest 1)
+102 100 node (vitest 2)
+104 100 /bin/sh -c tsc --noEmit
+105 104 /repo/a/node_modules/.bin/tsc --noEmit
+200 1 npm exec vitest run apps/api/test/x.test.ts
+201 200 node /repo/b/node_modules/.bin/vitest run apps/api/test/x.test.ts
+202 201 node /repo/b/node_modules/vitest/dist/workers/forks.js
+300 1 pnpm exec jest
+301 300 node /repo/c/node_modules/jest-worker/build/processChild.js
+400 1 node /repo/d/server.js --config /repo/d/vitest.config.ts
+401 1 node /repo/d/server.js --name vitest-dashboard
+500 1 grep vitest
+""")
 
 TOP = """PID    MEM   COMMAND
 100    300M  node
 101    3.8G  node
 102    3.7G  node
-103    50M   esbuild
+105    500M  tsc
 200    20M   npm
 201    200M  node
 202    2000M node
-300    100M  node
+300    100M  pnpm
 301    900M  node
-400    4G    node
+400    13G   node
+401    4G    node
 """
 
 
-def test_only_node_launched_vitest_and_jest_count():
-    procs = rw.parse_ps_args(PS)
-    runners = {pid for pid, (_, args) in procs.items() if rw.is_test_runner(args)}
-    assert runners == {100, 101, 102, 200, 201, 202, 300, 301}
+@pytest.mark.parametrize("args,expected", [
+    ("node /repo/node_modules/.bin/vitest run", True),
+    ("/opt/homebrew/bin/node /repo/node_modules/vitest/vitest.mjs", True),
+    ("npx vitest", True),
+    ("npm exec --yes -- vitest run", True),
+    ("pnpm exec jest --ci", True),
+    ("pnpm dlx vitest", True),
+    ("bunx vitest", True),
+    ("node -r ts-node/register /repo/node_modules/.bin/jest", True),
+    ("node --max-old-space-size=4096 /repo/node_modules/jest-cli/bin/jest.js", True),
+    ("node /repo/server.js --config /repo/vitest.config.ts", False),
+    ("node /repo/server.js --name vitest-dashboard", False),
+    ("node (vitest 1)", False),  # a worker: found as a descendant of its runner, never as a root
+    ("/bin/bash -c npx vitest run", False),
+    ("grep vitest", False),
+    ("pnpm test", False),  # the script's own node vitest child is the runner
+    ("bun test", False),  # bun's own runner: not covered (see the shortcut in the script)
+])
+def test_a_runner_is_a_launcher_whose_entry_point_is_vitest_or_jest(args, expected):
+    assert rw.is_test_runner(args) is expected
 
 
-def test_runs_group_workers_under_their_topmost_runner_biggest_first():
+def test_runs_hold_every_descendant_of_their_topmost_runner_biggest_first():
     runs = rw.test_runs(rw.parse_top(TOP), rw.parse_ps_args(PS))
-    assert [(root, pids) for root, _, pids in runs] == [(100, [100, 101, 102]), (200, [200, 201, 202]), (300, [300, 301])]
-    assert [round(mb) for _, mb, _ in runs] == [300 + 3891 + 3789, 2220, 1000]
-
-
-def test_stops_biggest_runs_until_the_rest_fit():
-    runs = rw.test_runs(rw.parse_top(TOP), rw.parse_ps_args(PS))
-    assert rw.runs_to_stop(runs, 20000) == []
-    assert [r[0] for r in rw.runs_to_stop(runs, 5000)] == [100]
-    assert [r[0] for r in rw.runs_to_stop(runs, 1000)] == [100, 200]
-    assert [r[0] for r in rw.runs_to_stop(runs, 100)] == [100, 200, 300]
+    assert [(root, sorted(members)) for root, _, members in runs] == [
+        (100, [100, 101, 102, 104, 105]), (200, [200, 201, 202]), (300, [300, 301])]
+    assert [round(mb) for _, mb, _ in runs] == [300 + 3891 + 3789 + 500, 2220, 1000]
+    assert all(start == START for _, _, members in runs for start in members.values())
 
 
 @pytest.fixture
@@ -77,34 +104,44 @@ def guard(tmp_path, monkeypatch):
 
     logs = tmp_path / "logs"
     monkeypatch.setattr(rw, "run", fake_run)
-    monkeypatch.setattr(rw, "stop_pids", lambda pids: stopped.append(pids) or True)
-    monkeypatch.setattr(rw, "notify", lambda title, msg: calls.append(["notify", msg]) or True)
+    monkeypatch.setattr(rw, "stop_pids", lambda members: stopped.append(sorted(members)) or True)
+    monkeypatch.setattr(rw, "notify", lambda title, msg: calls.append(["notify", title, msg]) or True)
     monkeypatch.setattr(rw, "LOG_DIR", logs)
-    monkeypatch.setattr(rw, "EVENTS", logs / "events.jsonl")
     monkeypatch.setattr(rw, "DRY_RUN", False)
     monkeypatch.setattr(rw, "TEST_BUDGET_MB", 5000)
     return calls, stopped, outputs, logs
 
 
+def dropped(logs: Path):
+    return [json.loads(p.read_text()) for p in sorted((logs / rw.PENDING_DIR_NAME).glob("*.json"))]
+
+
 def test_over_budget_stops_the_biggest_run_notifies_and_records(guard):
     calls, stopped, _, logs = guard
     assert rw.test_guard() == 0
-    assert stopped == [[100, 101, 102]]
-    assert any(c[0] == "notify" and "/repo/a" in c[1] for c in calls)
-    rows = [json.loads(line) for line in (logs / "events.jsonl").read_text().splitlines()]
+    assert stopped == [[100, 101, 102, 104, 105]]  # never the 13 GB server.js that names a vitest config
+    assert any(c[0] == "notify" and "/repo/a" in c[2] for c in calls)
+    rows = dropped(logs)
     assert [r["key"] for r in rows] == ["test-guard"] and "/repo/a" in rows[0]["detail"]
 
 
 def test_under_budget_does_nothing(guard, monkeypatch):
-    calls, stopped, _, logs = guard
+    _, stopped, _, logs = guard
     monkeypatch.setattr(rw, "TEST_BUDGET_MB", 20000)
     assert rw.test_guard() == 0
-    assert stopped == [] and not (logs / "events.jsonl").exists()
+    assert stopped == [] and not (logs / rw.PENDING_DIR_NAME).exists()
+
+
+def test_a_big_node_process_that_is_not_a_test_is_never_stopped(guard, monkeypatch):
+    _, stopped, outputs, _ = guard
+    outputs["ps"] = ps("400 1 node /repo/d/server.js --config /repo/d/vitest.config.ts")
+    monkeypatch.setattr(rw, "TEST_BUDGET_MB", 1)
+    assert rw.test_guard() == 0 and stopped == []
 
 
 def test_no_test_runs_skips_top(guard):
     calls, stopped, outputs, _ = guard
-    outputs["ps"] = " 400 1 node /repo/d/server.js\n"
+    outputs["ps"] = ps("400 1 node /repo/d/server.js")
     assert rw.test_guard() == 0
     assert [c[0] for c in calls] == ["ps"] and stopped == []
 
@@ -113,14 +150,36 @@ def test_dry_run_stops_nothing(guard, monkeypatch):
     _, stopped, _, logs = guard
     monkeypatch.setattr(rw, "DRY_RUN", True)
     assert rw.test_guard() == 0
-    assert stopped == [] and not (logs / "events.jsonl").exists()
+    assert stopped == [] and not (logs / rw.PENDING_DIR_NAME).exists()
 
 
-def test_failed_stop_fails_the_run_and_is_recorded(guard, monkeypatch):
-    _, _, _, logs = guard
-    monkeypatch.setattr(rw, "stop_pids", lambda pids: False)
+def test_a_run_that_will_not_stop_means_the_next_biggest_stops_too(guard, monkeypatch):
+    calls, _, _, logs = guard
+    tried = []
+    monkeypatch.setattr(rw, "stop_pids", lambda members: (tried.append(min(members)), False)[1])
+    monkeypatch.setattr(rw, "TEST_BUDGET_MB", 5000)  # stopping run 100 alone would have been enough
     assert rw.test_guard() == 1
-    assert "stop failed" in (logs / "events.jsonl").read_text()
+    assert tried == [100, 200, 300]  # none stopped, so the total never came back under the budget
+    assert all("stop failed" in r["detail"] for r in dropped(logs))
+    assert any(c[0] == "notify" and c[1] == "Test run would not stop" for c in calls)
+
+
+def test_the_guard_never_waits_on_the_main_runs_lock(guard):
+    _, stopped, _, logs = guard
+    logs.mkdir(parents=True)
+    with (logs / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the main run, mid-escalation
+        t = time.time()
+        assert rw.test_guard() == 0
+        assert time.time() - t < 5
+    assert stopped and [r["key"] for r in dropped(logs)] == ["test-guard"]
+
+
+def test_an_event_that_cannot_be_written_fails_the_run(guard, monkeypatch):
+    _, _, _, logs = guard
+    logs.mkdir(parents=True)
+    (logs / rw.PENDING_DIR_NAME).write_text("not a directory")
+    assert rw.test_guard() == 1
 
 
 @pytest.mark.parametrize("raw", ["0", "abc", "-5", "²"])
@@ -130,6 +189,10 @@ def test_invalid_budget_exits_1(monkeypatch, raw):
     assert r.returncode == 1 and "RESOURCE_WATCH_TEST_BUDGET_MB" in r.stderr
 
 
+def real_starts(*procs):
+    return {p.pid: rw.start_times()[p.pid] for p in procs}
+
+
 def test_stop_pids_terms_then_kills_a_process_that_ignores_term(monkeypatch):
     monkeypatch.setattr(rw, "TERM_GRACE_S", 0.5)
     polite = subprocess.Popen(["sleep", "30"])
@@ -137,7 +200,43 @@ def test_stop_pids_terms_then_kills_a_process_that_ignores_term(monkeypatch):
                                  "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(30)"],
                                 stdout=subprocess.PIPE)
     stubborn.stdout.readline()  # its SIGTERM handler is installed
+    members = {**real_starts(polite, stubborn), 99999999: START}
     t = time.time()
-    assert rw.stop_pids([polite.pid, stubborn.pid, 99999999]) is True
+    assert rw.stop_pids(members) is True
     assert polite.wait(5) == -15 and stubborn.wait(5) == -9
     assert time.time() - t < 5
+
+
+def test_stop_pids_never_signals_a_reused_pid(monkeypatch):
+    monkeypatch.setattr(rw, "TERM_GRACE_S", 0.5)
+    other = subprocess.Popen(["sleep", "30"])  # holds a pid the guard measured as a different process
+    try:
+        assert rw.stop_pids({other.pid: "Mon Jan  1 00:00:00 2001"}) is True
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait(5)
+
+
+def test_stop_pids_keeps_going_past_a_pid_it_may_not_signal(monkeypatch):
+    monkeypatch.setattr(rw, "TERM_GRACE_S", 0.5)
+    refused, mine = subprocess.Popen(["sleep", "30"]), subprocess.Popen(["sleep", "30"])
+    real_kill = rw.os.kill
+
+    def kill(pid, sig):
+        if pid == refused.pid and sig:
+            raise PermissionError(1, "Operation not permitted")
+        real_kill(pid, sig)
+
+    monkeypatch.setattr(rw.os, "kill", kill)
+    try:
+        assert rw.stop_pids(real_starts(refused, mine)) is False  # refused is still running
+        assert mine.wait(5) == -15
+    finally:
+        real_kill(refused.pid, 9)  # Popen.kill would go through the refusing fake
+        refused.wait(5)
+
+
+def test_zombies_count_as_stopped():
+    text = f"  10 Z    {START}\n  11 S+   {START}\n  12 R    {START}\n"
+    assert rw.parse_live_starts(text) == {11: START, 12: START}
