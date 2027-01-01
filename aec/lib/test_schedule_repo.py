@@ -142,9 +142,9 @@ class _ScheduleState:
 
 
 def _load_state(repo: Path) -> _ScheduleState:
-    from .aec_json import create_skeleton, load_aec_json
+    from .aec_json import create_skeleton, read_aec_json
 
-    data = load_aec_json(repo)
+    data = read_aec_json(repo)
     if data is None:
         data = create_skeleton(repo.name)
 

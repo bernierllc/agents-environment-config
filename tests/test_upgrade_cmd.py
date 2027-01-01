@@ -853,3 +853,13 @@ class TestUpgradeMigratesPortRegistryBlock:
 
         run_upgrade(yes=True)
         assert _PORT_START in (project / "AGENTINFO.md").read_text()
+
+        # A repo that declined the block in its .aec.json stays untouched.
+        declined = upgrade_env["repo"].parent / "my-api"
+        declined.mkdir()
+        (declined / "AGENTINFO.md").write_text("# my-api\n")
+        (declined / ".aec.json").write_text(json.dumps({"port_registry": False}))
+        monkeypatch.setattr("aec.commands.upgrade.get_all_tracked_repos", lambda: [declined])
+
+        run_upgrade(yes=True)
+        assert (declined / "AGENTINFO.md").read_text() == "# my-api\n"

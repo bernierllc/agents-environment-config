@@ -13,7 +13,7 @@ from ..lib.prompt_catalog.discovery_area import (
 )
 from ..lib.prompt_catalog.install_flow_area import item_prompt_id
 from ..lib.prompts import prompt
-from ..lib.aec_json import load_aec_json
+from ..lib.aec_json import load_aec_json, read_aec_json
 from ..lib.config import AEC_HOME
 from ..lib.scope import resolve_scope, Scope, ScopeError
 from ..lib.sources import discover_available, get_source_dirs
@@ -425,7 +425,7 @@ def run_discover(
     # Validate scope
     if not global_flag:
         # Check .aec.json exists for local repos
-        aec_json = load_aec_json(Path.cwd())
+        aec_json = read_aec_json(Path.cwd())
         if aec_json is None:
             Console.error(
                 "This repo is not tracked by AEC. "

@@ -64,6 +64,16 @@ aec config set aec_json_gitignored true
 
 When `aec_json_gitignored` is `true`, `aec setup` adds `.aec.json` to `.gitignore`. When `false`, it removes that entry if present.
 
+## Opting out of the Port Registry block
+
+When the port registry is enabled, AEC adds a Port Registry section to the repo's instructions file (`AGENTS.md`, or `AGENTINFO.md` in legacy repos). To keep it out of one repo, add this top-level key and commit it:
+
+```json
+"port_registry": false
+```
+
+`aec setup` and `aec upgrade` then leave the section out. If `.aec.json` cannot be read as a JSON object, they warn and add nothing; no `aec` command overwrites such a file, and commands that would write it stop with repair steps (`aec setup` carries on without it); a value other than `true`, `false` or `null` is warned about and ignored. The bundled port-management rule only applies where the section exists, so it does not apply to that repo. The key does not stop `ports` from being registered, and it does not remove a section already in the file; delete that once. If `.aec.json` is gitignored, the key does not reach new clones or worktrees.
+
 ## Sections
 
 | Section | Purpose |
