@@ -1026,6 +1026,26 @@ def test_a_failed_sample_still_delivers_queued_pings(machine, monkeypatch):
     assert any("vitest" in b for b in sent)
 
 
+def test_a_run_that_cannot_save_its_logs_still_delivers(machine, monkeypatch):
+    sent = guardian(machine, monkeypatch)
+    rw.queue_guardian("Test run stopped", "Test run stopped", "vitest")
+
+    def full(*a, **k):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(rw, "write_jsonl", full)
+    with pytest.raises(OSError):
+        rw.main()
+    assert any("vitest" in b for b in sent)
+
+
+def test_no_send_starts_after_the_deadline(machine, monkeypatch):
+    sent = guardian(machine, monkeypatch)
+    rw.queue_guardian("k", "t", "m")
+    clock = iter([0, 0, rw.GUARDIAN_FLUSH_BUDGET_S + 0.5])  # deadline, loop check, then late before the send
+    monkeypatch.setattr(rw.time, "monotonic", lambda: next(clock))
+    assert not rw.flush_guardian() and sent == []
+
+
 def test_stale_pings_are_dropped(machine, monkeypatch):
     _, logs = machine
     sent = guardian(machine, monkeypatch)

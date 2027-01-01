@@ -522,8 +522,12 @@ def flush_guardian() -> bool:
             continue
         body = (f"MACHINE ALERT from resource-watch on {os.uname().nodename}: {row['title']}: {row['msg']}\n"
                 f"Find and fix the root cause, then add the protection that stops it recurring. Logs: {LOG_DIR}\n")
+        left = int(deadline - time.monotonic())
+        if left < 1:
+            print("guardian: send budget used; the rest wait for the next run", file=sys.stderr)
+            return False
         try:
-            run(["/bin/bash", "-c", GUARDIAN_CMD], max(1, min(60, int(deadline - time.monotonic()))), stdin=body)
+            run(["/bin/bash", "-c", GUARDIAN_CMD], min(60, left), stdin=body)
         except (subprocess.SubprocessError, OSError) as e:
             print(f"guardian command failed for '{key}'; it and the rest retry next run: {why(e)}", file=sys.stderr)
             try:  # to the back of the queue (the name orders it; its ts still ages it out)
@@ -700,7 +704,12 @@ def main() -> int:
             print("resource-watch: another run holds the lock; skipping this one")
             return 0
         os.utime(lock_path)  # the start time a skipper reads
-        return run_once()
+        rc = 1
+        try:
+            rc = run_once()
+        finally:  # every run drains the spool, also one that failed (no sample, disk full): after the logs,
+            flushed = flush_guardian()  # so a slow guardian delays nothing; the guard only spools
+        return rc if flushed else 1
 
 
 def run_once() -> int:
@@ -718,11 +727,9 @@ def run_once() -> int:
         disk_used, disk_avail = int(df[2]), int(df[3])
     except (subprocess.SubprocessError, OSError, ValueError, IndexError) as e:
         print(f"resource-watch: cannot sample the machine, nothing done: {why(e)}", file=sys.stderr)
-        flush_guardian()  # pings the test guard queued still go out
         return 1
     if disk_used + disk_avail <= 0:
         print(f"resource-watch: df reported no blocks for {Path.home()}; cannot sample disk", file=sys.stderr)
-        flush_guardian()
         return 1
     disk_free_pct = int(disk_avail * 100 / (disk_used + disk_avail))
     by_label = label_footprints(top, ppids, labels)  # over every process; only the display is capped
@@ -814,7 +821,6 @@ def run_once() -> int:
         write_jsonl(SAMPLES, samples)
         for path, _ in pending:
             path.unlink(missing_ok=True)  # merged above; a vanished file was merged by an earlier run
-    ok &= flush_guardian()  # last, after the logs are saved, so a slow guardian delays nothing; the guard only spools
     return 0 if ok else 1
 
 
