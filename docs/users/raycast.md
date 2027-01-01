@@ -92,7 +92,7 @@ Each run removes dangling images and build cache older than `DOCKER_PRUNE_MIN_AG
 
 Removal is opt-in because it makes a reversible stop permanent. With it on, a project that `stop-idle-containers.py` stopped with `docker compose stop` loses its containers after the age limit, and `docker compose up -d` has to recreate them. `cleanup-hung-processes.sh` already removes every stopped container with no age limit, so if you schedule it too, the age limit here protects nothing.
 
-It keeps volumes. To let it delete some, name them exactly (no patterns) in `DOCKER_GUARD_VOLUME_ALLOWLIST` (comma or space separated) or in the file at `DOCKER_GUARD_VOLUME_ALLOWLIST_FILE` (one name per line, `#` comments). An allowlisted volume that no container uses is then only reported; with `DOCKER_GUARD_DELETE_VOLUMES=1` it is deleted, data included. With container removal also on, one run removes a stopped container and then deletes the allowlisted volume it held. `DOCKER_GUARD_DRY_RUN=1` (or `true`, `yes`) removes nothing and lists those volumes too. A Docker CLI pointed at a non-local endpoint is left alone.
+It keeps volumes. To let it delete some, name them exactly (no patterns) in `DOCKER_GUARD_VOLUME_ALLOWLIST` (comma or space separated) or in the file at `DOCKER_GUARD_VOLUME_ALLOWLIST_FILE` (one name per line, `#` comments). An allowlisted volume that no container uses is then only reported; with `DOCKER_GUARD_DELETE_VOLUMES=1` it is deleted, data included. With container removal also on, one run removes a stopped container and then deletes the allowlisted volume it held. `DOCKER_GUARD_DRY_RUN=1` (or `true`, `yes`) removes nothing and lists those volumes too; any other non-empty value exits 2 without removing anything. A Docker CLI pointed at a non-local endpoint is left alone.
 
 On Colima it then reads the free space inside the VM and, under `DOCKER_MIN_FREE_GB` (default 10, in GiB), prints `LOW DISK` on stderr and exits 3. Docker Desktop's VM disk cannot be read this way, so the check is skipped with a message. Exit 0 with Docker down means it is confirmed stopped (`colima status` says so, or the daemon socket refuses the connection on other runtimes). Exit 1 means a step or setting failed, `docker` is not on `PATH`, or Docker is not answering and is not confirmed stopped.
 
@@ -114,7 +114,7 @@ colima stop -p <profile>
 colima start -p <profile>
 ```
 
-If the resize command fails, for example because a mount is busy, it stops before checking or resizing the filesystem. Run the last two commands to bring Docker back.
+If unmounting fails, it stops before checking or resizing the filesystem. Run the last two commands to bring Docker back.
 
 ### Disk reclaim
 

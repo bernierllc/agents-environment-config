@@ -13,7 +13,8 @@ On Colima it then reads free space inside the VM and complains when it is under
 DOCKER_MIN_FREE_GB (default 10). Other runtimes skip that check.
 
 Exit codes: 0 fine, or the runtime is confirmed stopped; 1 a step or setting failed, or the
-runtime's state is unknown or broken; 3 the VM is low on disk.
+runtime's state is unknown or broken; 2 DOCKER_GUARD_DRY_RUN has an unrecognised value; 3 the VM is low
+on disk.
 """
 
 import calendar
@@ -99,7 +100,7 @@ def prune(env: dict, hours: float, names: Set[str], dry: bool) -> bool:
             lines = run(cmd, env, 300).strip().splitlines()
             say(f"ran {' '.join(cmd)}: {lines[-1] if lines else 'done'}")
         except (subprocess.SubprocessError, OSError) as e:
-            if cmd[1] == "rm" and gone_or_restarted(e):
+            if cmd[1] == "rm" and isinstance(e, subprocess.CalledProcessError) and gone_or_restarted(e):
                 say(f"kept {cmd[-1]}: it restarted or is already gone")
                 return
             say(f"FAILED {' '.join(cmd)}: {why(e)}", err=True)
@@ -164,6 +165,11 @@ def main() -> int:
     except (ValueError, OSError) as e:
         say(f"bad setting, nothing removed: {e}", err=True)
         return 1
+    preview = os.environ.get("DOCKER_GUARD_DRY_RUN", "")
+    if preview and preview.lower() not in ("1", "true", "yes"):
+        say(f"DOCKER_GUARD_DRY_RUN={preview!r} is not 1, true or yes; nothing removed. Unset it to run for real.",
+            err=True)
+        return 2
     if not shutil.which("docker"):
         say("docker is not on PATH, nothing checked", err=True)
         return 1
@@ -189,7 +195,7 @@ def main() -> int:
     except (subprocess.SubprocessError, OSError) as e:
         down = why(e)
     if not down:
-        ok = prune(env, hours, names, os.environ.get("DOCKER_GUARD_DRY_RUN", "").lower() in ("1", "true", "yes"))
+        ok = prune(env, hours, names, bool(preview))
     else:
         # A refused Colima socket also means "VM up, daemon dead", so only Colima can say it is stopped.
         stopped = colima_stopped(profile) if profile else bool(NOT_RUNNING.search(down))

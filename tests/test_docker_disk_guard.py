@@ -40,6 +40,13 @@ def broken(key):
 
 
 verb = " ".join(args[:2])
+if verb == "context inspect":
+    print(os.environ["FAKE_ENDPOINT"])
+    sys.exit()
+with open(os.environ["FAKE_LOG"] + ".env", "a") as log:
+    log.write(f"{os.environ.get('DOCKER_HOST')} {os.environ.get('DOCKER_CONTEXT')}\n")
+if os.environ.get("FAKE_FAILS") in (args[0], verb):
+    fail("boom")
 if args[0] == "version":
     mode = broken("FAKE_DAEMON")
     if mode == "refused":
@@ -58,6 +65,9 @@ elif args[0] == "inspect":
         fail("Error: No such object: " + cid)
     print(containers[cid]["finished"])
 elif args[0] == "rm":
+    if args[-1] == os.environ.get("FAKE_RM_HANGS"):
+        print("still removing", file=sys.stderr, flush=True)
+        time.sleep(30)
     if args[-1] == os.environ.get("FAKE_RESTARTED"):
         fail("cannot remove container: container is running: stop the container before removing")
     del containers[args[-1]]
@@ -182,6 +192,44 @@ def test_vanished_or_restarted_container_is_not_a_failure(tmp_path):
     assert result.returncode == 0, result.stderr
     assert removals(calls) == ["rm dead", *PRUNES]
     assert "kept dead" in result.stdout
+
+
+def test_timed_out_removal_fails_but_the_run_continues(tmp_path):
+    quick = tmp_path / "guard.py"  # same script with a 1s removal timeout
+    quick.write_text(SCRIPT.read_text().replace("env, 300)", "env, 1)"))
+    result, calls = guard(tmp_path, script=quick, FAKE_RM_HANGS="old", FAKE_FREE_GB="4", **REMOVE, **DELETE)
+    assert result.returncode == 3, result.stderr
+    assert "FAILED docker rm old: timed out" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert removals(calls) == ["rm old", "rm dead", *PRUNES, "volume rm allowed"]
+
+
+@pytest.mark.parametrize("value", ["on", "y", "0"])
+def test_unrecognised_dry_run_value_removes_nothing(tmp_path, value):
+    result, calls = guard(tmp_path, DOCKER_GUARD_DRY_RUN=value, **REMOVE, **DELETE)
+    assert result.returncode == 2
+    assert "DOCKER_GUARD_DRY_RUN" in result.stderr
+    assert calls == []
+
+
+def test_dry_run_without_removal_does_not_list_held_volumes(tmp_path):
+    result, _ = guard(tmp_path, DOCKER_GUARD_DRY_RUN="1", **DELETE)
+    assert "docker volume rm allowed" in result.stdout
+    assert "held" not in result.stdout
+
+
+@pytest.mark.parametrize("command", ["ps", "volume ls"])
+def test_unreadable_docker_state_exits_1(tmp_path, command):
+    result, _ = guard(tmp_path, FAKE_FAILS=command, **DELETE)
+    assert result.returncode == 1
+    assert "FAILED to read Docker's state" in result.stderr
+
+
+def test_every_call_is_pinned_to_the_resolved_endpoint(tmp_path):
+    endpoint = f"unix://{tmp_path}/.colima/default/docker.sock"
+    result, _ = guard(tmp_path, DOCKER_HOST="", DOCKER_CONTEXT="other", FAKE_ENDPOINT=endpoint)
+    assert result.returncode == 0, result.stderr
+    assert set((tmp_path / "calls.log.env").read_text().splitlines()) == {f"{endpoint} None"}
 
 
 @pytest.mark.parametrize("setting", [
