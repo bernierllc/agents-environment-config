@@ -31,28 +31,39 @@ PS = f"""  100     1 {START} /Applications/T3.app/Contents/MacOS/T3
   400   100 {START} claude --output-format stream-json T3CODE_THREAD_ID=thread-b
   500     1 {START} /usr/bin/python3 something.py
 """
-# the same rows without -E: the environment is gone, arguments stay
-PLAIN = "\n".join(line.split(" T3CODE_THREAD_ID=")[0] for line in PS.splitlines()) + "\n"
 
 
 def test_parse_ps_reads_pid_parent_start_and_thread():
-    procs = sss.parse_ps(PLAIN, PS)
+    procs = sss.parse_ps(PS)
     assert procs[200] == (100, " ".join(START.split()), "thread-a")
     assert procs[500] == (1, " ".join(START.split()), None)
 
 
 def test_session_roots_are_the_top_processes_of_each_thread():
-    assert sss.session_roots(sss.parse_ps(PLAIN, PS)) == {"thread-a": [200, 300], "thread-b": [400]}
+    assert sss.session_roots(sss.parse_ps(PS)) == {"thread-a": [200, 300], "thread-b": [400]}
 
 
-def test_a_thread_id_in_the_arguments_does_not_tag_the_process():
-    row = f"  600     1 {START} grep T3CODE_THREAD_ID=thread-a"
-    assert sss.parse_ps(row, row)[600][2] is None
-    assert sss.parse_ps(row, row + " T3CODE_THREAD_ID=thread-b")[600][2] == "thread-b"
+def test_env_thread_reads_only_a_whole_entry():
+    assert sss.env_thread(["PATH=/bin", "T3CODE_THREAD_ID=thread-a"]) == "thread-a"
+    assert sss.env_thread(["NOTE=x T3CODE_THREAD_ID=thread-a", "PATH=/bin"]) is None
+    assert sss.env_thread(None) is None and sss.env_thread(["T3CODE_THREAD_ID="]) is None
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads process environments from the kernel")
+def test_thread_text_in_an_argument_or_another_variable_does_not_tag_a_process():
+    tid = f"t-{os.getpid()}-spoof"
+    env = {k: v for k, v in os.environ.items() if k != "T3CODE_THREAD_ID"}
+    p = subprocess.Popen(SLEEPER + [f"T3CODE_THREAD_ID={tid}"], env={**env, "NOTE": f"x T3CODE_THREAD_ID={tid}"})
+    try:
+        time.sleep(0.3)
+        assert sss.read_procs()[p.pid][2] is None
+    finally:
+        p.kill()
+        p.wait()
 
 
 def test_descendants_follow_children_with_the_same_thread():
-    procs = sss.parse_ps(PLAIN, PS)
+    procs = sss.parse_ps(PS)
     assert sss.descendants(procs, [200, 300], "thread-a") == [201]
     assert sss.descendants(procs, [400], "thread-b") == []
 
@@ -62,7 +73,11 @@ def test_alive_raises_when_ps_fails(monkeypatch):
                         lambda *a, **k: subprocess.CompletedProcess(a, 2, stdout="", stderr="boom"))
     with pytest.raises(subprocess.SubprocessError):
         sss.alive(1, START)
-    monkeypatch.setattr(sss.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, stdout=""))
+    monkeypatch.setattr(sss.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 1, stdout="", stderr="ps: bad option"))
+    with pytest.raises(subprocess.SubprocessError):
+        sss.alive(1, START)
+    monkeypatch.setattr(sss.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, stdout="", stderr=""))
     assert sss.alive(1, START) is False
 
 

@@ -13,15 +13,18 @@ A thread is picked when all of these hold, read from T3's state database (read-o
 - it has been settled for at least STOP_SETTLED_HOURS (default 1, at least 0.25);
 - it is not archived or deleted (T3 already stops those);
 - none of its runs is queued or running.
-The thread id is read from the process environment only, never from its arguments: `ps -E` appends
-the environment after the command, so the plain command line is read too and cut off first.
+The thread id is read from the process's own environment entries (resource-watch's proc_argv_env,
+the kernel's copy), never from the space-joined `ps -E` line, which only picks the candidates: there
+an argument or another variable's value can hold text that looks like T3CODE_THREAD_ID=<id>.
 Each process carrying T3CODE_THREAD_ID=<that thread> whose parent does not carry the same id is a
 session root. Right before signalling a thread, the database and the process list are read again:
 a thread that was unsettled, re-settled, archived or given a run since is left alone, and so is a
 pid whose start time changed (the system reused it). The roots and every descendant carrying the
 same id then get SIGTERM together, and all of them are checked TERM_GRACE_S later.
-Left: a run queued in the milliseconds between that last read and the signal loses its session;
-T3 sees an exited process and the next message starts a new one with the thread's context.
+Left: T3 has no way to hold a thread while its session is stopped, so a run queued in the
+milliseconds between the last database read and the signal loses its session; T3 sees an exited
+process and the next message starts a new one with the thread's context. The database is read once
+more after signalling, and such a thread is reported and the run exits 1.
 
 STOP_SETTLED_DRY_RUN=1 prints what it would stop. T3_STATE_DB overrides the database path.
 macOS only (reads other processes' environment with `ps -E`); elsewhere it exits 0.
@@ -32,6 +35,7 @@ after SIGTERM.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import os
@@ -52,6 +56,10 @@ THREAD_ENV = re.compile(r"(?:^|\s)T3CODE_THREAD_ID=(\S+)")
 C_LOCALE = {**os.environ, "LC_ALL": "C"}  # lstart is five words only in the C locale
 
 Proc = Tuple[int, str, Optional[str]]  # (ppid, start time, thread id)
+
+_spec = importlib.util.spec_from_file_location("resource_watch", Path(__file__).resolve().with_name("resource-watch.py"))
+rw = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(rw)
 
 
 # ---------- pure (covered by tests/test_stop_settled_sessions.py) ----------
@@ -74,29 +82,26 @@ def iso_ts(value: object) -> Optional[float]:
     return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
 
 
-def _ps_rows(text: str) -> Dict[int, Tuple[int, str, str]]:
-    rows = {}
+def parse_ps(text: str) -> Dict[int, Proc]:
+    """`ps -Eww -axo pid=,ppid=,lstart=,command=` in the C locale -> {pid: (ppid, lstart, candidate thread id)}.
+
+    The id here only marks a candidate; env_thread() reads the real one."""
+    procs = {}
     for line in text.splitlines():
         f = line.split(None, 7)
-        if len(f) >= 7 and f[0].isdigit() and f[1].isdigit():
-            rows[int(f[0])] = (int(f[1]), " ".join(f[2:7]), f[7] if len(f) > 7 else "")
-    return rows
-
-
-def parse_ps(plain: str, with_env: str) -> Dict[int, Proc]:
-    """`ps -ww -axo pid=,ppid=,lstart=,command=` and the same with -E, in the C locale
-    -> {pid: (ppid, lstart, thread id)}. The thread id comes from the text -E adds after the command,
-    so an argument that merely names a thread id never tags a process."""
-    cmds = _ps_rows(plain)
-    procs = {}
-    for pid, (ppid, start, full) in _ps_rows(with_env).items():
-        cmd = cmds.get(pid)
-        tid = None
-        if cmd and cmd[:2] == (ppid, start) and full.startswith(cmd[2]):
-            m = THREAD_ENV.search(full[len(cmd[2]):])
-            tid = m.group(1) if m else None
-        procs[pid] = (ppid, start, tid)
+        if len(f) < 7 or not (f[0].isdigit() and f[1].isdigit()):
+            continue
+        found = THREAD_ENV.findall(f[7]) if len(f) > 7 else []
+        procs[int(f[0])] = (int(f[1]), " ".join(f[2:7]), found[-1] if found else None)
     return procs
+
+
+def env_thread(env: Optional[List[str]]) -> Optional[str]:
+    """The T3CODE_THREAD_ID value among a process's exact environment entries (None if unreadable or absent)."""
+    for entry in env or []:
+        if entry.startswith("T3CODE_THREAD_ID="):
+            return entry.split("=", 1)[1] or None
+    return None
 
 
 def session_roots(procs: Dict[int, Proc]) -> Dict[str, List[int]]:
@@ -151,11 +156,14 @@ def read_threads() -> Tuple[Dict[str, float], Set[str]]:
 
 
 def read_procs() -> Dict[int, Proc]:
-    def ps(flags: str) -> str:
-        return subprocess.run(["ps", flags, "-axo", "pid=,ppid=,lstart=,command="], capture_output=True,
-                              text=True, timeout=60, check=True, env=C_LOCALE).stdout
-    plain = ps("-ww")
-    return parse_ps(plain, ps("-Eww"))
+    out = subprocess.run(["ps", "-Eww", "-axo", "pid=,ppid=,lstart=,command="], capture_output=True,
+                         text=True, timeout=60, check=True, env=C_LOCALE).stdout
+    procs = parse_ps(out)
+    for pid, (ppid, start, hint) in procs.items():
+        if hint:
+            found = rw.proc_argv_env(pid)
+            procs[pid] = (ppid, start, env_thread(found[1] if found else None))
+    return procs
 
 
 def alive(pid: int, start: str) -> bool:
@@ -163,8 +171,8 @@ def alive(pid: int, start: str) -> bool:
     r = subprocess.run(["ps", "-o", "stat=,lstart=", "-p", str(pid)], capture_output=True, text=True,
                        timeout=10, env=C_LOCALE)
     f = r.stdout.split()
-    if r.returncode == 1 and not f:
-        return False  # ps -p exits 1 with no rows when the pid does not exist
+    if r.returncode == 1 and not f and not r.stderr.strip():
+        return False  # ps -p exits 1 with no rows and no error when the pid does not exist
     if r.returncode != 0:
         raise subprocess.SubprocessError(f"ps -p {pid} exited {r.returncode}: {r.stderr.strip()}")
     # a zombie has exited and only waits for its parent to collect it
@@ -198,13 +206,15 @@ def main() -> int:
         return 0
 
     signalled: List[Tuple[str, int, str]] = []
+    ok = True
     for tid, pids in sorted(stop.items()):
-        try:  # read again right before signalling: the thread may have been messaged, archived or given a run
-            settled_now, busy_now = read_threads()
+        try:  # processes first, the database last: it is the one T3 changes when the thread gets a run
             procs_now = read_procs()
+            settled_now, busy_now = read_threads()
         except (sqlite3.Error, subprocess.SubprocessError, OSError) as e:
             print(f"stop-settled-sessions: cannot re-check {tid}, stopping nothing more: {e}", file=sys.stderr)
-            return 1
+            ok = False
+            break  # still check what was already signalled
         if settled_now.get(tid) != settled[tid] or tid in busy_now:
             print(f"skip {tid}: unsettled, re-settled, archived or running again")
             continue
@@ -217,8 +227,17 @@ def main() -> int:
                 signalled.append((tid, pid, procs_now[pid][1]))
             except ProcessLookupError:
                 pass  # exited on its own in between: the goal is met
+    if signalled:
+        try:
+            _, busy_after = read_threads()
+            for tid in sorted({t for t, _p, _s in signalled} & busy_after):
+                print(f"FAILED: {tid} got a run while its session was being stopped; its next message restarts it",
+                      file=sys.stderr)
+                ok = False
+        except sqlite3.Error as e:
+            print(f"FAILED: cannot re-read T3 state after signalling: {e}", file=sys.stderr)
+            ok = False
     time.sleep(TERM_GRACE_S if signalled else 0)
-    ok = True
     for tid, pid, start in signalled:
         try:
             running = alive(pid, start)

@@ -258,9 +258,18 @@ def proc_argv(pid: int) -> Optional[List[str]]:
 
     ps joins the arguments with spaces, which loses where one ends and the next begins: a path with a
     space or a ' - ' in it, or an argument that merely names a runner, reads like something else."""
+    found = proc_argv_env(pid)
+    return found[0] if found else None
+
+
+def proc_argv_env(pid: int) -> Optional[Tuple[List[str], List[str]]]:
+    """(argv, environment entries) of pid, each entry exactly as the process holds it, or None.
+
+    ps -E joins the environment with spaces too, so a value holding ' NAME=x' reads like a variable."""
     if sys.platform.startswith("linux"):
         try:
-            return [a.decode(errors="replace") for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[:-1]]
+            return tuple([a.decode(errors="replace") for a in Path(f"/proc/{pid}/{f}").read_bytes().split(b"\0")[:-1]]
+                         for f in ("cmdline", "environ"))
         except OSError:
             return None
     libc = ctypes.CDLL(None, use_errno=True)
@@ -278,7 +287,11 @@ def proc_argv(pid: int) -> Optional[List[str]]:
         return None
     # argv starts at the exact padded offset, so an empty argv[0] is kept, not skipped as padding
     args = raw[4 + (path_len + 1 + 7) // 8 * 8:].split(b"\0")
-    return [a.decode(errors="replace") for a in args[:argc]] if len(args) > argc else None
+    if len(args) <= argc:
+        return None
+    env = args[argc:]
+    env = env[:env.index(b"")] if b"" in env else env  # an empty string ends the environment
+    return [a.decode(errors="replace") for a in args[:argc]], [e.decode(errors="replace") for e in env]
 
 
 def is_test_runner(argv: List[str]) -> bool:
