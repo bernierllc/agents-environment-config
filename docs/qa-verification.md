@@ -237,3 +237,13 @@ Use a throwaway `HOME` (for example `HOME=$(mktemp -d)`) so your real links are 
 3. Put the backup branch name in `PRUNE_HOLD_FILE`: it is kept as `held`.
 4. Add a worktree with a new branch (no commits of its own) on a commit that a merged PR reports as its head. `DRY_RUN=1` keeps it with `no commits of its own` until it is `PRUNE_IDLE_HOURS` old, also when `LOW_DISK_GB` is high enough to shorten the idle rules.
 5. Add an idle worktree on `production` (or the repo's default branch) at a commit a merged PR reports as its head: it is kept as `long-lived branch`. In an idle detached worktree at a merged head, commit, then check the merged head out again: it is kept because no ref contains that commit.
+
+## Test-run memory guard (`scripts/resource-watch.py --test-guard`)
+
+Use a temporary `RESOURCE_WATCH_DIR` and never point it at the real log folder. The fake runner below is a plain node script, so nothing real is stopped.
+
+1. Make `"$TMP/Project With Spaces/node_modules/.bin/vitest"` containing `setTimeout(()=>{},60000)` and start it with `node`. Also start `node -pe 'vitest = 0; setTimeout(()=>{},60000)'` and `node server.js --config vitest.config.ts` (any long-running script).
+2. Run `RESOURCE_WATCH_DRY_RUN=1 RESOURCE_WATCH_TEST_BUDGET_MB=1 python3 scripts/resource-watch.py --test-guard`. It prints one `DRY-RUN would:` line for the fake vitest, names its folder, exits 0, writes no files and lists neither of the other two processes.
+3. Without `RESOURCE_WATCH_DRY_RUN`, the same command stops the fake vitest (SIGTERM, then SIGKILL after 5 seconds), shows a "Test run stopped" notification and leaves one `.json` file in `test-guard-events/`. The other two keep running.
+4. Run the memory watch (`python3 scripts/resource-watch.py`) with the same log dir: the event appears once in `events.jsonl` and the `test-guard-events/` file is gone.
+5. With no test run going, the guard exits 0 without running `top`. `RESOURCE_WATCH_TEST_BUDGET_MB=abc` exits 1 and names the variable.

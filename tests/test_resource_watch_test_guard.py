@@ -42,7 +42,8 @@ PS = ps("""
 201 200 node /repo/b/node_modules/.bin/vitest run apps/api/test/x.test.ts
 202 201 node /repo/b/node_modules/vitest/dist/workers/forks.js
 300 1 pnpm exec jest
-301 300 node /repo/c/node_modules/jest-worker/build/processChild.js
+301 300 node /repo/c/node_modules/.bin/jest
+302 301 node /repo/c/node_modules/jest-worker/build/processChild.js
 400 1 node /repo/d/server.js --config /repo/d/vitest.config.ts
 401 1 node /repo/d/server.js --name vitest-dashboard
 500 1 grep vitest
@@ -71,11 +72,10 @@ TOP = """PID    MEM   COMMAND
 @pytest.mark.parametrize("args,expected", [
     ("node /repo/node_modules/.bin/vitest run", True),
     ("/opt/homebrew/bin/node /repo/node_modules/vitest/vitest.mjs", True),
-    ("npx vitest", True),
-    ("npm exec --yes -- vitest run", True),
-    ("pnpm exec jest --ci", True),
-    ("pnpm dlx vitest", True),
-    ("bunx vitest", True),
+    ("npx vitest", False),  # its node child running node_modules/.bin/vitest is the run
+    ("npm exec --yes -- vitest run", False),
+    ("pnpm exec jest --ci", False),
+    ("bun /repo/node_modules/.bin/vitest", True),
     ("node -r ts-node/register /repo/node_modules/.bin/jest", True),
     ("node --max-old-space-size=4096 /repo/node_modules/jest-cli/bin/jest.js", True),
     ("node /repo/server.js --config /repo/vitest.config.ts", False),
@@ -87,6 +87,12 @@ TOP = """PID    MEM   COMMAND
     ("node -e 0 /repo/node_modules/.bin/vitest", False),
     ("node --eval=0 vitest", False),
     ("node -p 1 jest", False),
+    ("node -pe 'vitest = 0' /repo/node_modules/.bin/vitest", False),
+    ("node -r ts-node/register -pe 0 /repo/node_modules/jest/bin/jest.js", False),
+    ("node /work/Project With Spaces/node_modules/.bin/vitest run", True),
+    ("node /work/Project With Spaces/node_modules/vitest/dist/workers/forks.js", True),
+    ("node /repo/node_modules/.bin/vitest-dashboard", False),
+    ("node /repo/node_modules/jest-worker/build/processChild.js", False),
     ("/bin/bash -c npx vitest run", False),
     ("grep vitest", False),
     ("pnpm test", False),  # the script's own node vitest child is the runner
@@ -99,8 +105,8 @@ def test_a_runner_is_a_launcher_whose_entry_point_is_vitest_or_jest(args, expect
 def test_runs_hold_every_descendant_of_their_topmost_runner_biggest_first():
     runs = rw.test_runs(rw.parse_top(TOP), rw.parse_ps_args(PS))
     assert [(root, sorted(members)) for root, _, members in runs] == [
-        (601, [601, 602]), (100, [100, 101, 102, 104, 105]), (200, [200, 201, 202]), (300, [300, 301])]
-    assert [round(mb) for _, mb, _ in runs] == [150 + 16384, 300 + 3891 + 3789 + 500, 2220, 1000]
+        (601, [601, 602]), (100, [100, 101, 102, 104, 105]), (201, [201, 202]), (301, [301, 302])]
+    assert [round(mb) for _, mb, _ in runs] == [150 + 16384, 300 + 3891 + 3789 + 500, 2200, 900]
     assert all(start == START for _, _, members in runs for start in members.values())
 
 
@@ -170,7 +176,7 @@ def test_a_run_that_will_not_stop_means_the_next_biggest_stops_too(guard, monkey
     monkeypatch.setattr(rw, "stop_pids", lambda members: (tried.append(min(members)), False)[1])
     monkeypatch.setattr(rw, "TEST_BUDGET_MB", 5000)  # stopping runs 601 and 100 would have been enough
     assert rw.test_guard() == 1
-    assert tried == [601, 100, 200, 300]  # none stopped, so the total never came back under the budget
+    assert tried == [601, 100, 201, 301]  # none stopped, so the total never came back under the budget
     assert all("stop failed" in r["detail"] for r in dropped(logs))
     assert any(c[0] == "notify" and c[1] == "Test run would not stop" for c in calls)
 

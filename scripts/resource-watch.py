@@ -83,16 +83,15 @@ DRY_RUN = os.environ.get("RESOURCE_WATCH_DRY_RUN") == "1"
 TEST_BUDGET_RAW = os.environ.get("RESOURCE_WATCH_TEST_BUDGET_MB", "12288")
 _b = TEST_BUDGET_RAW.strip()
 TEST_BUDGET_MB = int(_b) if _b.isascii() and _b.isdecimal() and int(_b) > 0 else None  # None: exit 1
-TEST_LAUNCHERS = {"node", "npm", "npx", "pnpm", "yarn", "bun", "bunx"}
-TEST_SUBCOMMANDS = {"exec", "x", "dlx"}  # `npm exec vitest`, `pnpm dlx jest`: the runner is the next word
-NODE_VALUE_FLAGS = {"-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions"}
+TEST_LAUNCHERS = {"node", "bun"}
+# The runner's own script inside node_modules, found anywhere in the command line, so a project path with
+# spaces still matches. npx, npm exec and pnpm exec start this same script as a child, so that child is the run.
 # shortcut: vitest and jest only (what has filled this machine); `bun test`, playwright and mocha are not
 # covered, add them here when one does
-TEST_ENTRY = re.compile(r"(?:^|/)(?:vitest|jest)(?:\.[cm]?js)?$|/node_modules/(?:vitest|jest|jest-cli)/")
-# Vitest 3+ retitles its CLI process to this (its workers to "node (vitest N)"), and ps shows the new title
+TEST_ENTRY = re.compile(r"/node_modules/(?:\.bin/(?:vitest|jest)(?=\s|$)|(?:vitest|jest|jest-cli)/)")
+# node runs inline code or stdin: -e, -p and clusters such as -pe, --eval, --print, or a bare '-'
+NODE_EVAL_FLAG = re.compile(r"(?:^|\s)(?:-[a-zA-Z]*[ep][a-zA-Z]*|--eval|--print|-)(?:=|\s|$)")
 VITEST_TITLE = re.compile(r"node \(vitest(?: \d+)?\)")  # vitest 3 retitles its CLI and each worker
-# node runs stdin or inline code here, so a later word is that program's argument, not an entry point
-NODE_EVAL_FLAGS = {"-", "-e", "--eval", "-p", "--print"}
 C_LOCALE = {**os.environ, "LC_ALL": "C"}  # lstart is five words only in the C locale
 TERM_GRACE_S = 5
 PENDING_DIR_NAME = "test-guard-events"
@@ -242,27 +241,17 @@ def parse_ps_args(text: str) -> Dict[int, Tuple[int, str, str]]:
 
 
 def is_test_runner(args: str) -> bool:
-    """A launcher whose entry point is vitest or jest, or a process vitest 3 retitled ('node (vitest)',
-    'node (vitest 1)'). An argument that merely names one (a config file, a shell's command line, stdin
-    or --eval code given 'vitest' as an argument) is not. A worker groups under its runner; a worker
-    orphaned by a stopped runner is a run of its own, so it cannot outlive the sweep."""
+    """node or bun running vitest's or jest's own script from node_modules, or a process vitest 3 retitled
+    ('node (vitest)', 'node (vitest 1)'). An argument that merely names one (a config file, a shell's
+    command line, inline or stdin code that mentions it) is not. A worker groups under its runner; a
+    worker orphaned by a stopped runner is a run of its own, so it cannot outlive the sweep."""
     if VITEST_TITLE.fullmatch(args.strip()):
         return True
-    words = args.split()
-    if not words or os.path.basename(words[0]) not in TEST_LAUNCHERS:
+    words = args.split(None, 1)
+    m = TEST_ENTRY.search(args)
+    if not words or os.path.basename(words[0]) not in TEST_LAUNCHERS or not m:
         return False
-    i = 1
-    while i < len(words):
-        w = words[i]
-        if w in NODE_EVAL_FLAGS or w.startswith(("--eval=", "--print=")):
-            return False
-        if w in NODE_VALUE_FLAGS:
-            i += 2
-        elif w.startswith("-") or w in TEST_SUBCOMMANDS:
-            i += 1
-        else:
-            return bool(TEST_ENTRY.search(w))
-    return False
+    return not NODE_EVAL_FLAG.search(args[len(words[0]):m.start()])
 
 
 def test_runs(top: Dict[int, Tuple[float, str]],
