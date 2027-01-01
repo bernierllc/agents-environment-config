@@ -905,6 +905,78 @@ def test_escalation_reaches_the_guardian_with_evidence_even_if_the_log_append_fa
     assert len(sent) == 1 and "swap 96%" in sent[0]
 
 
+def test_dry_run_and_no_command_leave_the_spool_alone(machine, monkeypatch):
+    _, logs = machine
+    sent = guardian(machine, monkeypatch)
+    rw.queue_guardian("k", "t", "m")
+    monkeypatch.setattr(rw, "DRY_RUN", True)
+    assert rw.flush_guardian()
+    monkeypatch.setattr(rw, "DRY_RUN", False)
+    monkeypatch.setattr(rw, "GUARDIAN_CMD", "")
+    assert rw.flush_guardian()
+    assert sent == [] and len(list((logs / rw.GUARDIAN_SPOOL_NAME).glob("*.json"))) == 1
+    assert not (logs / "guardian-pings.jsonl").exists()
+
+
+def test_a_failed_send_stops_the_flush_and_keeps_every_ping(machine, monkeypatch):
+    _, logs = machine
+    calls = []
+    inner = rw.run
+
+    def failing(cmd, *a, **k):
+        if cmd[:2] == ["/bin/bash", "-c"]:
+            calls.append(cmd)
+            raise rw.subprocess.TimeoutExpired(cmd, 60)
+        return inner(cmd, *a, **k)
+    monkeypatch.setattr(rw, "GUARDIAN_CMD", "guardian-cmd")
+    monkeypatch.setattr(rw, "run", failing)
+    for i in range(16):
+        rw.queue_guardian(f"k{i}", "t", "m")
+    assert not rw.flush_guardian()
+    assert len(calls) == 1  # one timeout, not sixteen
+    assert len(list((logs / rw.GUARDIAN_SPOOL_NAME).glob("*.json"))) == 16
+
+
+def test_the_flush_stops_at_its_time_budget(machine, monkeypatch):
+    _, logs = machine
+    sent = guardian(machine, monkeypatch)
+    for i in range(3):
+        rw.queue_guardian(f"k{i}", "t", "m")
+    clock = iter([0, 0, rw.GUARDIAN_FLUSH_BUDGET_S + 1])
+    monkeypatch.setattr(rw.time, "monotonic", lambda: next(clock))
+    assert not rw.flush_guardian()
+    assert len(sent) == 1 and len(list((logs / rw.GUARDIAN_SPOOL_NAME).glob("*.json"))) == 2
+
+
+def test_an_unreadable_ping_is_kept_for_the_next_run(machine, monkeypatch):
+    _, logs = machine
+    sent = guardian(machine, monkeypatch)
+    rw.queue_guardian("k", "t", "m")
+    (f,) = (logs / rw.GUARDIAN_SPOOL_NAME).glob("*.json")
+    f.chmod(0)
+    assert not rw.flush_guardian()
+    assert f.exists() and sent == []
+    f.chmod(0o644)
+    assert rw.flush_guardian() and len(sent) == 1
+
+
+def test_failed_primary_routes_still_forward_the_evidence(machine, monkeypatch):
+    sent = guardian(machine, monkeypatch)
+    inner = rw.run
+
+    def primary_fails(cmd, *a, **k):
+        if cmd[2:] in (["esc-cmd"], ["thread-cmd"]):
+            raise rw.subprocess.CalledProcessError(1, cmd)
+        return inner(cmd, *a, **k)
+    monkeypatch.setattr(rw, "run", primary_fails)
+    monkeypatch.setattr(rw, "ESCALATE_CMD", "esc-cmd")
+    monkeypatch.setattr(rw, "THREAD_ALERT_CMD", "thread-cmd")
+    rw.escalate("pressure", 4, [{"ts": rw.time.time(), "key": "pressure", "detail": "swap 96%"}], [])
+    rw.thread_alert("t-1", 9000, "vitest 4000MB")
+    assert rw.flush_guardian()
+    assert any("swap 96%" in b for b in sent) and any("biggest: vitest" in b for b in sent)
+
+
 def test_stale_pings_are_dropped(machine, monkeypatch):
     _, logs = machine
     sent = guardian(machine, monkeypatch)

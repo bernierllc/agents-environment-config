@@ -91,7 +91,8 @@ THREAD_REALERT_S = 3600
 GUARDIAN_CMD = os.environ.get("RESOURCE_WATCH_GUARDIAN_CMD", "")
 GUARDIAN_SPOOL_NAME = "guardian-spool"
 GUARDIAN_MAX_AGE_S = 86400  # a ping the guardian could not take for a day is stale; the banner already showed
-GUARDIAN_REPING_S = 1800  # a standing problem pings the guardian at most every 30 min per alert title
+GUARDIAN_REPING_S = 1800
+GUARDIAN_FLUSH_BUDGET_S = 120  # 15-min run; leaves its tick intact even with 60 s sends  # a standing problem pings the guardian at most every 30 min per alert title
 SANDBOXD_CEILING_MB = 150  # sandboxd's own jetsam limit; it idles near 3 MB
 THREAD_ENV = re.compile(r"(?:^|\s)T3CODE_THREAD_ID=(\S+)")
 RECURRING_MAX_BYTES = 1048576  # recurring.log rotates to a single recurring.log.1 past this
@@ -450,13 +451,14 @@ NOTIFY_SCRIPT = ["-e", "on run argv", "-e", "display notification (item 1 of arg
                  "-e", "end run", "--"]  # `--`: a message starting with "-" is not an osascript flag
 
 
-def notify(title: str, msg: str, key: str = "") -> bool:
-    """A banner now, plus a guardian ping spooled for the main run to send (key: what the ping is about;
-    default the title). -> False when the banner failed or the ping could not be spooled."""
+def notify(title: str, msg: str, key: str = "", report: str = "") -> bool:
+    """A banner now, plus a guardian ping spooled for the main run to send (key: what the ping is about,
+    default the title; report: the full text for the guardian, default msg).
+    -> False when the banner failed or the ping could not be spooled."""
     print(f"NOTIFY {title}: {msg}")
     if DRY_RUN:
         return True
-    spooled = queue_guardian(key or title, title, msg)
+    spooled = queue_guardian(key or title, title, f"{msg}\n{report}" if report else msg)
     try:
         run(["osascript", *NOTIFY_SCRIPT, msg, title], 15)
         return spooled
@@ -479,9 +481,12 @@ def flush_guardian() -> bool:
     main run calls this, under its lock, so the ledger has one writer. A ping leaves the spool when it is
     sent or already covered; a failed send stays and is retried next run, up to GUARDIAN_MAX_AGE_S.
     -> False when a send failed or could not be recorded."""
+    if DRY_RUN or not GUARDIAN_CMD:  # the spool waits for a real run with a command; nothing is marked sent
+        return True
     files = sorted((LOG_DIR / GUARDIAN_SPOOL_NAME).glob("*.json"))
     if not files:
         return True
+    deadline = time.monotonic() + GUARDIAN_FLUSH_BUDGET_S
     path, ok = LOG_DIR / "guardian-pings.jsonl", True
     try:
         sent = read_jsonl(path, PING_SHAPE)
@@ -489,11 +494,17 @@ def flush_guardian() -> bool:
         print(f"guardian: cannot read {path}: {why(e)}", file=sys.stderr)
         sent, ok = [], False
     for f in files:
+        if time.monotonic() > deadline:  # the rest wait for the next run, so the memory watch keeps its tick
+            print(f"guardian: {GUARDIAN_FLUSH_BUDGET_S} s send budget used; the rest wait for the next run", file=sys.stderr)
+            return False
         try:
             row = json.loads(f.read_text(errors="replace"))
-        except (OSError, json.JSONDecodeError) as e:
+        except OSError as e:  # may be transient: keep it for the next run
+            print(f"guardian: cannot read spooled ping {f}, retrying next run: {why(e)}", file=sys.stderr)
+            ok = False
+            continue
+        except json.JSONDecodeError:
             row = None
-            print(f"guardian: unreadable spooled ping {f}: {why(e)}", file=sys.stderr)
         if not has_shape(row, SPOOL_SHAPE):
             print(f"guardian: dropping malformed spooled ping {f}", file=sys.stderr)
             f.unlink(missing_ok=True)
@@ -514,9 +525,8 @@ def flush_guardian() -> bool:
         try:
             run(["/bin/bash", "-c", GUARDIAN_CMD], 60, stdin=body)
         except (subprocess.SubprocessError, OSError) as e:
-            print(f"guardian command failed for '{key}', retrying next run: {why(e)}", file=sys.stderr)
-            ok = False
-            continue
+            print(f"guardian command failed for '{key}'; it and the rest retry next run: {why(e)}", file=sys.stderr)
+            return False
         sent.append({"ts": time.time(), "title": key})  # stamped after delivery, so the window starts then
         f.unlink(missing_ok=True)
         try:
@@ -605,16 +615,18 @@ def escalate(key: str, count: int, events: List[dict], samples: List[dict]) -> T
             record(body)
         except OSError as e:
             print(f"could not write the report for {key} to {log}: {why(e)}", file=sys.stderr)
-            notify("resource-watch", f"'{key}' recurred {count}x in 7d; could not write {log}", key=f"recurring:{key}")
+            notify("resource-watch", f"'{key}' recurred {count}x in 7d; could not write {log}", key=f"recurring:{key}",
+                   report=body)
             return False, False
         # the report is in the log, so it is recorded even if the banner pointing at it fails
-        return True, notify("resource-watch", f"'{key}' recurred {count}x in 7d; see {log}", key=f"recurring:{key}")
+        return True, notify("resource-watch", f"'{key}' recurred {count}x in 7d; see {log}", key=f"recurring:{key}",
+                            report=body)
     try:
         run(["/bin/bash", "-c", ESCALATE_CMD], 120, stdin=body, env={**os.environ, "RESOURCE_WATCH_KEY": key})
     except (subprocess.SubprocessError, OSError) as e:
         print(f"escalation command failed for {key}: {why(e)}", file=sys.stderr)
         notify("resource-watch", f"'{key}' recurred {count}x in 7d; escalation failed, see {LOG_DIR}",
-               key=f"recurring:{key}")
+               key=f"recurring:{key}", report=body)
         return False, False
     # spooled before recording, so a failed log append still reaches the guardian
     ok = queue_guardian(f"recurring:{key}", "resource-watch", body)
@@ -639,7 +651,7 @@ def thread_alert(thread_id: str, mb: float, biggest: str) -> bool:
         return True
     if not THREAD_ALERT_CMD:
         return notify("Agent thread memory", f"{thread_id} uses {mb / 1024:.1f} GiB; biggest: {biggest}",
-                      key=f"thread:{thread_id}")
+                      key=f"thread:{thread_id}", report=body)
     try:
         run(["/bin/bash", "-c", THREAD_ALERT_CMD], 60, stdin=body,
             env={**os.environ, "RESOURCE_WATCH_THREAD_ID": thread_id})
@@ -647,7 +659,7 @@ def thread_alert(thread_id: str, mb: float, biggest: str) -> bool:
     except (subprocess.SubprocessError, OSError) as e:
         print(f"thread alert command failed for {thread_id}: {why(e)}", file=sys.stderr)
         notify("Agent thread memory", f"{thread_id} uses {mb / 1024:.1f} GiB; alert command failed",
-               key=f"thread:{thread_id}")
+               key=f"thread:{thread_id}", report=body)
         return False
 
 

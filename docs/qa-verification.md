@@ -257,4 +257,4 @@ Use a temporary `RESOURCE_WATCH_DIR` and a guardian command that only writes to 
 3. Spool the same key again and run: nothing new in `pings.txt` (within 30 min), and the spool is empty.
 4. `RESOURCE_WATCH_DRY_RUN=1` spools nothing and runs no guardian command.
 5. The `--test-guard` run only writes to `guardian-spool/`; it never runs the guardian command (covered by `test_the_guard_spools_guardian_pings_and_never_sends_them`).
-6. sandboxd: `pytest tests/test_resource_watch.py -k sandboxd` passes: 2.5 GB is reported as `macOS permission stall`, and 3 MB is quiet. On a live machine, `ps -o rss=,comm= -p $(pgrep -x sandboxd)` shows the value the watch compares with its 150 MB ceiling.
+6. sandboxd: `pytest tests/test_resource_watch.py -k sandboxd` passes: 2.5 GB is reported as `macOS permission stall`, and 3 MB is quiet. On a live machine, `top -l 1 -o mem -stats pid,mem,command | grep -w sandboxd` shows the memory footprint (MEM column) the watch compares with its 150 MB ceiling; `ps` RSS is a different number.
