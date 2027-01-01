@@ -117,6 +117,13 @@ def fixture_argv(monkeypatch):
     ("node --inspect --max-old-space-size=4096 node_modules/.bin/vitest", True),
     ("node node_modules/jest/../../server.js", False),
     (["", "node", "node_modules/jest/bin/jest.js"], False),  # empty argv[0]: the script named 'node' runs
+    ("node --run=serve -- node_modules/.bin/vitest", False),  # --run is not an allowlisted option
+    (["node", "--eval=1\n", "node_modules/.bin/vitest"], False),  # a multi-line inline program
+    ("node node_modules/vitest/vendor/server.js", False),  # inside the package, but not its entry file
+    ("node /repo/node_modules/vitest/dist/workers/forks.js", False),  # a worker counts under its runner
+    ("node /repo/node_modules/.pnpm/vitest@3.2.7/node_modules/vitest/vitest.mjs run", True),  # pnpm layout
+    ("node --max-old-space-size=4096 node_modules/.bin/jest", True),
+    ("node --inspect=9229 node_modules/.bin/vitest", True),
     ([], False),
 ])
 def test_a_runner_is_node_or_bun_whose_entry_script_is_vitest_or_jest(argv, expected):

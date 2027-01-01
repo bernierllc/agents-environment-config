@@ -240,10 +240,10 @@ Use a throwaway `HOME` (for example `HOME=$(mktemp -d)`) so your real links are 
 
 ## Test-run memory guard (`scripts/resource-watch.py --test-guard`)
 
-Use a temporary `RESOURCE_WATCH_DIR` and never point it at the real log folder. The budget below applies to every test run on the machine, not only the fake one, so first run `RESOURCE_WATCH_DRY_RUN=1 RESOURCE_WATCH_TEST_BUDGET_MB=1 python3 scripts/resource-watch.py --test-guard` before starting the fakes: if it prints any `DRY-RUN would:` line, another test run is going, so wait for it to finish before step 3.
+Use a temporary `RESOURCE_WATCH_DIR` and never point it at the real log folder. The budget applies to every test run on the machine, so the live guard only ever runs here with `RESOURCE_WATCH_DRY_RUN=1`; the stop step signals the fake's own pid and nothing else.
 
 1. Make `"$TMP/Project With Spaces/node_modules/.bin/vitest"` containing `setTimeout(()=>{},60000)` and start it with `node`. Also start `node -pe 'vitest = 0; setTimeout(()=>{},60000)'` and a long-running `node server.js --runner node_modules/jest/bin/jest.js`.
-2. Run `RESOURCE_WATCH_DRY_RUN=1 RESOURCE_WATCH_TEST_BUDGET_MB=1 python3 scripts/resource-watch.py --test-guard`. It prints one `DRY-RUN would:` line for the fake vitest, names its folder, exits 0, writes no files and lists neither of the other two processes.
-3. Without `RESOURCE_WATCH_DRY_RUN`, the same command stops the fake vitest (SIGTERM, then SIGKILL after 5 seconds), shows a "Test run stopped" notification and leaves one `.json` file in `test-guard-events/`. The other two keep running.
-4. Run the memory watch (`python3 scripts/resource-watch.py`) with the same log dir: the event appears once in `events.jsonl` and the `test-guard-events/` file is gone.
+2. Run `RESOURCE_WATCH_DRY_RUN=1 RESOURCE_WATCH_TEST_BUDGET_MB=1 python3 scripts/resource-watch.py --test-guard`. It prints a `DRY-RUN would:` line for the fake vitest, names its folder, exits 0, writes no files and lists neither of the other two processes. (A line for any other run is a real test run on this machine; leave it alone.)
+3. Stop only the fake, by its pid, through the guard's own stop code: `python3 -c 'import importlib.util as u,sys; s=u.spec_from_file_location("rw","scripts/resource-watch.py"); rw=u.module_from_spec(s); s.loader.exec_module(rw); p=int(sys.argv[1]); print(rw.stop_pids({p: rw.start_time(p)}))' <fake pid>` prints `True` and the fake is gone. The other two keep running.
+4. `python3 -m pytest tests/test_resource_watch_test_guard.py tests/test_resource_watch.py` passes; it covers the notification, the `test-guard-events/` file and the memory watch merging it into `events.jsonl` once.
 5. With no test run going, the guard exits 0 without running `top`. `RESOURCE_WATCH_TEST_BUDGET_MB=abc` exits 1 and names the variable.

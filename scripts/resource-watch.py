@@ -94,11 +94,15 @@ NODE_BARE_FLAGS = {"--inspect", "--inspect-brk", "--inspect-wait", "--expose-gc"
                    "--no-deprecation", "--trace-warnings", "--trace-deprecation", "--trace-uncaught",
                    "--enable-source-maps", "--experimental-vm-modules", "--preserve-symlinks",
                    "--experimental-strip-types", "--no-experimental-strip-types", "--frozen-intrinsics"}
-NODE_EVAL_FLAG = re.compile(r"-[a-zA-Z]*[ep][a-zA-Z]*|--(?:eval|print)(?:=.*)?|-")
+NODE_EQ_FLAGS = {"--max-old-space-size", "--max-semi-space-size", "--stack-size", "--unhandled-rejections",
+                 "--heapsnapshot-near-heap-limit"}  # only ever written --name=value
+NODE_EVAL_FLAG = re.compile(r"-[a-zA-Z]*[ep][a-zA-Z]*|--(?:eval|print)(?:=.*)?|-", re.S)
 # the entry script is vitest's or jest's own, from node_modules, absolute or relative
 # shortcut: vitest and jest only (what has filled this machine); `bun test`, playwright and mocha are not
 # covered, add them here when one does
-TEST_ENTRY = re.compile(r"(?:^|/)node_modules/(?:\.bin/(?:vitest|jest)$|(?:vitest|jest|jest-cli)/)")
+# the runners' own entry files only, not any script that happens to sit in their package folders
+TEST_ENTRY = re.compile(r"(?:^|/)node_modules/(?:\.bin/(?:vitest|jest)|vitest/vitest\.mjs|jest/bin/jest\.js"
+                        r"|jest-cli/bin/jest\.js)$")
 VITEST_TITLE = re.compile(r"node \(vitest(?: \d+)?\)")  # vitest 3 retitles its CLI and each worker
 KERN_PROCARGS2 = 49  # macOS sysctl: argc, the exec path NUL-padded to 8 bytes, then each argument
 C_LOCALE = {**os.environ, "LC_ALL": "C"}  # lstart is five words only in the C locale
@@ -290,8 +294,9 @@ def is_test_runner(argv: List[str]) -> bool:
             return i + 1 < len(argv) and bool(TEST_ENTRY.search(os.path.normpath(argv[i + 1])))
         if not w.startswith("-"):
             return bool(TEST_ENTRY.search(os.path.normpath(w)))  # normpath: node_modules/jest/../../x.js is x.js
-        if NODE_EVAL_FLAG.fullmatch(w) or not (w in NODE_VALUE_FLAGS or w in NODE_BARE_FLAGS
-                                               or w.startswith("--") and "=" in w):
+        name = w.split("=", 1)[0]
+        if NODE_EVAL_FLAG.fullmatch(w) or not (w in NODE_VALUE_FLAGS or w in NODE_BARE_FLAGS or "=" in w and (
+                name in NODE_VALUE_FLAGS or name in NODE_BARE_FLAGS or name in NODE_EQ_FLAGS)):
             return False
         i += 2 if w in NODE_VALUE_FLAGS else 1
     return False
