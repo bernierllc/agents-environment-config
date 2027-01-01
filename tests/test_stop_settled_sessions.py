@@ -103,6 +103,36 @@ def test_every_t3_active_status_is_busy_and_last_run_is_the_highest_ordinal(tmp_
     assert last_run["f"] == 7
 
 
+def test_read_threads_reads_one_snapshot(tmp_path, monkeypatch):
+    path = tmp_path / "s.sqlite"
+    make_db(path, [("t", json.dumps({"settledAt": "2027-01-01T00:00:00Z"}), None, None)], [("t", "completed")])
+    con = sqlite3.connect(path)
+    con.execute("pragma journal_mode=wal")  # as T3's database is
+    con.close()
+    real_connect = sqlite3.connect
+
+    class RaceAfterBusyQuery:  # T3 commits a new run right after the busy SELECT has run
+        def __init__(self, *a, **k):
+            self.db = real_connect(*a, **k)
+
+        def execute(self, sql, *args):
+            rows = self.db.execute(sql, *args).fetchall()
+            if "status in" in sql:
+                w = real_connect(path)
+                w.execute("insert into orchestration_v2_projection_runs values ('t', 'running', 2)")
+                w.commit()
+                w.close()
+            return rows
+
+        def close(self):
+            self.db.close()
+
+    monkeypatch.setattr(sss, "DB", path)
+    monkeypatch.setattr(sss.sqlite3, "connect", RaceAfterBusyQuery)
+    _, busy, last_run = sss.read_threads()
+    assert "t" not in busy and last_run["t"] == 1  # the baseline predates the run, so it is reported
+
+
 def test_read_threads_opens_a_path_with_hash_read_only(tmp_path, monkeypatch):
     db = tmp_path / "a#b" / "state.sqlite"
     db.parent.mkdir()

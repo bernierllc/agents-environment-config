@@ -134,6 +134,9 @@ def read_threads() -> Tuple[Dict[str, float], Set[str], Dict[str, int]]:
     # as_uri percent-encodes # and ?, which would otherwise cut the path or drop mode=ro
     db = sqlite3.connect(f"{DB.resolve().as_uri()}?mode=ro", uri=True, timeout=10)
     try:
+        # one snapshot for every read (T3's database is WAL): a run committed between two SELECTs
+        # would otherwise be missed by the busy check yet already be in the ordinal baseline
+        db.execute("begin")
         settled = {}
         for tid, payload in db.execute("select thread_id, payload_json from orchestration_v2_projection_threads"
                                        " where archived_at is null and deleted_at is null"):
