@@ -237,3 +237,13 @@ Use a throwaway `HOME` (for example `HOME=$(mktemp -d)`) so your real links are 
 3. Put the backup branch name in `PRUNE_HOLD_FILE`: it is kept as `held`.
 4. Add a worktree with a new branch (no commits of its own) on a commit that a merged PR reports as its head. `DRY_RUN=1` keeps it with `no commits of its own` until it is `PRUNE_IDLE_HOURS` old, also when `LOW_DISK_GB` is high enough to shorten the idle rules.
 5. Add an idle worktree on `production` (or the repo's default branch) at a commit a merged PR reports as its head: it is kept as `long-lived branch`. In an idle detached worktree at a merged head, commit, then check the merged head out again: it is kept because no ref contains that commit.
+
+## Test-run memory guard (`scripts/resource-watch.py --test-guard`)
+
+Use a temporary `RESOURCE_WATCH_DIR` and never point it at the real log folder. The budget applies to every test run on the machine, so the live guard only ever runs here with `RESOURCE_WATCH_DRY_RUN=1`; the stop step signals the fake's own pid and nothing else.
+
+1. Make `"$TMP/Project With Spaces/node_modules/.bin/vitest"` containing `setTimeout(()=>{},60000)` and start it with `node ... &`. Right away, save its pid and start time: `FAKE=$!; FAKE_START="$(LC_ALL=C ps -o lstart= -p "$FAKE" | xargs)"`. Also start `node -pe 'vitest = 0; setTimeout(()=>{},60000)'` and a long-running `node server.js --runner node_modules/jest/bin/jest.js`.
+2. Run `RESOURCE_WATCH_DRY_RUN=1 RESOURCE_WATCH_TEST_BUDGET_MB=1 python3 scripts/resource-watch.py --test-guard`. It prints a `DRY-RUN would:` line for the fake vitest, names its folder, exits 0, writes no files and lists neither of the other two processes. (A line for any other run is a real test run on this machine; leave it alone.)
+3. Stop only the fake, by its pid, through the guard's own stop code: `python3 -c 'import importlib.util as u,sys; s=u.spec_from_file_location("rw","scripts/resource-watch.py"); rw=u.module_from_spec(s); s.loader.exec_module(rw); print(rw.stop_pids({int(sys.argv[1]): sys.argv[2]}))' "$FAKE" "$FAKE_START"` prints `True` and the fake is gone. It uses the start time saved at launch, so if the fake already exited and its pid went to another process, nothing is signalled. The other two keep running.
+4. `python3 -m pytest tests/test_resource_watch_test_guard.py tests/test_resource_watch.py` passes; it covers the notification, the `test-guard-events/` file and the memory watch merging it into `events.jsonl` once.
+5. With no test run going, the guard exits 0 without running `top`. `RESOURCE_WATCH_TEST_BUDGET_MB=abc` exits 1 and names the variable.

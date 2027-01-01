@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import shutil
 from pathlib import Path
 
@@ -640,6 +641,29 @@ def test_events_are_written_before_samples(machine, monkeypatch):
 
 
 # ---------- agent threads over the memory ceiling ----------
+
+def test_main_run_merges_the_test_guards_events_once(machine):
+    _, logs = machine
+    row = {"ts": rw.time.time() - 60, "key": "test-guard", "detail": "9000 MB in /repo/a"}
+    pending = logs / rw.PENDING_DIR_NAME
+    pending.mkdir(parents=True)
+    (pending / "1-1.json").write_text(json.dumps(row))
+    (pending / "2-1.json").write_text(json.dumps(row))  # a copy left by a crash after an earlier merge
+    (pending / "3-1.tmp").write_text("{half")  # a guard mid-write: not read, not removed
+    assert rw.main() == 0
+    rows = [json.loads(line) for line in (logs / "events.jsonl").read_text().splitlines()]
+    assert rows.count(row) == 1
+    assert [p.name for p in pending.iterdir()] == ["3-1.tmp"]
+
+
+def test_two_equal_stops_in_the_same_second_stay_two_events(machine):
+    _, logs = machine
+    row = {"ts": int(rw.time.time()) - 60, "key": "test-guard", "detail": "9000 MB in /repo/a"}
+    assert rw.drop_event(row) and rw.drop_event(row)
+    assert rw.main() == 0
+    rows = [json.loads(line) for line in (logs / "events.jsonl").read_text().splitlines()]
+    assert len([r for r in rows if r["key"] == "test-guard"]) == 2
+
 
 def test_parse_session_threads_reads_only_the_thread_id():
     text = ("2037 claude --model x HOME=/h T3CODE_THREAD_ID=thread:abc PATH=/bin\n"
