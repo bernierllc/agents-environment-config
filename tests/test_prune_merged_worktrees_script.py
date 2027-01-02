@@ -29,6 +29,15 @@ def age(worktree: Path) -> None:
             os.utime(f, (OLD, OLD))
 
 
+@pytest.fixture(autouse=True)
+def _no_real_gh(tmp_path_factory, monkeypatch):
+    """Tests without their own stub must not reach the real gh: answer the quota preflight, fail the rest."""
+    stub = tmp_path_factory.mktemp("ghstub")
+    (stub / "gh").write_text('#!/bin/bash\n[ "$1" = api ] && { echo "5000 2000-01-01T00:00:00Z"; exit 0; }\nexit 1\n')
+    (stub / "gh").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stub}:{os.environ['PATH']}")
+
+
 @pytest.fixture
 def env(tmp_path: Path, monkeypatch):
     # https://example.invalid/<x> reaches <tmp_path>/<x>: submodule remotes look like network remotes (a local path
@@ -53,7 +62,7 @@ def env(tmp_path: Path, monkeypatch):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     (bindir / "gh").write_text(
-        '#!/bin/bash\ncase "$*" in *"--state merged"*) cat "$FAKE_GH_MERGED";; *"--state open"*) cat "$FAKE_GH_OPEN";; *"repo view"*) echo main;; esac\n'
+        '#!/bin/bash\ncase "$*" in *"api rate_limit"*) echo "5000 2000-01-01T00:00:00Z";; *"--state merged"*) cat "$FAKE_GH_MERGED";; *"--state open"*) cat "$FAKE_GH_OPEN";; *"repo view"*) echo main;; esac\n'
     )
     (bindir / "gh").chmod(0o755)
     merged, open_ = tmp_path / "merged.txt", tmp_path / "open.txt"
@@ -235,7 +244,7 @@ def test_status_check_does_not_reset_idleness(env):
 
 # Tools the script needs; a PATH holding only these simulates a machine without gh, lsof or osascript.
 BASE_TOOLS = (
-    "bash git awk sed sort df date stat du cut find rm wc id grep cmp dirname readlink tail cat ls"
+    "bash git awk sed sort df date stat du cut find rm wc id grep cmp dirname readlink tail cat ls mkdir rmdir mv ps perl"
 ).split()
 
 
