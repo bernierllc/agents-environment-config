@@ -384,15 +384,39 @@ fi
 # declared_proof REPO BRANCH HEAD: 0 when the declarations file lists BRANCH and every proof holds. Always sets DECL_WHY
 # to why it is kept (empty when there is no entry or the proof holds) and DECL_URL to the declaration link.
 #   - the branch has no PR in any state (`gh pr list --state all --head`); one that has gets the normal rules only;
-#   - the patch file exists, is not empty and is not inside any worktree of a scanned repo (symlinks resolved): removing
-#     that worktree would delete the only saved copy;
+#   - the patch file exists, is not empty and is not inside any worktree of a scanned repo (every parent directory of
+#     the patch, as written and symlink-resolved, is compared with -ef): removing that worktree would delete the only
+#     saved copy;
 #   - HEAD's content is saved: HEAD is on the live tip of origin's default branch (ls-remote: the local origin/* ref goes
 #     stale after a force push), or base..HEAD holds no merge commit and the patch applied to the merge base in a
-#     temporary index gives exactly HEAD's tree. A quoted "From <sha>" line proves nothing.
-DECL_WHY=""; DECL_URL=""; ALL_WT=""; ALL_WT_DONE=""
-all_wt_paths() { git -C "$1" worktree list --porcelain -z 2>/dev/null | tr '\0' '\n' | sed -n 's/^worktree //p'; }
+#     temporary index gives exactly HEAD's tree. A quoted "From <sha>" line proves nothing. The proof is the content, so a
+#     plain `git diff <base>..<branch>` is accepted too; it keeps no history (intermediate or reverted commits).
+DECL_WHY=""; DECL_URL=""; ALL_WT=(); ALL_WT_DONE=""
+# NUL-separated, so a worktree path holding a newline stays one path
+all_wt_paths() {
+  local f
+  git -C "$1" worktree list --porcelain -z 2>/dev/null | while IFS= read -r -d '' f; do
+    case "$f" in "worktree "*) printf '%s\0' "${f#worktree }" ;; esac
+  done
+}
+# patch_inside_worktree PATH...: 0 (and sets INSIDE_WT) when any parent directory of any given spelling of the patch path
+# is the same directory (-ef: device and inode, so letter case on a case-insensitive volume and firmlink spellings such
+# as /System/Volumes/Data/... match) as a worktree root
+patch_inside_worktree() {
+  local spelling d w
+  for spelling in "$@"; do
+    d="$spelling"
+    while [ "$d" != "/" ] && [ "$d" != "." ] && [ -n "$d" ]; do
+      d="$(dirname -- "$d")"
+      for w in ${ALL_WT[@]+"${ALL_WT[@]}"}; do
+        if [ -d "$d" ] && [ "$d" -ef "$w" ]; then INSIDE_WT="$w"; return 0; fi
+      done
+    done
+  done
+  return 1
+}
 declared_proof() {
-  local repo="$1" branch="$2" head="$3" line patch real base tip tmp applied w prs
+  local repo="$1" branch="$2" head="$3" line patch real base tip tmp applied w prs INSIDE_WT
   DECL_WHY=""; DECL_URL=""
   [ -n "$DECL_ENTRIES" ] && [ -n "$branch" ] || return 1
   line="$(awk -F'\t' -v b="$branch" '$1==b{print; exit}' <<<"$DECL_ENTRIES")"
@@ -406,12 +430,13 @@ declared_proof() {
   if [ ! -s "$patch" ]; then DECL_WHY="declared done but the patch file $patch is empty"; return 1; fi
   real="$(perl -MCwd=realpath -e 'print realpath($ARGV[0])' "$patch" 2>/dev/null)"
   if [ -z "$real" ]; then DECL_WHY="declared done but the patch path $patch could not be resolved"; return 1; fi
-  if [ -z "$ALL_WT_DONE" ]; then ALL_WT="$(each_repo all_wt_paths)"; ALL_WT_DONE=1; fi
-  while IFS= read -r w; do
-    [ -n "$w" ] || continue
-    w="$(physical "$w")" || continue
-    case "$real" in "$w"/*) DECL_WHY="declared done but the patch file is inside the worktree $w: removing it would delete the only saved copy"; return 1 ;; esac
-  done <<<"$ALL_WT"
+  if [ -z "$ALL_WT_DONE" ]; then
+    while IFS= read -r -d '' w; do ALL_WT+=("$w"); done < <(each_repo all_wt_paths)
+    ALL_WT_DONE=1
+  fi
+  if patch_inside_worktree "$patch" "$real"; then
+    DECL_WHY="declared done but the patch file is inside the worktree $INSIDE_WT: removing it would delete the only saved copy"; return 1
+  fi
   if [ -n "${default_branch:-}" ]; then
     tip="$(remote_git "$repo" ls-remote --heads origin "refs/heads/$default_branch" 2>/dev/null | awk -v r="refs/heads/$default_branch" '$2==r{print $1}')"
     if [ -n "$tip" ]; then

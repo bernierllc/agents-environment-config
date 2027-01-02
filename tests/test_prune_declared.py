@@ -337,3 +337,56 @@ def test_long_lived_branch_is_kept(tmp_path):
     declared, _ = declare(tmp_path, repo, "staging")
     out = run(root, tmp_path, declared).stdout
     assert wt.exists() and "long-lived branch" in out, out
+
+
+def _patch_in_tree(fixture, tmp_path):
+    root, repo, wt = fixture
+    (repo / ".git" / "info" / "exclude").write_text("*.patch\n")
+    patch = wt / "saved.patch"
+    patch.write_text(git(repo, "format-patch", "--stdout", "main..feat/done") + "\n")
+    return root, repo, wt, patch
+
+
+def test_patch_declared_with_other_letter_case_keeps_it(fixture, tmp_path):
+    root, repo, wt, patch = _patch_in_tree(fixture, tmp_path)
+    if not (tmp_path / "WT").exists():
+        pytest.skip("case-sensitive filesystem: the other spelling is a different path")
+    declared = tmp_path / "declared"
+    declared.write_text(f"feat/done\t{URL}\t{tmp_path / 'WT' / 'saved.patch'}\n")
+    out = run(root, tmp_path, declared).stdout
+    assert wt.exists() and patch.exists() and "inside the worktree" in out, out
+
+
+def test_patch_declared_through_the_data_volume_firmlink_keeps_it(fixture, tmp_path):
+    root, repo, wt, patch = _patch_in_tree(fixture, tmp_path)
+    real = os.path.realpath(patch)
+    alt = "/System/Volumes/Data" + real
+    if not os.path.exists(alt):
+        pytest.skip("no /System/Volumes/Data firmlink here")
+    declared = tmp_path / "declared"
+    declared.write_text(f"feat/done\t{URL}\t{alt}\n")
+    out = run(root, tmp_path, declared).stdout
+    assert wt.exists() and patch.exists() and "inside the worktree" in out, out
+
+
+def test_newline_in_the_worktree_path_still_detects_a_patch_inside(tmp_path):
+    root, repo = setup_repo(tmp_path)
+    make_branch(repo, "feat/done")
+    wt = add_worktree(repo, tmp_path, "w\nt", "feat/done")
+    (repo / ".git" / "info" / "exclude").write_text("*.patch\n")
+    (wt / "saved.patch").write_text(git(repo, "format-patch", "--stdout", "main..feat/done") + "\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    alias = outside / "alias.patch"
+    alias.symlink_to(wt / "saved.patch")
+    declared = tmp_path / "declared"
+    declared.write_text(f"feat/done\t{URL}\t{alias}\n")
+    out = run(root, tmp_path, declared).stdout
+    assert wt.exists() and (wt / "saved.patch").exists() and "inside the worktree" in out, out
+
+
+def test_a_plain_net_diff_is_accepted_as_the_saved_content(fixture, tmp_path):
+    root, repo, wt = fixture
+    declared, _ = declare(tmp_path, repo, "feat/done", patch_text=git(repo, "diff", "main", "feat/done") + "\n")
+    out = run(root, tmp_path, declared).stdout
+    assert not wt.exists() and "declared done" in out, out
