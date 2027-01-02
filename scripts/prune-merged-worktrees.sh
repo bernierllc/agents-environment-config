@@ -46,7 +46,7 @@
 # DRY_RUN=1 removes nothing (it may still fetch objects the backup check needs). Idempotent; schedule it hourly with launchd or cron.
 # One run at a time per user, DRY_RUN included: the lock is the directory ${XDG_STATE_HOME:-~/.local/state}/aec/
 # prune-merged-worktrees.lock. A run that finds it held prints one line and exits 0. A lock whose pid is dead, or is no
-# longer a run of this script, is taken over. A holder older than 3 hours makes later runs exit 1. Every gh call is
+# longer the process that took it, is taken over. A holder older than 3 hours makes later runs exit 1. Every gh call is
 # killed after PRUNE_GH_TIMEOUT seconds (default 120).
 # Before the first GraphQL-costing gh call it reads `gh api rate_limit` (free). With graphql.remaining below
 # PRUNE_MIN_GRAPHQL (default 1500) nothing is removed, but node_modules are still stripped and low disk is still
@@ -73,26 +73,29 @@ fi
 # repository-local overrides inherited from a calling git hook would redirect every git call below
 for v in $(git rev-parse --local-env-vars 2>/dev/null); do unset "$v"; done
 unset CDPATH   # a set CDPATH makes `cd` print and resolve differently from git -C
-# Single instance: overlapping runs multiply the gh calls. The holder is the pid.<pid> file inside the lock directory.
+# Single instance: overlapping runs multiply the gh calls. The holder is the pid.<pid>.<start time> file inside the
+# lock directory: the start time tells a reused pid from the holder, under whatever file name it was started.
 LOCK="${XDG_STATE_HOME:-$HOME/.local/state}/aec/prune-merged-worktrees.lock"
 lock_held() { echo "another prune-merged-worktrees run holds the lock ($LOCK): nothing to do"; exit 0; }
+started() { local s; s="$(TZ=UTC LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null)" || return 1; echo "${s//[^A-Za-z0-9]/}"; }
+me="$LOCK/pid.$$.$(started $$)"
 mkdir -p "${LOCK%/*}" || { echo "cannot create ${LOCK%/*}: nothing was scanned" >&2; exit 2; }
 if ! mkdir "$LOCK" 2>/dev/null; then
   [ -d "$LOCK" ] || { echo "cannot create the lock $LOCK: nothing was scanned" >&2; exit 2; }
-  owner=""
-  for f in "$LOCK"/pid.*; do [ -e "$f" ] && owner="${f##*.}"; done
-  if [ -n "$owner" ]; then
-    # a pid can be reused after a crash or reboot, so a live one counts only while it still runs this script
+  held=""
+  for f in "$LOCK"/pid.*; do [ -e "$f" ] && held="$f"; done
+  if [ -n "$held" ]; then
+    id="${held##*/pid.}"; owner="${id%%.*}"; since="${id#*.}"
     if kill -0 "$owner" 2>/dev/null; then
-      cmd="$(ps -o command= -p "$owner" 2>/dev/null)" || lock_held
-      case "$cmd" in *"${0##*/}"*)
-        [ -z "$(find "$LOCK/pid.$owner" -mmin +180 2>/dev/null)" ] || {
+      now="$(started "$owner")" || lock_held
+      if [ -z "$since" ] || [ "$now" = "$since" ]; then
+        [ -z "$(find "$held" -mmin +180 2>/dev/null)" ] || {
           echo "the run holding the lock (pid $owner) started over 3 hours ago and looks wedged: $LOCK" >&2; exit 1; }
-        lock_held ;;
-      esac
+        lock_held
+      fi
     fi
     # rename is atomic: of several runs taking over the same dead owner, one wins
-    mv "$LOCK/pid.$owner" "$LOCK/pid.$$" 2>/dev/null || lock_held
+    mv "$held" "$me" 2>/dev/null || lock_held
   else
     # no owner file: a run is just starting or ending, unless the directory is over a minute old
     [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ] || lock_held
@@ -104,11 +107,19 @@ if ! mkdir "$LOCK" 2>/dev/null; then
     mkdir "$LOCK" 2>/dev/null || lock_held
   fi
 fi
-trap 'rm -f "$LOCK/pid.$$"; rmdir "$LOCK" 2>/dev/null' EXIT
+trap 'rm -f "$me"; rmdir "$LOCK" 2>/dev/null' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-: >"$LOCK/pid.$$" || { echo "cannot write the lock $LOCK: nothing was scanned" >&2; exit 2; }
+: >"$me" || { echo "cannot write the lock $LOCK: nothing was scanned" >&2; exit 2; }
+# rmdir then mkdir is not atomic, so two takeovers of an ownerless lock can both get here: the one that sees a
+# live run's file backs off. Both write before they look, so they cannot both stay.
+for f in "$LOCK"/pid.*; do
+  [ "$f" = "$me" ] && continue
+  id="${f##*/pid.}"
+  kill -0 "${id%%.*}" 2>/dev/null && lock_held
+  rm -f "$f"
+done
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
 # A root that is not a directory would make every glob below match nothing and the run end after the header as a quiet success.
 [ -d "$ROOT" ] || { echo "PROJECTS_ROOT '$ROOT' is not a directory: nothing was scanned" >&2; exit 2; }
