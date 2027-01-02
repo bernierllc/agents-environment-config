@@ -105,7 +105,7 @@ def test_stale_lock_is_taken_over(fx, owner):
         os.utime(fx["lock"], (1_000_000, 1_000_000))
     else:
         # "reused": a live process that is not this script (pytest itself)
-        (fx["lock"] / f"pid.{dead_pid() if owner == 'dead' else os.getpid()}").touch()
+        (fx["lock"] / f"pid.{dead_pid() if owner == 'dead' else os.getpid()}.otherstart").touch()
     r = run(fx)
     assert r.returncode == 0, r.stderr
     assert "scanned 1 repositories" in r.stdout
@@ -117,3 +117,76 @@ def test_new_ownerless_lock_is_respected(fx):
     r = run(fx)
     assert r.returncode == 0 and "holds the lock" in r.stdout
     assert calls(fx) == [] and fx["lock"].is_dir()
+
+
+def test_hung_gh_is_killed(fx):
+    fx["block"].touch()
+    r = run(fx, PRUNE_GH_TIMEOUT="1")
+    assert "gh pr list --state merged failed" in r.stdout, r.stdout + r.stderr
+    assert not fx["lock"].exists()
+
+
+def test_holder_started_under_another_name_is_respected(fx, tmp_path: Path):
+    link = tmp_path / "nightly"
+    link.symlink_to(SCRIPT)
+    fx["block"].touch()
+    holder = subprocess.Popen(["/bin/bash", str(link)], env=fx["env"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.time() + 30
+        while not calls(fx):
+            assert time.time() < deadline and holder.poll() is None, "holder never reached gh"
+            time.sleep(0.05)
+        r = run(fx)
+        assert r.returncode == 0 and "holds the lock" in r.stdout, r.stdout + r.stderr
+    finally:
+        fx["block"].unlink()
+        holder.wait(timeout=30)
+
+
+def test_wedged_holder_fails_loudly(fx):
+    holder = start_holder(fx)
+    try:
+        (owner,) = fx["lock"].iterdir()
+        os.utime(owner, (1_000_000, 1_000_000))
+        r = run(fx)
+        assert r.returncode == 1 and "wedged" in r.stderr, r.stdout + r.stderr
+    finally:
+        fx["block"].unlink()
+        holder.wait(timeout=30)
+
+
+def test_taken_over_lock_is_not_reported_as_wedged(fx):
+    fx["lock"].mkdir(parents=True)
+    old = fx["lock"] / f"pid.{dead_pid()}.otherstart"
+    old.touch()
+    os.utime(old, (1_000_000, 1_000_000))
+    holder = start_holder(fx)
+    try:
+        r = run(fx)
+        assert r.returncode == 0 and "holds the lock" in r.stdout, r.stdout + r.stderr
+    finally:
+        fx["block"].unlink()
+        holder.wait(timeout=30)
+
+
+def test_old_lock_with_unknown_files_fails_loudly(fx):
+    fx["lock"].mkdir(parents=True)
+    (fx["lock"] / "stray").touch()
+    os.utime(fx["lock"], (1_000_000, 1_000_000))
+    r = run(fx)
+    assert r.returncode == 1 and "unknown files" in r.stderr, r.stdout + r.stderr
+
+
+def test_losing_an_ownerless_takeover_race_backs_off(fx, tmp_path: Path):
+    # another live run's file lands in the directory this run has just re-created
+    shim = tmp_path / "bin" / "mkdir"
+    shim.write_text('#!/bin/bash\n/bin/mkdir "$@" || exit\n'
+                    f'[ "${{!#}}" != "{fx["lock"]}" ] || : >"{fx["lock"]}/pid.{os.getpid()}.x"\n')
+    shim.chmod(0o755)
+    fx["lock"].mkdir(parents=True)
+    os.utime(fx["lock"], (1_000_000, 1_000_000))
+    r = run(fx)
+    assert r.returncode == 0 and "holds the lock" in r.stdout, r.stdout + r.stderr
+    assert calls(fx) == []
+    assert [f.name for f in fx["lock"].iterdir()] == [f"pid.{os.getpid()}.x"]

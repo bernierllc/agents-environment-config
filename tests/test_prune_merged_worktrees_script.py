@@ -235,7 +235,7 @@ def test_status_check_does_not_reset_idleness(env):
 
 # Tools the script needs; a PATH holding only these simulates a machine without gh, lsof or osascript.
 BASE_TOOLS = (
-    "bash git awk sed sort df date stat du cut find rm wc id grep cmp dirname readlink tail cat ls mkdir rmdir mv ps"
+    "bash git awk sed sort df date stat du cut find rm wc id grep cmp dirname readlink tail cat ls mkdir rmdir mv ps perl"
 ).split()
 
 

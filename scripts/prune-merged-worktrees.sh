@@ -46,7 +46,8 @@
 # DRY_RUN=1 removes nothing (it may still fetch objects the backup check needs). Idempotent; schedule it hourly with launchd or cron.
 # One run at a time per user, DRY_RUN included: the lock is the directory ${XDG_STATE_HOME:-~/.local/state}/aec/
 # prune-merged-worktrees.lock. A run that finds it held prints one line and exits 0. A lock whose pid is dead, or is no
-# longer a run of this script, is taken over.
+# longer the process that took it, is taken over. A holder older than 3 hours makes later runs exit 1. Every gh call is
+# killed after PRUNE_GH_TIMEOUT seconds (default 120).
 set -uo pipefail
 # No positional arguments: configuration is by environment variable. Anything else must stop before any cleanup runs
 # (a `--help` that fell through used to run a real cleanup).
@@ -55,7 +56,7 @@ usage() {
 Usage: prune-merged-worktrees.sh [-h|--help]
 Takes no other arguments; configure with environment variables:
   PROJECTS_ROOT (default ~/projects)  DRY_RUN=1 (print only)  PRUNE_HOLD_FILE  PRUNE_IDLE_HOURS  STRIP_IDLE_DAYS
-  LOW_DISK_GB  LOW_DISK_CLEANUP  PRUNE_REMOTE_TIMEOUT
+  LOW_DISK_GB  LOW_DISK_CLEANUP  PRUNE_REMOTE_TIMEOUT  PRUNE_GH_TIMEOUT
 See the header of this script for what is removed, kept and reported.
 USAGE
 }
@@ -69,32 +70,53 @@ fi
 # repository-local overrides inherited from a calling git hook would redirect every git call below
 for v in $(git rev-parse --local-env-vars 2>/dev/null); do unset "$v"; done
 unset CDPATH   # a set CDPATH makes `cd` print and resolve differently from git -C
-# Single instance: overlapping runs multiply the gh calls. The holder is the pid.<pid> file inside the lock directory.
+# Single instance: overlapping runs multiply the gh calls. The holder is the pid.<pid>.<start time> file inside the
+# lock directory: the start time tells a reused pid from the holder, under whatever file name it was started.
 LOCK="${XDG_STATE_HOME:-$HOME/.local/state}/aec/prune-merged-worktrees.lock"
 lock_held() { echo "another prune-merged-worktrees run holds the lock ($LOCK): nothing to do"; exit 0; }
+started() { local s; s="$(TZ=UTC LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null)" || return 1; echo "${s//[^A-Za-z0-9]/}"; }
+me="$LOCK/pid.$$.$(started $$)"
 mkdir -p "${LOCK%/*}" || { echo "cannot create ${LOCK%/*}: nothing was scanned" >&2; exit 2; }
 if ! mkdir "$LOCK" 2>/dev/null; then
   [ -d "$LOCK" ] || { echo "cannot create the lock $LOCK: nothing was scanned" >&2; exit 2; }
-  owner=""
-  for f in "$LOCK"/pid.*; do [ -e "$f" ] && owner="${f##*.}"; done
-  if [ -n "$owner" ]; then
-    # a pid can be reused after a crash or reboot, so a live one counts only while it still runs this script
+  held=""
+  for f in "$LOCK"/pid.*; do [ -e "$f" ] && held="$f"; done
+  if [ -n "$held" ]; then
+    id="${held##*/pid.}"; owner="${id%%.*}"; since="${id#*.}"
     if kill -0 "$owner" 2>/dev/null; then
-      cmd="$(ps -o command= -p "$owner" 2>/dev/null)" || lock_held
-      case "$cmd" in *"${0##*/}"*) lock_held ;; esac
+      now="$(started "$owner")" || lock_held
+      if [ -z "$since" ] || [ "$now" = "$since" ]; then
+        [ -z "$(find "$held" -mmin +180 2>/dev/null)" ] || {
+          echo "the run holding the lock (pid $owner) started over 3 hours ago and looks wedged: $LOCK" >&2; exit 1; }
+        lock_held
+      fi
     fi
     # rename is atomic: of several runs taking over the same dead owner, one wins
-    mv "$LOCK/pid.$owner" "$LOCK/pid.$$" 2>/dev/null || lock_held
+    mv "$held" "$me" 2>/dev/null || lock_held
   else
     # no owner file: a run is just starting or ending, unless the directory is over a minute old
-    [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || lock_held
+    [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ] || lock_held
+    if ! rmdir "$LOCK" 2>/dev/null; then
+      # no run owns it and it is not empty: nothing would ever clear it
+      for f in "$LOCK"/pid.*; do [ -e "$f" ] && lock_held; done
+      [ ! -d "$LOCK" ] || { echo "the lock $LOCK holds unknown files: remove it by hand" >&2; exit 1; }
+    fi
+    mkdir "$LOCK" 2>/dev/null || lock_held
   fi
 fi
-trap 'rm -f "$LOCK/pid.$$"; rmdir "$LOCK" 2>/dev/null' EXIT
+trap 'rm -f "$me"; rmdir "$LOCK" 2>/dev/null' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-: >"$LOCK/pid.$$" || { echo "cannot write the lock $LOCK: nothing was scanned" >&2; exit 2; }
+: >"$me" || { echo "cannot write the lock $LOCK: nothing was scanned" >&2; exit 2; }
+# rmdir then mkdir is not atomic, so two takeovers of an ownerless lock can both get here: the one that sees a
+# live run's file backs off. Both write before they look, so they cannot both stay.
+for f in "$LOCK"/pid.*; do
+  [ "$f" = "$me" ] && continue
+  id="${f##*/pid.}"
+  kill -0 "${id%%.*}" 2>/dev/null && lock_held
+  rm -f "$f"
+done
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
 # A root that is not a directory would make every glob below match nothing and the run end after the header as a quiet success.
 [ -d "$ROOT" ] || { echo "PROJECTS_ROOT '$ROOT' is not a directory: nothing was scanned" >&2; exit 2; }
@@ -111,6 +133,7 @@ FRESH_IDLE_HOURS="$PRUNE_IDLE_HOURS"
 LOW_DISK_GB="${LOW_DISK_GB:-30}"
 LOW_DISK_CLEANUP="${LOW_DISK_CLEANUP:-0}"
 REMOTE_TIMEOUT="${PRUNE_REMOTE_TIMEOUT:-30}"
+GH_TIMEOUT="${PRUNE_GH_TIMEOUT:-120}"
 # git status must not rewrite the index: its mtime is how idleness is measured
 export GIT_OPTIONAL_LOCKS=0
 HAVE_GH=1
@@ -209,8 +232,12 @@ run_bounded() {
     if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
     setpgrp($p, $p);
     $SIG{ALRM} = sub { kill "-KILL", $p; waitpid $p, 0; exit 124 };
+    # the child has its own group, so a signal sent to this run must be passed on
+    $SIG{$_} = sub { kill "-KILL", $p; waitpid $p, 0; exit 1 } for qw(HUP INT TERM);
     alarm $s; waitpid $p, 0; exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);' -- "$@"
 }
+
+gh_bounded() { run_bounded "$GH_TIMEOUT" gh "$@" </dev/null; }
 
 remote_git() { # <repo> git-args...: bounded, never prompts
   local repo="$1"; shift
@@ -291,7 +318,7 @@ held_reason() {
 
 pr_heads() { # repo state -> "branch sha" lines; on failure prints why and returns 1
   local out
-  out="$(cd "$1" && gh pr list --state "$2" --limit 1000 --json headRefName,headRefOid \
+  out="$(cd "$1" && gh_bounded pr list --state "$2" --limit 1000 --json headRefName,headRefOid \
         -q '.[] | "\(.headRefName) \(.headRefOid)"' 2>&1)" \
     || { echo "skip $1: gh pr list --state $2 failed: $out"; return 1; }
   printf '%s\n' "$out"
@@ -302,7 +329,7 @@ pr_heads() { # repo state -> "branch sha" lines; on failure prints why and retur
 merged_head() {
   grep -qxF -- "$2 $3" <<<"$merged" && return 0
   [ "$(wc -l <<<"$merged")" -ge 1000 ] || return 1
-  (cd "$1" && gh pr list --state merged --head "$2" --limit 1000 --json headRefOid -q '.[].headRefOid' 2>/dev/null) \
+  (cd "$1" && gh_bounded pr list --state merged --head "$2" --limit 1000 --json headRefOid -q '.[].headRefOid' 2>/dev/null) \
     | grep -qxF -- "$3"
 }
 # $default_branch is scan_repo's local, the repo's default branch on GitHub
@@ -312,7 +339,7 @@ long_lived() { case "$1" in main|master|staging|develop|production|"${default_br
 merged_under_any_name() { # <repo> <sha>
   local rows="$merged"
   if [ "$(wc -l <<<"$merged")" -ge 1000 ] && ! grep -q " $2\$" <<<"$merged"; then
-    rows="$(cd "$1" && gh pr list --state merged --search "$2" --limit 100 --json headRefName,headRefOid \
+    rows="$(cd "$1" && gh_bounded pr list --state merged --search "$2" --limit 100 --json headRefName,headRefOid \
           -q '.[] | "\(.headRefName) \(.headRefOid)"' 2>/dev/null)" || return 1
   fi
   local name sha
@@ -377,7 +404,7 @@ prune_presync() { # <repo>
     if awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$open"; then
       echo "keep    remote branch $branch  (an open PR uses the branch name)"; continue
     fi
-    info="$(cd "$repo" && gh pr view "$n" --json state,headRefOid,baseRefName -q '"\(.state) \(.headRefOid) \(.baseRefName)"' 2>/dev/null)" \
+    info="$(cd "$repo" && gh_bounded pr view "$n" --json state,headRefOid,baseRefName -q '"\(.state) \(.headRefOid) \(.baseRefName)"' 2>/dev/null)" \
       || { echo "keep    remote branch $branch  (could not read PR #$n)  ($repo)"; continue; }
     read -r state head base <<<"$info"
     [ "$state" = MERGED ] || { echo "keep    remote branch $branch  (PR #$n is $state)  ($repo)"; continue; }
@@ -747,14 +774,14 @@ scan_repo() { # main checkout of a repo or submodule
   # without PR state nothing is removed from this repo, but idle node_modules are still stripped
   can_remove="$HAVE_GH"; merged=""; open=""
   if [ "$HAVE_GH" = 1 ]; then
-    merged="$(pr_heads "$repo" merged)" || can_remove=0
-    open="$(pr_heads "$repo" open)" || can_remove=0
+    merged="$(pr_heads "$repo" merged)" || { echo "$merged"; can_remove=0; }
+    open="$(pr_heads "$repo" open)" || { echo "$open"; can_remove=0; }
   fi
   # the default branch comes from GitHub, not from the optional local origin/HEAD (absent or stale in many clones);
   # when it cannot be established nothing is removed from this repo
   default_branch=""
   if [ "$can_remove" = 1 ]; then
-    default_branch="$(cd "$repo" && gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null)"
+    default_branch="$(cd "$repo" && gh_bounded repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null)"
     [ -n "$default_branch" ] || { echo "skip    branches in $repo: could not determine the default branch"; can_remove=0; }
   fi
   # "pushed" is proven against what each remote advertises right now (`ls-remote`), never against local
