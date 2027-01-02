@@ -1,8 +1,8 @@
 #!/bin/bash
 # Reclaims disk from linked git worktrees under $PROJECTS_ROOT (default ~/projects), one and two levels deep.
 #
-# Removes a worktree (and its local branch) when it is clean, holds no ignored .env* that differs
-# from the primary checkout's, and either:
+# Removes a worktree (and its local branch) when it is clean (on the merged proofs, the untracked installer files that
+# installer_only allows do not count), holds no ignored .env* that differs from the primary checkout's, and either:
 #   - merged: its branch has a merged PR and HEAD is exactly the commit GitHub merged, or
 #   - pushed: HEAD is the exact tip of a branch a remote advertises right now (ls-remote), no open PR uses the branch name, no process has
 #     its cwd inside it, and git has not touched it for PRUNE_IDLE_HOURS (default 24). This covers
@@ -14,7 +14,8 @@
 # notification on macOS. With LOW_DISK_CLEANUP=1 it also runs cleanup-hung-processes.sh from this
 # directory (kills hung processes and prunes Docker, including anonymous volumes), so that is opt-in.
 # Works on macOS and Linux. Needs gh to remove worktrees (without it, only node_modules is stripped)
-# and lsof or /proc to see busy worktrees (without either, nothing is touched).
+# and lsof or /proc to see busy worktrees (without either, nothing is touched). Recognising AEC's hook state files
+# needs python3; without it such a file keeps its worktree unless the primary checkout holds an identical copy.
 # Kept and reported: dirty worktrees, unpushed commits, open-PR branches, busy or recent worktrees.
 # Busy = a process whose cwd is inside the tree; the refusal line names it (command and pid). VM daemons
 # (limactl, colima, qemu-system-*, and ssh run against a Lima/Colima instance directory) hold a cwd but run no work, so they are ignored.
@@ -623,6 +624,41 @@ tree_clean() { # fails closed: a failing git status (corrupt index, dubious owne
   [ -z "$out" ]
 }
 
+# 0 only for a file in the shape aec's hook installer writes (aec/lib/hooks/state.py): a name alone proves nothing.
+# Anything else, including no python3 or a field this script does not know, is not.
+hook_state_file() { # worktree relpath
+  python3 -I - "$1/$2" "$2" >/dev/null 2>&1 <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+known = {"schema_version", "item_type", "item_key", "item_version", "hooks_file_hash", "hooks_installed",
+         "hooks_skipped", "agents_targeted", "skipped_versions", "allow_custom_check", "hooks_enabled", "source_scope"}
+need = {"schema_version", "item_type", "item_key", "hooks_installed"}
+def identifier(n):  # state.py's _validate_identifier
+    return isinstance(n, str) and n not in ("", ".", "..") and "/" not in n and "\\" not in n
+sys.exit(not (need <= set(d) <= known
+              and type(d["schema_version"]) is int and d["schema_version"] == 1
+              and identifier(d["item_type"]) and identifier(d["item_key"])
+              and sys.argv[2] == ".aec/installed-hooks/%s.%s.json" % (d["item_type"], d["item_key"])))
+PY
+}
+
+# 0 when removing the tree loses nothing: every status entry is an untracked file that is either AEC's own hook install
+# state or a file under .aec/ or .gemini/ that the primary checkout holds byte for byte (settings there are also
+# written by hand). For the merged proofs only. Fails closed, as env_data_reason: a failing git status ends the list
+# with an empty record.
+installer_only() { # worktree primary
+  local e f
+  while IFS= read -r -d '' e; do
+    case "$e" in "?? "*) f="${e#"?? "}" ;; *) return 1 ;; esac
+    [ ! -L "$1/$f" ] || return 1
+    case "$f" in
+      .aec/*|.gemini/*) hook_state_file "$1" "$f" || independent_copy "$1" "$2" "$f" || return 1 ;;
+      *) return 1 ;;
+    esac
+  done < <(git -C "$1" status --porcelain -z --untracked-files=all 2>/dev/null || printf '\0\0')
+  return 0
+}
+
 # show-ref --exists: 0 = present, 2 = missing, 1 = lookup error. Only a missing ref proves the branch is gone.
 ref_rc() { git -C "$1" show-ref --exists "$2" >/dev/null 2>&1; echo "$?"; }
 # report_branch_delete <repo> <branch>: call after `branch -D` succeeded
@@ -647,11 +683,13 @@ fresh_age_hours() { # path idle
   if [ "$h" -lt "$2" ]; then echo "$h"; else echo "$2"; fi
 }
 
-remove_worktree() { # repo path branch reason [--force: only after nested_checkout_reason cleared its submodules]
+remove_worktree() { # repo path branch reason [--force: submodules cleared by nested_checkout_reason, or installer files]
   local kb mb; kb="$(du -sk "$2" 2>/dev/null | head -n1 | cut -f1)"; mb=$(( ${kb:-0} / 1024 ))
   if [ "$DRY_RUN" = 1 ]; then echo "would   $2  ($3, $4, ${mb}M)"; return; fi
   # --force also skips git's own dirty check, so re-prove the tree clean at the last moment
-  if [ -n "${5:-}" ] && ! tree_clean "$2"; then echo "keep    $2  ($3: changed while it was being checked)"; return; fi
+  if [ -n "${5:-}" ] && ! tree_clean "$2" && ! { [[ "$4" == merged* ]] && installer_only "$2" "$1"; }; then
+    echo "keep    $2  ($3: changed while it was being checked)"; return
+  fi
   if git -C "$1" worktree remove ${5:+"$5"} "$2"; then
     echo "removed $2  ($3, $4, ${mb}M)"
     if [ -n "$3" ]; then
@@ -770,7 +808,7 @@ scan_repo() { # main checkout of a repo or submodule
         keepwhy=""
         if [ "$can_remove" != 1 ]; then
           keepwhy="no PR state (gh missing, or gh could not list PRs or name the default branch)"
-        elif ! tree_clean "$path"; then
+        elif ! tree_clean "$path" && ! installer_only "$path" "$repo"; then
           keepwhy="uncommitted changes or untracked files (or git status failed)"
         else
           head="$(git -C "$path" rev-parse HEAD)"
@@ -803,13 +841,21 @@ scan_repo() { # main checkout of a repo or submodule
           if [ -n "$reason" ] && [ -z "$branch" ] && ! detached_history_held "$path"; then
             keepwhy="its HEAD reflog holds a commit that no ref contains (or could not be read)"; reason=""
           fi
+          # installer files are disposable only on a merged proof; any other reason needs a fully clean tree
+          force=""
+          if [ -n "$reason" ] && ! tree_clean "$path"; then # an earlier keepwhy stands
+            case "$reason" in
+              merged*) force=--force ;; # git refuses to remove a worktree with untracked files without it
+              *) keepwhy="uncommitted changes or untracked files (or git status failed)"; reason="" ;;
+            esac
+          fi
           if [ -n "$reason" ]; then
             if why="$(env_data_reason "$path" "$repo")"; then
               echo "keep    $path  ($label: $why)"
             elif nested_checkout_reason "$path"; then
               echo "keep    $path  ($label: $NESTED_WHY)"
             else
-              remove_worktree "$repo" "$path" "$branch" "$reason" "$NESTED_FORCE"; removed=1
+              remove_worktree "$repo" "$path" "$branch" "$reason" "${NESTED_FORCE:-$force}"; removed=1
             fi
           fi
         fi
