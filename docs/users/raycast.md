@@ -134,9 +134,9 @@ It runs on macOS and Linux. Without `gh` it removes nothing and only strips idle
 
 Only one run works at a time per user, `DRY_RUN` included: a second one prints one line and exits 0 without calling `gh`. The lock is the directory `${XDG_STATE_HOME:-~/.local/state}/aec/prune-merged-worktrees.lock`; one left by a dead run is taken over.
 
-Before it spends any GitHub GraphQL quota it reads `gh api rate_limit`, which is free. With less than `PRUNE_MIN_GRAPHQL` points left (default 1500) it removes no worktree or branch, but still strips idle `node_modules` and handles low disk; it prints the remaining points and the reset time and exits 0. If the rate limit cannot be read it does the same and exits 1.
+Before it spends any GitHub GraphQL quota it reads `gh api rate_limit`, which is free. With less than `PRUNE_MIN_GRAPHQL` points left (default 1500) it removes no worktree or branch, but still strips idle `node_modules` and handles low disk; it prints the remaining points and the reset time and exits 0. If the rate limit cannot be read it does the same and exits 1. A GitHub Enterprise Server that answers that rate limiting is not enabled has no quota, so the run proceeds.
 
-Each `gh` call is killed after `PRUNE_GH_TIMEOUT` seconds (default 120). If the run holding the lock started over 3 hours ago, later runs exit 1 and name it.
+Each `gh` call is killed after `PRUNE_GH_TIMEOUT` seconds (default 120; anything but a positive whole number exits 2). If the run holding the lock started over 3 hours ago, later runs exit 1 and name it.
 
 ### Memory and disk watch (macOS)
 

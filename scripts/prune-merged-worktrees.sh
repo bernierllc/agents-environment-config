@@ -51,7 +51,8 @@
 # killed after PRUNE_GH_TIMEOUT seconds (default 120).
 # Before the first GraphQL-costing gh call it reads `gh api rate_limit` (free). With graphql.remaining below
 # PRUNE_MIN_GRAPHQL (default 1500) nothing is removed, but node_modules are still stripped and low disk is still
-# handled; exit 0. If rate_limit cannot be read the run does the same and exits 1.
+# handled; exit 0. If rate_limit cannot be read the run does the same and exits 1. A server that answers that rate
+# limiting is not enabled (GitHub Enterprise Server) has no quota, and the run proceeds.
 set -uo pipefail
 # No positional arguments: configuration is by environment variable. Anything else must stop before any cleanup runs
 # (a `--help` that fell through used to run a real cleanup).
@@ -138,6 +139,8 @@ LOW_DISK_GB="${LOW_DISK_GB:-30}"
 LOW_DISK_CLEANUP="${LOW_DISK_CLEANUP:-0}"
 REMOTE_TIMEOUT="${PRUNE_REMOTE_TIMEOUT:-30}"
 GH_TIMEOUT="${PRUNE_GH_TIMEOUT:-120}"
+# alarm(0) never fires and "2m" would mean 2 seconds, so only a positive whole number is a timeout
+[[ "$GH_TIMEOUT" =~ ^0*[1-9][0-9]*$ ]] || { echo "PRUNE_GH_TIMEOUT '$GH_TIMEOUT' is not a positive whole number of seconds: nothing was scanned" >&2; exit 2; }
 # git status must not rewrite the index: its mtime is how idleness is measured
 export GIT_OPTIONAL_LOCKS=0
 HAVE_GH=1
@@ -165,9 +168,14 @@ case "$MIN_GRAPHQL" in ''|*[!0-9]*) echo "PRUNE_MIN_GRAPHQL '$MIN_GRAPHQL' is no
 QUOTA_RC=0
 if [ "$HAVE_GH" = 1 ]; then
   remaining=""; reset=""
-  if quota="$(gh_bounded api rate_limit -q '.resources.graphql | "\(.remaining) \(.reset | todate)"')"; then
+  quota_err="$(mktemp)" || quota_err=/dev/null
+  if quota="$(gh_bounded api rate_limit -q '.resources.graphql | "\(.remaining) \(.reset | todate)"' 2>"$quota_err")"; then
     read -r remaining reset <<<"$quota"
+  elif grep -qi 'rate limiting is not enabled' "$quota_err"; then
+    remaining="$MIN_GRAPHQL"   # GitHub Enterprise Server with rate limiting off answers 404: there is no quota to spare
   fi
+  cat "$quota_err" >&2
+  [ "$quota_err" = /dev/null ] || rm -f "$quota_err"
   case "$remaining" in
     ''|*[!0-9]*)
       HAVE_GH=0; QUOTA_RC=1

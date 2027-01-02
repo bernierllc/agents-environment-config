@@ -20,6 +20,7 @@ FAKE_GH = """#!/bin/bash
 echo "$*" >>"$GH_LOG"
 if [ "$1 $2" = "api rate_limit" ]; then
   while [ -e "$GH_BLOCK" ]; do sleep 0.1; done
+  [ -z "$GH_NO_LIMITS" ] || { echo "gh: Rate limiting is not enabled. (HTTP 404)" >&2; exit 1; }
   [ -z "$GH_QUOTA_FAIL" ] || { echo "HTTP 401" >&2; exit 1; }
   # the script's own -q filter runs on a response shaped like GitHub's
   printf '%s' "$GH_RATE_JSON" | jq -r "$4"
@@ -63,6 +64,7 @@ def fx(tmp_path: Path):
         "GH_RATE_JSON": rate_json(5000),
         "GH_QUOTA_FAIL": "",
         "GH_HANG_PR": "",
+        "GH_NO_LIMITS": "",
     }
     env.pop("PRUNE_HOLD_FILE", None)
     for name in ("PRUNE_MIN_GRAPHQL", "PRUNE_GH_TIMEOUT", "LOW_DISK_CLEANUP"):
@@ -177,6 +179,13 @@ def test_quota_at_the_minimum_runs_and_checks_before_any_other_gh_call(fx):
     assert any(c.startswith("pr list") for c in calls(fx))
 
 
+def test_server_without_rate_limiting_is_unlimited(fx):
+    r = run(fx, GH_NO_LIMITS="1")
+    assert r.returncode == 0, r.stderr
+    assert "no GraphQL quota" not in r.stderr and "quota is low" not in r.stdout
+    assert any(c.startswith("pr list") for c in calls(fx))
+
+
 @pytest.mark.parametrize("extra", [
     {"GH_QUOTA_FAIL": "1"},
     {"GH_RATE_JSON": ""},
@@ -192,6 +201,7 @@ def test_unreadable_quota_fails_loudly_and_removes_nothing(fx, extra):
 
 @pytest.mark.parametrize("extra,message", [
     ({"PRUNE_MIN_GRAPHQL": "lots"}, "not a whole number"),
+    *[({"PRUNE_GH_TIMEOUT": v}, "not a positive whole number") for v in ("0", "00", "abc", "2m", "-1")],
     ({"GH_RATE_JSON": rate_json(0), "PRUNE_HOLD_FILE": "/nonexistent/hold"}, "missing or unreadable"),
 ])
 def test_bad_configuration_still_exits_2(fx, extra, message):
