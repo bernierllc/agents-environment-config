@@ -407,7 +407,7 @@ patch_inside_worktree() {
   for spelling in "$@"; do
     d="$spelling"
     while [ "$d" != "/" ] && [ "$d" != "." ] && [ -n "$d" ]; do
-      d="$(dirname -- "$d")"
+      case "$d" in */*) d="${d%/*}" ;; *) break ;; esac  # not dirname: $(...) would strip a trailing newline of the name
       for w in ${ALL_WT[@]+"${ALL_WT[@]}"}; do
         if [ -d "$d" ] && [ "$d" -ef "$w" ]; then INSIDE_WT="$w"; return 0; fi
       done

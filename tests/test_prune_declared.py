@@ -385,6 +385,22 @@ def test_newline_in_the_worktree_path_still_detects_a_patch_inside(tmp_path):
     assert wt.exists() and (wt / "saved.patch").exists() and "inside the worktree" in out, out
 
 
+def test_worktree_name_ending_in_a_newline_still_detects_a_patch_inside(tmp_path):
+    root, repo = setup_repo(tmp_path)
+    make_branch(repo, "feat/done")
+    wt = add_worktree(repo, tmp_path, "wt\n", "feat/done")
+    (repo / ".git" / "info" / "exclude").write_text("*.patch\n")
+    (wt / "saved.patch").write_text(git(repo, "format-patch", "--stdout", "main..feat/done") + "\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    alias = outside / "alias.patch"
+    alias.symlink_to(wt / "saved.patch")
+    declared = tmp_path / "declared"
+    declared.write_text(f"feat/done\t{URL}\t{alias}\n")
+    out = run(root, tmp_path, declared).stdout
+    assert wt.exists() and (wt / "saved.patch").exists() and "inside the worktree" in out, out
+
+
 def test_a_plain_net_diff_is_accepted_as_the_saved_content(fixture, tmp_path):
     root, repo, wt = fixture
     declared, _ = declare(tmp_path, repo, "feat/done", patch_text=git(repo, "diff", "main", "feat/done") + "\n")
