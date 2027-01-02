@@ -44,14 +44,20 @@
 # So does a file with a NUL byte or a line that is not exactly a supported entry (a relative path, `$VAR`, `~`, a symlink
 # or any other spelling than the real path, a trailing blank or CR, an inline reason, an unknown branch): the message
 # names the line. A worktree whose path contains a newline cannot be written as an entry; hold it by branch name.
+# PRUNE_DECLARED_FILE=<file>: one line per branch whose owner declared it done, `<branch><TAB><https declaration URL><TAB>
+# <absolute patch path>` (the patch is `git format-patch --stdout <base>..<branch>`); `#` lines and blanks are skipped. A
+# worktree with no PR state is then removed (reason `declared done (<URL>)`) only when it is clean, is not held, busy or
+# under an open PR, the patch file exists and is non-empty, and HEAD is the last commit in that patch or already on
+# origin's default branch. A missing or empty patch, a HEAD beyond the patch (unpushed commits) or a dirty tree keeps it,
+# reported `declared done but ...`. A set but missing, unreadable or malformed file exits 2 and removes nothing.
 # DRY_RUN=1 removes nothing (it may still fetch objects the backup check needs). Idempotent; schedule it hourly with launchd or cron.
 # One run at a time per user, DRY_RUN included: the lock is the directory ${XDG_STATE_HOME:-~/.local/state}/aec/
 # prune-merged-worktrees.lock. A run that finds it held prints one line and exits 0. A lock whose pid is dead, or is no
 # longer the process that took it, is taken over. A holder older than 3 hours makes later runs exit 1. Every gh call is
 # killed after PRUNE_GH_TIMEOUT seconds (default 120).
 # Before the first GraphQL-costing gh call it reads `gh api rate_limit` (free). With graphql.remaining below
-# PRUNE_MIN_GRAPHQL (default 1500) nothing is removed, but node_modules are still stripped and low disk is still
-# handled; exit 0. If rate_limit cannot be read the run does the same and exits 1. A server that answers that rate
+# PRUNE_MIN_GRAPHQL (default 1500) no worktree or branch is removed (idle node_modules are still stripped and low disk
+# is still handled); exit 0. If rate_limit cannot be read the run does the same and exits 1. A server that answers that rate
 # limiting is not enabled (GitHub Enterprise Server) has no quota, and the run proceeds.
 set -uo pipefail
 # No positional arguments: configuration is by environment variable. Anything else must stop before any cleanup runs
@@ -60,7 +66,7 @@ usage() {
   cat <<'USAGE'
 Usage: prune-merged-worktrees.sh [-h|--help]
 Takes no other arguments; configure with environment variables:
-  PROJECTS_ROOT (default ~/projects)  DRY_RUN=1 (print only)  PRUNE_HOLD_FILE  PRUNE_IDLE_HOURS  STRIP_IDLE_DAYS
+  PROJECTS_ROOT (default ~/projects)  DRY_RUN=1 (print only)  PRUNE_HOLD_FILE  PRUNE_DECLARED_FILE  PRUNE_IDLE_HOURS  STRIP_IDLE_DAYS
   LOW_DISK_GB  LOW_DISK_CLEANUP  PRUNE_REMOTE_TIMEOUT  PRUNE_MIN_GRAPHQL (default 1500)  PRUNE_GH_TIMEOUT
 See the header of this script for what is removed, kept and reported.
 USAGE
@@ -335,6 +341,62 @@ if [ -n "${PRUNE_HOLD_FILE:-}" ]; then
   done <<<"$hold_content" # the here-string ends the last line, so a file without a trailing newline is read whole
   [ "$hold_bad" = 0 ] || exit 2
 fi
+
+# Declarations (PRUNE_DECLARED_FILE): a branch whose owner has declared it done, with the superseding merged PR or the
+# close linked, may be removed although it has no PR state of its own. One line per branch, three TAB-separated fields:
+# the local branch name, the declaration URL (https://...) and the absolute path of the saved patch
+# (`git format-patch --stdout <base>..<branch> > <patch>`). A blank line and a line starting with "#" are skipped. Like the
+# hold file, a missing or unreadable file, a NUL byte, or a malformed or duplicate line stops the run (exit 2) before any
+# removal. The branch is NOT required to exist: the script deletes the branch it removes, so a line outlives its use.
+DECL_ENTRIES=""
+if [ -n "${PRUNE_DECLARED_FILE:-}" ]; then
+  if ! { [ -f "$PRUNE_DECLARED_FILE" ] && [ -r "$PRUNE_DECLARED_FILE" ]; }; then
+    echo "declarations file $PRUNE_DECLARED_FILE is missing or unreadable: removing and stripping nothing"
+    exit 2
+  fi
+  if IFS= read -r -d '' decl_content <"$PRUNE_DECLARED_FILE"; then
+    decl_nul_nl="${decl_content//[!$'\n']/}"
+    echo "declarations file $PRUNE_DECLARED_FILE line $((${#decl_nul_nl} + 1)): holds a NUL byte, so it cannot be read as one entry per line: removing and stripping nothing" >&2
+    exit 2
+  fi
+  decl_n=0; decl_bad=0
+  while IFS= read -r decl_line; do
+    decl_n=$((decl_n + 1))
+    case "$decl_line" in ''|'#'*) continue ;; esac
+    IFS=$'\t' read -r d_branch d_url d_patch d_extra <<<"$decl_line"
+    if [ -n "$d_branch" ] && [ -n "$d_url" ] && [ -n "$d_patch" ] && [ -z "$d_extra" ] \
+        && [ "$(awk -F'\t' '{print NF}' <<<"$decl_line")" = 3 ] \
+        && [[ "$d_url" == https://* ]] && [[ "$d_patch" == /* ]] && [[ "$decl_line" != *$'\r'* ]] \
+        && git check-ref-format --branch "$d_branch" >/dev/null 2>&1 \
+        && ! grep -qF -- "$d_branch"$'\t' <<<"$DECL_ENTRIES"; then
+      DECL_ENTRIES="$DECL_ENTRIES$decl_line"$'\n'
+    else
+      printf 'declarations file %s line %s: want "<branch><TAB><https declaration URL><TAB><absolute patch path>" with a branch not listed twice: removing and stripping nothing\n' "$PRUNE_DECLARED_FILE" "$decl_n" >&2
+      decl_bad=1
+    fi
+  done <<<"$decl_content"
+  [ "$decl_bad" = 0 ] || exit 2
+fi
+
+# declared_proof REPO BRANCH HEAD: 0 when the declarations file lists BRANCH and the proof holds: a non-empty patch file
+# exists and HEAD is the last commit of that format-patch mbox (its "From <sha> " line) or is already on the repo's
+# default branch (origin's copy). A commit beyond the patch is unique work: kept. Always sets DECL_WHY to why it is
+# kept (empty when there is no entry or the proof holds) and DECL_URL to the declaration link.
+DECL_WHY=""; DECL_URL=""
+declared_proof() {
+  local repo="$1" branch="$2" head="$3" line patch
+  DECL_WHY=""; DECL_URL=""
+  [ -n "$DECL_ENTRIES" ] && [ -n "$branch" ] || return 1
+  line="$(awk -F'\t' -v b="$branch" '$1==b{print; exit}' <<<"$DECL_ENTRIES")"
+  [ -n "$line" ] || return 1
+  IFS=$'\t' read -r _ DECL_URL patch <<<"$line"
+  if [ ! -f "$patch" ] || [ ! -r "$patch" ]; then DECL_WHY="declared done but the patch file $patch is missing or unreadable"; return 1; fi
+  if [ ! -s "$patch" ]; then DECL_WHY="declared done but the patch file $patch is empty"; return 1; fi
+  if grep -qE "^From $head( |\$)" "$patch"; then return 0; fi
+  if [ -n "${default_branch:-}" ] && git -C "$repo" merge-base --is-ancestor "$head" "refs/remotes/origin/$default_branch" 2>/dev/null; then return 0; fi
+  DECL_WHY="declared done but HEAD ${head:0:12} is neither in the saved patch nor on origin/${default_branch:-the default branch} (unpushed commits beyond the patch?)"
+  return 1
+}
 
 # held_reason PATH BRANCH: prints why and returns 0 when the hold file names this worktree path or its branch.
 held_reason() {
@@ -915,6 +977,10 @@ scan_repo() { # main checkout of a repo or submodule
             reason="merged PR head, idle ${idle}h"
           elif [ "$idle" -ge "$PRUNE_IDLE_HOURS" ] && grep -qxF -- "$head" <<<"$live_heads"; then
             reason="pushed, idle ${idle}h"
+          elif declared_proof "$repo" "$branch" "$head"; then
+            reason="declared done ($DECL_URL)"
+          elif [ -n "$DECL_WHY" ]; then
+            keepwhy="$DECL_WHY"
           elif [ -n "$branch" ] && awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$merged"; then
             keepwhy="HEAD is not the commit GitHub merged (may hold unpushed commits)"
           elif grep -qxF -- "$head" <<<"$live_heads"; then
