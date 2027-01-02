@@ -248,3 +248,14 @@ Use a temporary `RESOURCE_WATCH_DIR` and never point it at the real log folder. 
 3. Stop only the fake, by its pid, through the guard's own stop code: `python3 -c 'import importlib.util as u,sys; s=u.spec_from_file_location("rw","scripts/resource-watch.py"); rw=u.module_from_spec(s); s.loader.exec_module(rw); print(rw.stop_pids({int(sys.argv[1]): sys.argv[2]}))' "$FAKE" "$FAKE_START"` prints `True` and the fake is gone. It uses the start time saved at launch, so if the fake already exited and its pid went to another process, nothing is signalled. The other two keep running.
 4. `python3 -m pytest tests/test_resource_watch_test_guard.py tests/test_resource_watch.py` passes; it covers the notification, the `test-guard-events/` file and the memory watch merging it into `events.jsonl` once.
 5. With no test run going, the guard exits 0 without running `top`. `RESOURCE_WATCH_TEST_BUDGET_MB=abc` exits 1 and names the variable.
+
+## Guardian pings and the sandboxd stall alert (`scripts/resource-watch.py`)
+
+Use a temporary `RESOURCE_WATCH_DIR` and a guardian command that only writes to a file: `export RESOURCE_WATCH_DIR="$TMP/rw" RESOURCE_WATCH_GUARDIAN_CMD="cat >> $TMP/pings.txt"`. Never point it at a real thread while testing.
+
+1. Run `python3 scripts/resource-watch.py` on a machine with no alert, then `RESOURCE_WATCH_GUARDIAN_CMD='exit 1'` with a spooled ping present (`python3 -c 'import importlib.util as u; s=u.spec_from_file_location("rw","scripts/resource-watch.py"); rw=u.module_from_spec(s); s.loader.exec_module(rw); rw.queue_guardian("qa","QA","test")'` with the exports above). The run exits 1 and `$RESOURCE_WATCH_DIR/guardian-spool/` still holds the ping.
+2. Run again with the working command from the setup line: it exits 0, `$TMP/pings.txt` gains one `MACHINE ALERT ... QA: test` block, the spool is empty and `guardian-pings.jsonl` has a `qa` row.
+3. Spool the same key again and run: nothing new in `pings.txt` (within 30 min), and the spool is empty.
+4. `RESOURCE_WATCH_DRY_RUN=1` spools nothing and runs no guardian command.
+5. The `--test-guard` run only writes to `guardian-spool/`; it never runs the guardian command (covered by `test_the_guard_spools_guardian_pings_and_never_sends_them`).
+6. sandboxd: `pytest tests/test_resource_watch.py -k sandboxd` passes: 2.5 GB is reported as `macOS permission stall`, and 3 MB is quiet. On a live machine, `top -l 1 -o mem -stats pid,mem,command | grep -w sandboxd` shows the memory footprint (MEM column) the watch compares with its 150 MB ceiling; `ps` RSS is a different number.
