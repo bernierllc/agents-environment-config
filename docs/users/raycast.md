@@ -132,6 +132,12 @@ Below `LOW_DISK_GB` free (default 30) it uses 2-hour / 1-day thresholds and post
 
 It runs on macOS and Linux. Without `gh` it removes nothing and only strips idle `node_modules`; without `lsof` (or `/proc` on Linux) it cannot tell which worktrees are in use and leaves them all alone. `DRY_RUN=1` prints what it would do. It is idempotent, so schedule it hourly (launchd `StartInterval 3600` or cron).
 
+Only one run works at a time per user, `DRY_RUN` included: a second one prints one line and exits 0 without calling `gh`. The lock is the directory `${XDG_STATE_HOME:-~/.local/state}/aec/prune-merged-worktrees.lock`; one left by a dead run is taken over.
+
+Before it spends any GitHub GraphQL quota it reads `gh api rate_limit`, which is free. With less than `PRUNE_MIN_GRAPHQL` points left (default 1500) it removes no worktree or branch, but still strips idle `node_modules` and handles low disk; it prints the remaining points and the reset time and exits 0. If the rate limit cannot be read it does the same and exits 1. A GitHub Enterprise Server that answers that rate limiting is not enabled has no quota, so the run proceeds.
+
+Each `gh` call is killed after `PRUNE_GH_TIMEOUT` seconds (default 120; anything but a positive whole number exits 2). If the run holding the lock started over 3 hours ago, later runs exit 1 and name it.
+
 ### Memory and disk watch (macOS)
 
 `scripts/resource-watch.py` is meant to run every 15 to 60 minutes from a LaunchAgent (`StartInterval` 900 to 3600; 900 catches a runaway agent session sooner) and logs to `~/Library/Logs/resource-watch/`, or `RESOURCE_WATCH_DIR` when set (`samples.jsonl` and `events.jsonl` keep 7 days; `run.log` is the launchd output). Each run it:

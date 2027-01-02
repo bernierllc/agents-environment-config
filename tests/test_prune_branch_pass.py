@@ -12,6 +12,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "prune-merged-worktrees.sh"
 
 FAKE_GH = """#!/bin/bash
+[ "$1" = api ] && { echo "5000 2000-01-01T00:00:00Z"; exit 0; }
 state=""
 [ "$1" = repo ] && { printf '%s' "${FAKE_GH_DEFAULT-main}"; exit 0; }
 while [ $# -gt 0 ]; do
