@@ -1,8 +1,9 @@
-"""scripts/prune-merged-worktrees.sh: one run at a time, and no run when the GraphQL quota is low.
+"""scripts/prune-merged-worktrees.sh: one run at a time, and no removal without GraphQL quota.
 
 The real script; `gh` is the only fake and logs every call.
 """
 
+import json
 import os
 import signal
 import subprocess
@@ -11,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_prune_merged_worktrees_script import age
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "prune-merged-worktrees.sh"
 
 FAKE_GH = """#!/bin/bash
@@ -18,16 +21,35 @@ echo "$*" >>"$GH_LOG"
 if [ "$1 $2" = "api rate_limit" ]; then
   while [ -e "$GH_BLOCK" ]; do sleep 0.1; done
   [ -z "$GH_QUOTA_FAIL" ] || { echo "HTTP 401" >&2; exit 1; }
-  echo "$GH_QUOTA"
+  # the script's own -q filter runs on a response shaped like GitHub's
+  printf '%s' "$GH_RATE_JSON" | jq -r "$4"
+  exit
 fi
+[ "$1" != pr ] || [ -z "$GH_HANG_PR" ] || exec sleep 60
+[ "$1" = repo ] && echo main
+exit 0
 """
+
+
+def rate_json(remaining):
+    bucket = {"limit": 5000, "used": 0, "remaining": remaining, "reset": 946684800}
+    return json.dumps({"resources": {"core": {**bucket, "remaining": 4999}, "graphql": bucket}, "rate": bucket})
 
 
 @pytest.fixture
 def fx(tmp_path: Path):
     root, bindir, log = tmp_path / "projects", tmp_path / "bin", tmp_path / "gh.log"
-    subprocess.run(["git", "init", "-q", str(root / "app")], check=True)
+    app = root / "app"
+    git = ["git", "-C", str(app), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run(["git", "init", "-q", str(app)], check=True)
+    # a second branch, held by a worktree, makes the script ask gh about this repo
+    (app / ".gitignore").write_text("node_modules/\n")
+    subprocess.run([*git, "add", ".gitignore"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "x"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", "-b", "topic", str(tmp_path / "wt")], check=True)
     bindir.mkdir()
+    (bindir / "osascript").write_text("#!/bin/bash\n")  # no real notification from the low-disk test
+    (bindir / "osascript").chmod(0o755)
     (bindir / "gh").write_text(FAKE_GH)
     (bindir / "gh").chmod(0o755)
     env = {
@@ -38,13 +60,15 @@ def fx(tmp_path: Path):
         "XDG_STATE_HOME": str(tmp_path / "state"),
         "GH_LOG": str(log),
         "GH_BLOCK": str(tmp_path / "block"),
-        "GH_QUOTA": "5000 2000-01-01T00:00:00Z",
+        "GH_RATE_JSON": rate_json(5000),
         "GH_QUOTA_FAIL": "",
+        "GH_HANG_PR": "",
     }
     env.pop("PRUNE_HOLD_FILE", None)
-    env.pop("PRUNE_MIN_GRAPHQL", None)
+    for name in ("PRUNE_MIN_GRAPHQL", "PRUNE_GH_TIMEOUT", "LOW_DISK_CLEANUP"):
+        env.pop(name, None)
     lock = tmp_path / "state" / "aec" / "prune-merged-worktrees.lock"
-    return {"env": env, "log": log, "lock": lock, "block": tmp_path / "block"}
+    return {"env": env, "log": log, "lock": lock, "block": tmp_path / "block", "wt": tmp_path / "wt"}
 
 
 def run(fx, **extra):
@@ -119,35 +143,85 @@ def test_new_ownerless_lock_is_respected(fx):
     assert calls(fx) == [] and fx["lock"].is_dir()
 
 
-@pytest.mark.parametrize("remaining,minimum", [("1499", None), ("10", "11"), ("0", None)])
-def test_low_quota_skips_the_whole_run(fx, remaining, minimum):
-    extra = {"GH_QUOTA": f"{remaining} 2000-01-01T00:00:00Z"}
+@pytest.mark.parametrize("remaining,minimum", [(1499, None), (10, "11"), (0, None)])
+def test_low_quota_removes_nothing_and_spends_nothing(fx, remaining, minimum):
+    extra = {"GH_RATE_JSON": rate_json(remaining)}
     if minimum:
         extra["PRUNE_MIN_GRAPHQL"] = minimum
     r = run(fx, **extra)
     assert r.returncode == 0, r.stderr
-    assert len(r.stdout.splitlines()) == 1
     assert f"remaining={remaining}," in r.stdout and "resets 2000-01-01T00:00:00Z" in r.stdout
     assert len(calls(fx)) == 1 and calls(fx)[0].startswith("api rate_limit")
+    assert fx["wt"].is_dir()
     assert not fx["lock"].exists()
-
-
-def test_quota_at_the_minimum_runs_and_checks_before_any_other_gh_call(fx):
-    r = run(fx, GH_QUOTA="1500 2000-01-01T00:00:00Z")
-    assert r.returncode == 0, r.stderr
-    assert "scanned 1 repositories" in r.stdout
-    assert calls(fx)[0].startswith("api rate_limit")
 
 
 @pytest.mark.parametrize("extra,code", [
+    ({"GH_RATE_JSON": rate_json(0)}, 0),
     ({"GH_QUOTA_FAIL": "1"}, 1),
-    ({"GH_QUOTA": ""}, 1),
-    ({"GH_QUOTA": "null null"}, 1),
-    ({"PRUNE_MIN_GRAPHQL": "lots"}, 2),
 ])
-def test_unreadable_quota_fails_loudly(fx, extra, code):
+def test_without_quota_low_disk_still_strips_node_modules(fx, extra, code):
+    (fx["wt"] / "node_modules" / "pkg").mkdir(parents=True)
+    age(fx["wt"])
+    r = run(fx, LOW_DISK_GB="999999999", **extra)
+    assert r.returncode == code, r.stderr
+    assert not (fx["wt"] / "node_modules").exists(), r.stdout
+    assert "Free space was" in r.stdout
+    assert fx["wt"].is_dir()
+
+
+def test_quota_at_the_minimum_runs_and_checks_before_any_other_gh_call(fx):
+    r = run(fx, GH_RATE_JSON=rate_json(1500))
+    assert r.returncode == 0, r.stderr
+    assert calls(fx)[0].startswith("api rate_limit")
+    assert any(c.startswith("pr list") for c in calls(fx))
+
+
+@pytest.mark.parametrize("extra", [
+    {"GH_QUOTA_FAIL": "1"},
+    {"GH_RATE_JSON": ""},
+    {"GH_RATE_JSON": '{"resources": {}}'},
+])
+def test_unreadable_quota_fails_loudly_and_removes_nothing(fx, extra):
     r = run(fx, **extra)
-    assert r.returncode == code
-    assert "nothing was scanned" in r.stderr
-    assert "scanned 1" not in r.stdout
-    assert not fx["lock"].exists()
+    assert r.returncode == 1
+    assert "no GraphQL quota" in r.stderr
+    assert len(calls(fx)) == 1
+    assert fx["wt"].is_dir() and not fx["lock"].exists()
+
+
+@pytest.mark.parametrize("extra,message", [
+    ({"PRUNE_MIN_GRAPHQL": "lots"}, "not a whole number"),
+    ({"GH_RATE_JSON": rate_json(0), "PRUNE_HOLD_FILE": "/nonexistent/hold"}, "missing or unreadable"),
+])
+def test_bad_configuration_still_exits_2(fx, extra, message):
+    r = run(fx, **extra)
+    assert r.returncode == 2
+    assert message in r.stdout + r.stderr
+
+
+def test_hung_gh_call_is_killed_and_the_lock_released(fx):
+    r = run(fx, GH_HANG_PR="1", PRUNE_GH_TIMEOUT="1")
+    assert r.returncode == 0, r.stderr
+    assert "gh pr list --state merged failed" in r.stdout
+    assert fx["wt"].is_dir() and not fx["lock"].exists()
+
+
+def test_wedged_holder_makes_a_later_run_fail(fx):
+    holder = start_holder(fx)
+    try:
+        os.utime(fx["lock"] / f"pid.{holder.pid}", (1_000_000, 1_000_000))
+        r = run(fx)
+        assert r.returncode == 1 and "looks wedged" in r.stderr
+        assert fx["lock"].is_dir()
+    finally:
+        fx["block"].unlink()
+        holder.wait(timeout=30)
+
+
+def test_old_lock_with_unknown_files_fails_loudly(fx):
+    fx["lock"].mkdir(parents=True)
+    (fx["lock"] / "stray").touch()
+    os.utime(fx["lock"], (1_000_000, 1_000_000))
+    r = run(fx)
+    assert r.returncode == 1 and "unknown files" in r.stderr

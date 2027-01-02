@@ -46,10 +46,11 @@
 # DRY_RUN=1 removes nothing (it may still fetch objects the backup check needs). Idempotent; schedule it hourly with launchd or cron.
 # One run at a time per user, DRY_RUN included: the lock is the directory ${XDG_STATE_HOME:-~/.local/state}/aec/
 # prune-merged-worktrees.lock. A run that finds it held prints one line and exits 0. A lock whose pid is dead, or is no
-# longer a run of this script, is taken over.
+# longer a run of this script, is taken over. A holder older than 3 hours makes later runs exit 1. Every gh call is
+# killed after PRUNE_GH_TIMEOUT seconds (default 120).
 # Before the first GraphQL-costing gh call it reads `gh api rate_limit` (free). With graphql.remaining below
-# PRUNE_MIN_GRAPHQL (default 1500) the whole run, node_modules stripping included, is skipped: one line, exit 0.
-# If rate_limit cannot be read the run fails (exit 1).
+# PRUNE_MIN_GRAPHQL (default 1500) nothing is removed, but node_modules are still stripped and low disk is still
+# handled; exit 0. If rate_limit cannot be read the run does the same and exits 1.
 set -uo pipefail
 # No positional arguments: configuration is by environment variable. Anything else must stop before any cleanup runs
 # (a `--help` that fell through used to run a real cleanup).
@@ -58,7 +59,7 @@ usage() {
 Usage: prune-merged-worktrees.sh [-h|--help]
 Takes no other arguments; configure with environment variables:
   PROJECTS_ROOT (default ~/projects)  DRY_RUN=1 (print only)  PRUNE_HOLD_FILE  PRUNE_IDLE_HOURS  STRIP_IDLE_DAYS
-  LOW_DISK_GB  LOW_DISK_CLEANUP  PRUNE_REMOTE_TIMEOUT  PRUNE_MIN_GRAPHQL (default 1500)
+  LOW_DISK_GB  LOW_DISK_CLEANUP  PRUNE_REMOTE_TIMEOUT  PRUNE_MIN_GRAPHQL (default 1500)  PRUNE_GH_TIMEOUT
 See the header of this script for what is removed, kept and reported.
 USAGE
 }
@@ -84,13 +85,23 @@ if ! mkdir "$LOCK" 2>/dev/null; then
     # a pid can be reused after a crash or reboot, so a live one counts only while it still runs this script
     if kill -0 "$owner" 2>/dev/null; then
       cmd="$(ps -o command= -p "$owner" 2>/dev/null)" || lock_held
-      case "$cmd" in *"${0##*/}"*) lock_held ;; esac
+      case "$cmd" in *"${0##*/}"*)
+        [ -z "$(find "$LOCK/pid.$owner" -mmin +180 2>/dev/null)" ] || {
+          echo "the run holding the lock (pid $owner) started over 3 hours ago and looks wedged: $LOCK" >&2; exit 1; }
+        lock_held ;;
+      esac
     fi
     # rename is atomic: of several runs taking over the same dead owner, one wins
     mv "$LOCK/pid.$owner" "$LOCK/pid.$$" 2>/dev/null || lock_held
   else
     # no owner file: a run is just starting or ending, unless the directory is over a minute old
-    [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || lock_held
+    [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ] || lock_held
+    if ! rmdir "$LOCK" 2>/dev/null; then
+      # no run owns it and it is not empty: nothing would ever clear it
+      for f in "$LOCK"/pid.*; do [ -e "$f" ] && lock_held; done
+      [ ! -d "$LOCK" ] || { echo "the lock $LOCK holds unknown files: remove it by hand" >&2; exit 1; }
+    fi
+    mkdir "$LOCK" 2>/dev/null || lock_held
   fi
 fi
 trap 'rm -f "$LOCK/pid.$$"; rmdir "$LOCK" 2>/dev/null' EXIT
@@ -114,23 +125,47 @@ FRESH_IDLE_HOURS="$PRUNE_IDLE_HOURS"
 LOW_DISK_GB="${LOW_DISK_GB:-30}"
 LOW_DISK_CLEANUP="${LOW_DISK_CLEANUP:-0}"
 REMOTE_TIMEOUT="${PRUNE_REMOTE_TIMEOUT:-30}"
+GH_TIMEOUT="${PRUNE_GH_TIMEOUT:-120}"
 # git status must not rewrite the index: its mtime is how idleness is measured
 export GIT_OPTIONAL_LOCKS=0
 HAVE_GH=1
 command -v gh >/dev/null || { HAVE_GH=0; echo "gh not found in PATH=$PATH: no worktree is removed, idle node_modules are still stripped"; }
 
-# Rate-limit preflight: skip the run rather than spend what is left of the GraphQL quota other tools share.
+# run_bounded SECONDS cmd...: runs cmd in its own process group and kills the group after SECONDS (exit 124);
+# a remote that accepts a connection and never answers would otherwise block every later repo.
+# Same shape as run_with_timeout in cleanup-hung-processes.sh (the two scripts stay standalone). No perl: fails closed.
+run_bounded() {
+  perl -e 'my $s = shift; my $p = fork; die "fork: $!" unless defined $p;
+    if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
+    setpgrp($p, $p);
+    $SIG{ALRM} = sub { kill "-KILL", $p; waitpid $p, 0; exit 124 };
+    # the child has its own group, so a signal sent to this run must be passed on
+    $SIG{$_} = sub { kill "-KILL", $p; waitpid $p, 0; exit 1 } for qw(HUP INT TERM);
+    alarm $s; waitpid $p, 0; exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);' -- "$@"
+}
+
+gh_bounded() { run_bounded "$GH_TIMEOUT" gh "$@" </dev/null; }
+
+# Rate-limit preflight: do not spend what is left of the GraphQL quota other tools share. Without quota the run
+# is the same as without gh: nothing is removed, node_modules are still stripped and low disk is still handled.
 MIN_GRAPHQL="${PRUNE_MIN_GRAPHQL:-1500}"
 case "$MIN_GRAPHQL" in ''|*[!0-9]*) echo "PRUNE_MIN_GRAPHQL '$MIN_GRAPHQL' is not a whole number: nothing was scanned" >&2; exit 2 ;; esac
+QUOTA_RC=0
 if [ "$HAVE_GH" = 1 ]; then
-  quota="$(gh api rate_limit -q '.resources.graphql | "\(.remaining) \(.reset | todate)"')" \
-    || { echo "gh api rate_limit failed: nothing was scanned" >&2; exit 1; }
-  read -r remaining reset <<<"$quota"
-  case "$remaining" in ''|*[!0-9]*) echo "gh api rate_limit gave no GraphQL quota ('$quota'): nothing was scanned" >&2; exit 1 ;; esac
-  if [ "$remaining" -lt "$MIN_GRAPHQL" ]; then
-    echo "skipped: GraphQL quota is low (remaining=$remaining, below PRUNE_MIN_GRAPHQL=$MIN_GRAPHQL, resets $reset)"
-    exit 0
+  remaining=""; reset=""
+  if quota="$(gh_bounded api rate_limit -q '.resources.graphql | "\(.remaining) \(.reset | todate)"')"; then
+    read -r remaining reset <<<"$quota"
   fi
+  case "$remaining" in
+    ''|*[!0-9]*)
+      HAVE_GH=0; QUOTA_RC=1
+      echo "gh api rate_limit gave no GraphQL quota: no worktree or branch is removed, idle node_modules are still stripped" >&2 ;;
+    *)
+      if [ "$remaining" -lt "$MIN_GRAPHQL" ]; then
+        HAVE_GH=0
+        echo "GraphQL quota is low (remaining=$remaining, below PRUNE_MIN_GRAPHQL=$MIN_GRAPHQL, resets $reset): no worktree or branch is removed, idle node_modules are still stripped"
+      fi ;;
+  esac
 fi
 
 # ROOT (where the worktrees are) and $HOME can be different volumes: low on either counts, the lower is reported.
@@ -218,17 +253,6 @@ each_repo() { # <fn>
 local_heads() { git -C "$1" for-each-ref --format='%(refname)' refs/heads 2>/dev/null; }
 known_branches() { each_repo local_heads | sed 's|^refs/heads/||'; }
 
-# run_bounded SECONDS cmd...: runs cmd in its own process group and kills the group after SECONDS (exit 124);
-# a remote that accepts a connection and never answers would otherwise block every later repo.
-# Same shape as run_with_timeout in cleanup-hung-processes.sh (the two scripts stay standalone). No perl: fails closed.
-run_bounded() {
-  perl -e 'my $s = shift; my $p = fork; die "fork: $!" unless defined $p;
-    if (!$p) { setpgrp(0, 0); exec @ARGV; exit 127 }
-    setpgrp($p, $p);
-    $SIG{ALRM} = sub { kill "-KILL", $p; waitpid $p, 0; exit 124 };
-    alarm $s; waitpid $p, 0; exit(($? & 127) ? 128 + ($? & 127) : $? >> 8);' -- "$@"
-}
-
 remote_git() { # <repo> git-args...: bounded, never prompts
   local repo="$1"; shift
   GIT_TERMINAL_PROMPT=0 run_bounded "$REMOTE_TIMEOUT" git -C "$repo" "$@" </dev/null
@@ -308,7 +332,7 @@ held_reason() {
 
 pr_heads() { # repo state -> "branch sha" lines; on failure prints why and returns 1
   local out
-  out="$(cd "$1" && gh pr list --state "$2" --limit 1000 --json headRefName,headRefOid \
+  out="$(cd "$1" && gh_bounded pr list --state "$2" --limit 1000 --json headRefName,headRefOid \
         -q '.[] | "\(.headRefName) \(.headRefOid)"' 2>&1)" \
     || { echo "skip $1: gh pr list --state $2 failed: $out"; return 1; }
   printf '%s\n' "$out"
@@ -319,7 +343,7 @@ pr_heads() { # repo state -> "branch sha" lines; on failure prints why and retur
 merged_head() {
   grep -qxF -- "$2 $3" <<<"$merged" && return 0
   [ "$(wc -l <<<"$merged")" -ge 1000 ] || return 1
-  (cd "$1" && gh pr list --state merged --head "$2" --limit 1000 --json headRefOid -q '.[].headRefOid' 2>/dev/null) \
+  (cd "$1" && gh_bounded pr list --state merged --head "$2" --limit 1000 --json headRefOid -q '.[].headRefOid' 2>/dev/null) \
     | grep -qxF -- "$3"
 }
 # $default_branch is scan_repo's local, the repo's default branch on GitHub
@@ -329,7 +353,7 @@ long_lived() { case "$1" in main|master|staging|develop|production|"${default_br
 merged_under_any_name() { # <repo> <sha>
   local rows="$merged"
   if [ "$(wc -l <<<"$merged")" -ge 1000 ] && ! grep -q " $2\$" <<<"$merged"; then
-    rows="$(cd "$1" && gh pr list --state merged --search "$2" --limit 100 --json headRefName,headRefOid \
+    rows="$(cd "$1" && gh_bounded pr list --state merged --search "$2" --limit 100 --json headRefName,headRefOid \
           -q '.[] | "\(.headRefName) \(.headRefOid)"' 2>/dev/null)" || return 1
   fi
   local name sha
@@ -394,7 +418,7 @@ prune_presync() { # <repo>
     if awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$open"; then
       echo "keep    remote branch $branch  (an open PR uses the branch name)"; continue
     fi
-    info="$(cd "$repo" && gh pr view "$n" --json state,headRefOid,baseRefName -q '"\(.state) \(.headRefOid) \(.baseRefName)"' 2>/dev/null)" \
+    info="$(cd "$repo" && gh_bounded pr view "$n" --json state,headRefOid,baseRefName -q '"\(.state) \(.headRefOid) \(.baseRefName)"' 2>/dev/null)" \
       || { echo "keep    remote branch $branch  (could not read PR #$n)  ($repo)"; continue; }
     read -r state head base <<<"$info"
     [ "$state" = MERGED ] || { echo "keep    remote branch $branch  (PR #$n is $state)  ($repo)"; continue; }
@@ -764,14 +788,14 @@ scan_repo() { # main checkout of a repo or submodule
   # without PR state nothing is removed from this repo, but idle node_modules are still stripped
   can_remove="$HAVE_GH"; merged=""; open=""
   if [ "$HAVE_GH" = 1 ]; then
-    merged="$(pr_heads "$repo" merged)" || can_remove=0
-    open="$(pr_heads "$repo" open)" || can_remove=0
+    merged="$(pr_heads "$repo" merged)" || { echo "$merged"; can_remove=0; }
+    open="$(pr_heads "$repo" open)" || { echo "$open"; can_remove=0; }
   fi
   # the default branch comes from GitHub, not from the optional local origin/HEAD (absent or stale in many clones);
   # when it cannot be established nothing is removed from this repo
   default_branch=""
   if [ "$can_remove" = 1 ]; then
-    default_branch="$(cd "$repo" && gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null)"
+    default_branch="$(cd "$repo" && gh_bounded repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null)"
     [ -n "$default_branch" ] || { echo "skip    branches in $repo: could not determine the default branch"; can_remove=0; }
   fi
   # "pushed" is proven against what each remote advertises right now (`ls-remote`), never against local
@@ -815,7 +839,7 @@ scan_repo() { # main checkout of a repo or submodule
         # every path below that leaves the worktree in place says why (keepwhy), so no worktree is skipped silently
         keepwhy=""
         if [ "$can_remove" != 1 ]; then
-          keepwhy="no PR state (gh missing, or gh could not list PRs or name the default branch)"
+          keepwhy="no PR state (gh missing, GraphQL quota low or unreadable, or gh could not list PRs or name the default branch)"
         elif ! tree_clean "$path"; then
           keepwhy="uncommitted changes or untracked files (or git status failed)"
         else
@@ -945,7 +969,7 @@ done
 echo "scanned $REPOS repositories under $ROOT"
 [ "$REPOS" -gt 0 ] || { echo "no repository found under $ROOT (looked one and two levels deep): nothing was scanned" >&2; exit 2; }
 
-rc=0
+rc="$QUOTA_RC"
 if [ "$LOW" = 1 ] && [ "$DRY_RUN" != 1 ]; then
   cleanup="$(dirname "$0")/cleanup-hung-processes.sh"
   # AEC_RECLAIM_ACTIVE stops the mutual recursion: cleanup-hung-processes.sh can run this script again
