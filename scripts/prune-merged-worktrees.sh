@@ -6,7 +6,8 @@
 #   - merged: its branch has a merged PR and HEAD is exactly the commit GitHub merged, or
 #   - pushed: HEAD is the exact tip of a branch a remote advertises right now (ls-remote), no open PR uses the branch name, no process has
 #     its cwd inside it, and git has not touched it for PRUNE_IDLE_HOURS (default 24). This covers
-#     review/detached worktrees, closed PRs and branches that never got a PR.
+#     review/detached worktrees, closed PRs and branches that never got a PR, or
+#   - declared: its owner declared it done in PRUNE_DECLARED_FILE (below), it has no PR in any state and its content is saved.
 # Strips node_modules from any remaining worktree idle for STRIP_IDLE_DAYS (default 3) with no
 # process inside it; the next install (or an APFS clone from the primary checkout) restores it.
 #
@@ -46,10 +47,12 @@
 # names the line. A worktree whose path contains a newline cannot be written as an entry; hold it by branch name.
 # PRUNE_DECLARED_FILE=<file>: one line per branch whose owner declared it done, `<branch><TAB><https declaration URL><TAB>
 # <absolute patch path>` (the patch is `git format-patch --stdout <base>..<branch>`); `#` lines and blanks are skipped. A
-# worktree with no PR state is then removed (reason `declared done (<URL>)`) only when it is clean, is not held, busy or
-# under an open PR, the patch file exists and is non-empty, and HEAD is the last commit in that patch or already on
-# origin's default branch. A missing or empty patch, a HEAD beyond the patch (unpushed commits) or a dirty tree keeps it,
-# reported `declared done but ...`. A set but missing, unreadable or malformed file exits 2 and removes nothing.
+# worktree is then removed (reason `declared done (<URL>)`) only when it is clean, not held or busy, idle for
+# PRUNE_IDLE_HOURS, its branch has no PR in any state (otherwise only the normal rules apply), the patch file exists, is
+# non-empty and is not inside any worktree of a scanned repo, and HEAD's content is saved: HEAD is on the live tip of
+# origin's default branch (ls-remote), or base..HEAD has no merge commit and the patch applied to the merge base gives
+# exactly HEAD's tree. Anything else keeps it, reported `declared done but ...` (a dirty tree: `uncommitted changes or
+# untracked files`). A set but missing, unreadable or malformed file exits 2 and removes nothing.
 # DRY_RUN=1 removes nothing (it may still fetch objects the backup check needs). Idempotent; schedule it hourly with launchd or cron.
 # One run at a time per user, DRY_RUN included: the lock is the directory ${XDG_STATE_HOME:-~/.local/state}/aec/
 # prune-merged-worktrees.lock. A run that finds it held prints one line and exits 0. A lock whose pid is dead, or is no
@@ -368,7 +371,7 @@ if [ -n "${PRUNE_DECLARED_FILE:-}" ]; then
         && [ "$(awk -F'\t' '{print NF}' <<<"$decl_line")" = 3 ] \
         && [[ "$d_url" == https://* ]] && [[ "$d_patch" == /* ]] && [[ "$decl_line" != *$'\r'* ]] \
         && git check-ref-format --branch "$d_branch" >/dev/null 2>&1 \
-        && ! grep -qF -- "$d_branch"$'\t' <<<"$DECL_ENTRIES"; then
+        && ! awk -F'\t' -v b="$d_branch" '$1==b{f=1} END{exit !f}' <<<"$DECL_ENTRIES"; then
       DECL_ENTRIES="$DECL_ENTRIES$decl_line"$'\n'
     else
       printf 'declarations file %s line %s: want "<branch><TAB><https declaration URL><TAB><absolute patch path>" with a branch not listed twice: removing and stripping nothing\n' "$PRUNE_DECLARED_FILE" "$decl_n" >&2
@@ -378,23 +381,59 @@ if [ -n "${PRUNE_DECLARED_FILE:-}" ]; then
   [ "$decl_bad" = 0 ] || exit 2
 fi
 
-# declared_proof REPO BRANCH HEAD: 0 when the declarations file lists BRANCH and the proof holds: a non-empty patch file
-# exists and HEAD is the last commit of that format-patch mbox (its "From <sha> " line) or is already on the repo's
-# default branch (origin's copy). A commit beyond the patch is unique work: kept. Always sets DECL_WHY to why it is
-# kept (empty when there is no entry or the proof holds) and DECL_URL to the declaration link.
-DECL_WHY=""; DECL_URL=""
+# declared_proof REPO BRANCH HEAD: 0 when the declarations file lists BRANCH and every proof holds. Always sets DECL_WHY
+# to why it is kept (empty when there is no entry or the proof holds) and DECL_URL to the declaration link.
+#   - the branch has no PR in any state (`gh pr list --state all --head`); one that has gets the normal rules only;
+#   - the patch file exists, is not empty and is not inside any worktree of a scanned repo (symlinks resolved): removing
+#     that worktree would delete the only saved copy;
+#   - HEAD's content is saved: HEAD is on the live tip of origin's default branch (ls-remote: the local origin/* ref goes
+#     stale after a force push), or base..HEAD holds no merge commit and the patch applied to the merge base in a
+#     temporary index gives exactly HEAD's tree. A quoted "From <sha>" line proves nothing.
+DECL_WHY=""; DECL_URL=""; ALL_WT=""; ALL_WT_DONE=""
+all_wt_paths() { git -C "$1" worktree list --porcelain -z 2>/dev/null | tr '\0' '\n' | sed -n 's/^worktree //p'; }
 declared_proof() {
-  local repo="$1" branch="$2" head="$3" line patch
+  local repo="$1" branch="$2" head="$3" line patch real base tip tmp applied w prs
   DECL_WHY=""; DECL_URL=""
   [ -n "$DECL_ENTRIES" ] && [ -n "$branch" ] || return 1
   line="$(awk -F'\t' -v b="$branch" '$1==b{print; exit}' <<<"$DECL_ENTRIES")"
   [ -n "$line" ] || return 1
   IFS=$'\t' read -r _ DECL_URL patch <<<"$line"
+  if ! prs="$(cd "$repo" && gh_bounded pr list --state all --head "$branch" --limit 1 --json number -q '.[].number' 2>/dev/null)"; then
+    DECL_WHY="declared done but GitHub could not say whether the branch has a PR"; return 1
+  fi
+  if [ -n "$prs" ]; then DECL_WHY="declared done but the branch has PR #$prs (any state): only the normal merged or pushed proof applies"; return 1; fi
   if [ ! -f "$patch" ] || [ ! -r "$patch" ]; then DECL_WHY="declared done but the patch file $patch is missing or unreadable"; return 1; fi
   if [ ! -s "$patch" ]; then DECL_WHY="declared done but the patch file $patch is empty"; return 1; fi
-  if grep -qE "^From $head( |\$)" "$patch"; then return 0; fi
-  if [ -n "${default_branch:-}" ] && git -C "$repo" merge-base --is-ancestor "$head" "refs/remotes/origin/$default_branch" 2>/dev/null; then return 0; fi
-  DECL_WHY="declared done but HEAD ${head:0:12} is neither in the saved patch nor on origin/${default_branch:-the default branch} (unpushed commits beyond the patch?)"
+  real="$(perl -MCwd=realpath -e 'print realpath($ARGV[0])' "$patch" 2>/dev/null)"
+  if [ -z "$real" ]; then DECL_WHY="declared done but the patch path $patch could not be resolved"; return 1; fi
+  if [ -z "$ALL_WT_DONE" ]; then ALL_WT="$(each_repo all_wt_paths)"; ALL_WT_DONE=1; fi
+  while IFS= read -r w; do
+    [ -n "$w" ] || continue
+    w="$(physical "$w")" || continue
+    case "$real" in "$w"/*) DECL_WHY="declared done but the patch file is inside the worktree $w: removing it would delete the only saved copy"; return 1 ;; esac
+  done <<<"$ALL_WT"
+  if [ -n "${default_branch:-}" ]; then
+    tip="$(remote_git "$repo" ls-remote --heads origin "refs/heads/$default_branch" 2>/dev/null | awk -v r="refs/heads/$default_branch" '$2==r{print $1}')"
+    if [ -n "$tip" ]; then
+      git -C "$repo" cat-file -e "$tip^{commit}" 2>/dev/null || remote_git "$repo" fetch -q --no-write-fetch-head origin "$tip" >/dev/null 2>&1
+      if git -C "$repo" merge-base --is-ancestor "$head" "$tip" 2>/dev/null; then return 0; fi
+    fi
+  fi
+  DECL_WHY="declared done but HEAD ${head:0:12} is neither on the live tip of origin/${default_branch:-the default branch} nor rebuilt by the saved patch"
+  base="$(git -C "$repo" merge-base "$head" "refs/heads/${default_branch:-main}" 2>/dev/null)" || base=""
+  if [ -z "$base" ]; then DECL_WHY="$DECL_WHY (no merge base with ${default_branch:-main})"; return 1; fi
+  if [ -n "$(git -C "$repo" rev-list --merges "$base..$head" 2>/dev/null)" ]; then
+    DECL_WHY="$DECL_WHY (a merge commit: its conflict resolution is not in a format-patch)"; return 1
+  fi
+  tmp="$(mktemp -d)" || return 1
+  applied=""
+  if GIT_INDEX_FILE="$tmp/index" git -C "$repo" read-tree "$base" 2>/dev/null \
+      && GIT_INDEX_FILE="$tmp/index" git -C "$repo" apply --cached "$patch" >/dev/null 2>&1; then
+    applied="$(GIT_INDEX_FILE="$tmp/index" git -C "$repo" write-tree 2>/dev/null)"
+  fi
+  rm -rf "$tmp"
+  if [ -n "$applied" ] && [ "$applied" = "$(git -C "$repo" rev-parse "$head^{tree}" 2>/dev/null)" ]; then DECL_WHY=""; return 0; fi
+  DECL_WHY="$DECL_WHY (unpushed commits beyond the patch, or a partial or foreign patch?)"
   return 1
 }
 
@@ -979,6 +1018,9 @@ scan_repo() { # main checkout of a repo or submodule
             reason="pushed, idle ${idle}h"
           elif declared_proof "$repo" "$branch" "$head"; then
             reason="declared done ($DECL_URL)"
+            if [ "$idle" -lt "$PRUNE_IDLE_HOURS" ]; then
+              keepwhy="declared done but idle only ${idle}h (threshold ${PRUNE_IDLE_HOURS}h)"; reason=""
+            fi
           elif [ -n "$DECL_WHY" ]; then
             keepwhy="$DECL_WHY"
           elif [ -n "$branch" ] && awk -v b="$branch" '$1==b{f=1} END{exit !f}' <<<"$merged"; then
