@@ -145,6 +145,22 @@ def test_new_ownerless_lock_is_respected(fx):
     assert calls(fx) == [] and fx["lock"].is_dir()
 
 
+@pytest.mark.parametrize("old,code,message", [(False, 0, "holds the lock"), (True, 1, "looks wedged")])
+def test_failing_ps_still_checks_for_a_wedged_holder(fx, old, code, message):
+    ps = Path(fx["env"]["PATH"].split(":")[0]) / "ps"
+    ps.write_text("#!/bin/bash\nexit 1\n")
+    ps.chmod(0o755)
+    fx["lock"].mkdir(parents=True)
+    holder = fx["lock"] / f"pid.{os.getpid()}.somestart"
+    holder.touch()
+    if old:
+        os.utime(holder, (1_000_000, 1_000_000))
+    r = run(fx)
+    assert r.returncode == code
+    assert message in r.stdout + r.stderr
+    assert calls(fx) == [] and holder.exists()
+
+
 @pytest.mark.parametrize("remaining,minimum", [(1499, None), (10, "11"), (0, None)])
 def test_low_quota_removes_nothing_and_spends_nothing(fx, remaining, minimum):
     extra = {"GH_RATE_JSON": rate_json(remaining)}
@@ -201,6 +217,7 @@ def test_unreadable_quota_fails_loudly_and_removes_nothing(fx, extra):
 
 @pytest.mark.parametrize("extra,message", [
     ({"PRUNE_MIN_GRAPHQL": "lots"}, "not a whole number"),
+    ({"PRUNE_MIN_GRAPHQL": "99999999999999999999"}, "not a whole number"),
     *[({"PRUNE_GH_TIMEOUT": v}, "not a positive whole number") for v in ("0", "00", "abc", "2m", "-1")],
     ({"GH_RATE_JSON": rate_json(0), "PRUNE_HOLD_FILE": "/nonexistent/hold"}, "missing or unreadable"),
 ])

@@ -89,8 +89,8 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   if [ -n "$held" ]; then
     id="${held##*/pid.}"; owner="${id%%.*}"; since="${id#*.}"
     if kill -0 "$owner" 2>/dev/null; then
-      now="$(started "$owner")" || lock_held
-      if [ -z "$since" ] || [ "$now" = "$since" ]; then
+      now="$(started "$owner")" || now=""   # ps failed: treat as the holder, so the wedge check still applies
+      if [ -z "$since" ] || [ -z "$now" ] || [ "$now" = "$since" ]; then
         [ -z "$(find "$held" -mmin +180 2>/dev/null)" ] || {
           echo "the run holding the lock (pid $owner) started over 3 hours ago and looks wedged: $LOCK" >&2; exit 1; }
         lock_held
@@ -162,9 +162,10 @@ run_bounded() {
 gh_bounded() { run_bounded "$GH_TIMEOUT" gh "$@" </dev/null; }
 
 # Rate-limit preflight: do not spend what is left of the GraphQL quota other tools share. Without quota the run
-# is the same as without gh: nothing is removed, node_modules are still stripped and low disk is still handled.
+# is the same as without gh: no worktree or branch is removed, node_modules are still stripped, low disk still handled.
 MIN_GRAPHQL="${PRUNE_MIN_GRAPHQL:-1500}"
-case "$MIN_GRAPHQL" in ''|*[!0-9]*) echo "PRUNE_MIN_GRAPHQL '$MIN_GRAPHQL' is not a whole number: nothing was scanned" >&2; exit 2 ;; esac
+# ten or more digits can overflow `[ -lt ]`, which then errors and reads as "not low"
+case "$MIN_GRAPHQL" in ''|*[!0-9]*|??????????*) echo "PRUNE_MIN_GRAPHQL '$MIN_GRAPHQL' is not a whole number of at most 9 digits: nothing was scanned" >&2; exit 2 ;; esac
 QUOTA_RC=0
 if [ "$HAVE_GH" = 1 ]; then
   remaining=""; reset=""
