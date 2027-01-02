@@ -50,6 +50,12 @@ def _isolate_managed_symlinks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_state_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Scripts keep lock files under XDG_STATE_HOME; tests must not share the developer's."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+
 @pytest.fixture
 def temp_dir() -> Generator[Path, None, None]:
     """Create a temporary directory for testing."""

@@ -12,6 +12,7 @@ import pytest
 from tests.test_prune_branch_pass import GIT_ENV, SCRIPT, git, make_branch, run_script, setup_repo
 
 FAKE_GH = """#!/bin/bash
+[ "$1" = api ] && { echo "5000 2000-01-01T00:00:00Z"; exit 0; }
 [ "$1" = repo ] && { printf main; exit 0; }
 [ "$2" = view ] && { [ ! -f "$FAKE_GH_DIR/on_view" ] || . "$FAKE_GH_DIR/on_view"; cat "$FAKE_GH_DIR/pr$3"; exit; }
 state=""; head=""; search=""

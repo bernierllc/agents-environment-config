@@ -44,6 +44,12 @@
 # or any other spelling than the real path, a trailing blank or CR, an inline reason, an unknown branch): the message
 # names the line. A worktree whose path contains a newline cannot be written as an entry; hold it by branch name.
 # DRY_RUN=1 removes nothing (it may still fetch objects the backup check needs). Idempotent; schedule it hourly with launchd or cron.
+# One run at a time per user, DRY_RUN included: the lock is the directory ${XDG_STATE_HOME:-~/.local/state}/aec/
+# prune-merged-worktrees.lock. A run that finds it held prints one line and exits 0. A lock whose pid is dead, or is no
+# longer a run of this script, is taken over.
+# Before the first GraphQL-costing gh call it reads `gh api rate_limit` (free). With graphql.remaining below
+# PRUNE_MIN_GRAPHQL (default 1500) the whole run, node_modules stripping included, is skipped: one line, exit 0.
+# If rate_limit cannot be read the run fails (exit 1).
 set -uo pipefail
 # No positional arguments: configuration is by environment variable. Anything else must stop before any cleanup runs
 # (a `--help` that fell through used to run a real cleanup).
@@ -52,7 +58,7 @@ usage() {
 Usage: prune-merged-worktrees.sh [-h|--help]
 Takes no other arguments; configure with environment variables:
   PROJECTS_ROOT (default ~/projects)  DRY_RUN=1 (print only)  PRUNE_HOLD_FILE  PRUNE_IDLE_HOURS  STRIP_IDLE_DAYS
-  LOW_DISK_GB  LOW_DISK_CLEANUP  PRUNE_REMOTE_TIMEOUT
+  LOW_DISK_GB  LOW_DISK_CLEANUP  PRUNE_REMOTE_TIMEOUT  PRUNE_MIN_GRAPHQL (default 1500)
 See the header of this script for what is removed, kept and reported.
 USAGE
 }
@@ -66,6 +72,32 @@ fi
 # repository-local overrides inherited from a calling git hook would redirect every git call below
 for v in $(git rev-parse --local-env-vars 2>/dev/null); do unset "$v"; done
 unset CDPATH   # a set CDPATH makes `cd` print and resolve differently from git -C
+# Single instance: overlapping runs multiply the gh calls. The holder is the pid.<pid> file inside the lock directory.
+LOCK="${XDG_STATE_HOME:-$HOME/.local/state}/aec/prune-merged-worktrees.lock"
+lock_held() { echo "another prune-merged-worktrees run holds the lock ($LOCK): nothing to do"; exit 0; }
+mkdir -p "${LOCK%/*}" || { echo "cannot create ${LOCK%/*}: nothing was scanned" >&2; exit 2; }
+if ! mkdir "$LOCK" 2>/dev/null; then
+  [ -d "$LOCK" ] || { echo "cannot create the lock $LOCK: nothing was scanned" >&2; exit 2; }
+  owner=""
+  for f in "$LOCK"/pid.*; do [ -e "$f" ] && owner="${f##*.}"; done
+  if [ -n "$owner" ]; then
+    # a pid can be reused after a crash or reboot, so a live one counts only while it still runs this script
+    if kill -0 "$owner" 2>/dev/null; then
+      cmd="$(ps -o command= -p "$owner" 2>/dev/null)" || lock_held
+      case "$cmd" in *"${0##*/}"*) lock_held ;; esac
+    fi
+    # rename is atomic: of several runs taking over the same dead owner, one wins
+    mv "$LOCK/pid.$owner" "$LOCK/pid.$$" 2>/dev/null || lock_held
+  else
+    # no owner file: a run is just starting or ending, unless the directory is over a minute old
+    [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ] && rmdir "$LOCK" 2>/dev/null && mkdir "$LOCK" 2>/dev/null || lock_held
+  fi
+fi
+trap 'rm -f "$LOCK/pid.$$"; rmdir "$LOCK" 2>/dev/null' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+: >"$LOCK/pid.$$" || { echo "cannot write the lock $LOCK: nothing was scanned" >&2; exit 2; }
 ROOT="${PROJECTS_ROOT:-$HOME/projects}"
 # A root that is not a directory would make every glob below match nothing and the run end after the header as a quiet success.
 [ -d "$ROOT" ] || { echo "PROJECTS_ROOT '$ROOT' is not a directory: nothing was scanned" >&2; exit 2; }
@@ -86,6 +118,20 @@ REMOTE_TIMEOUT="${PRUNE_REMOTE_TIMEOUT:-30}"
 export GIT_OPTIONAL_LOCKS=0
 HAVE_GH=1
 command -v gh >/dev/null || { HAVE_GH=0; echo "gh not found in PATH=$PATH: no worktree is removed, idle node_modules are still stripped"; }
+
+# Rate-limit preflight: skip the run rather than spend what is left of the GraphQL quota other tools share.
+MIN_GRAPHQL="${PRUNE_MIN_GRAPHQL:-1500}"
+case "$MIN_GRAPHQL" in ''|*[!0-9]*) echo "PRUNE_MIN_GRAPHQL '$MIN_GRAPHQL' is not a whole number: nothing was scanned" >&2; exit 2 ;; esac
+if [ "$HAVE_GH" = 1 ]; then
+  quota="$(gh api rate_limit -q '.resources.graphql | "\(.remaining) \(.reset | todate)"')" \
+    || { echo "gh api rate_limit failed: nothing was scanned" >&2; exit 1; }
+  read -r remaining reset <<<"$quota"
+  case "$remaining" in ''|*[!0-9]*) echo "gh api rate_limit gave no GraphQL quota ('$quota'): nothing was scanned" >&2; exit 1 ;; esac
+  if [ "$remaining" -lt "$MIN_GRAPHQL" ]; then
+    echo "skipped: GraphQL quota is low (remaining=$remaining, below PRUNE_MIN_GRAPHQL=$MIN_GRAPHQL, resets $reset)"
+    exit 0
+  fi
+fi
 
 # ROOT (where the worktrees are) and $HOME can be different volumes: low on either counts, the lower is reported.
 free_gb() { # [path...] -> lowest free GiB among them
